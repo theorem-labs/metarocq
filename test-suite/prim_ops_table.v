@@ -6,10 +6,11 @@
     The witness below names every constant that Corelib declares with
     [Primitive] in [PrimInt63], [PrimString], [PrimFloat] and [PrimArray]
     (at Rocq e2bcbced, 31, 8, 20 and 8 such declarations, the four types and
-    the two [max_length] constants included; listed with
-    [grep -E '^Primitive' theories/Corelib/*/PrimInt63.v ...] on those four
-    files).  The witness is quoted once, and for each constant the table is read
-    by its kername.
+    the two [max_length] constants included; in the Rocq source tree,
+    [grep -cE '^Primitive' theories/Corelib/Numbers/Cyclic/Int63/PrimInt63.v
+    theories/Corelib/Strings/PrimString.v theories/Corelib/Floats/PrimFloat.v
+    theories/Corelib/Array/PrimArray.v] prints those four counts).  The witness
+    is quoted once, and for each constant the table is read by its kername.
 
     The table holds exactly thirteen operations: [eqb], [ltb], [leb], [land],
     [lor], [lsl], [lsr], [sub], [add], [mul] and [div] of [PrimInt63], and
@@ -19,8 +20,8 @@
 
     This file reads the table through the quoter of [MetaRocq Quote Recursively]
     ([Constr_quoter]).  SafeCheck's own quoter ([Ast_quoter]) shares
-    [prim_op_of_kernel]; its mapping of each entry is held by the separators of
-    [prim_ops.v], Part B. *)
+    [prim_op_of_kernel]; its mapping of each entry is held by the SafeCheck
+    rows of [prim_ops.v]. *)
 
 From MetaRocq.Utils Require Import utils bytestring.
 From MetaRocq.Common Require Import config Kernames Primitive PrimitiveOps.
@@ -75,7 +76,7 @@ Definition pt_cst_kn (t : Ast.term) : kername :=
 
 (** One row per constant: its kername and the entry the table must give it. *)
 Definition pt_rows : list (kername × option prim_op) := Eval vm_compute in [
-  (* T2.1: the integer operations registered before this change. *)
+  (* Registered: the integer comparisons, bitwise operations and [sub]. *)
   (pt_cst_kn <% PrimInt63.eqb %>, Some Int63eq);
   (pt_cst_kn <% PrimInt63.ltb %>, Some Int63lt);
   (pt_cst_kn <% PrimInt63.leb %>, Some Int63le);
@@ -84,19 +85,19 @@ Definition pt_rows : list (kername × option prim_op) := Eval vm_compute in [
   (pt_cst_kn <% PrimInt63.lsl %>, Some Int63lsl);
   (pt_cst_kn <% PrimInt63.lsr %>, Some Int63lsr);
   (pt_cst_kn <% PrimInt63.sub %>, Some Int63sub);
-  (* T2.2: the string operations registered before this change. *)
+  (* Registered: the string operations [length] and [get]. *)
   (pt_cst_kn <% PrimString.length %>, Some Stringlength);
   (pt_cst_kn <% PrimString.get %>, Some Stringget);
-  (* T2.3: the three operations this change registers. *)
+  (* Registered: integer [add], [mul] and [div]. *)
   (pt_cst_kn <% PrimInt63.add %>, Some Int63add);
   (pt_cst_kn <% PrimInt63.mul %>, Some Int63mul);
   (pt_cst_kn <% PrimInt63.div %>, Some Int63div);
-  (* T2.4: the operations that need a [comparison] or a string result. *)
+  (* The operations that need a [comparison] or a string result. *)
   (pt_cst_kn <% PrimInt63.compare %>, None);
   (pt_cst_kn <% PrimString.compare %>, None);
   (pt_cst_kn <% PrimString.make %>, None);
   (pt_cst_kn <% PrimString.sub %>, None);
-  (* T2.5: every other integer primitive, the type included. *)
+  (* Every other integer primitive, the type included. *)
   (pt_cst_kn <% PrimInt63.int %>, None);
   (pt_cst_kn <% PrimInt63.head0 %>, None);
   (pt_cst_kn <% PrimInt63.tail0 %>, None);
@@ -116,11 +117,11 @@ Definition pt_rows : list (kername × option prim_op) := Eval vm_compute in [
   (pt_cst_kn <% PrimInt63.ltsb %>, None);
   (pt_cst_kn <% PrimInt63.lesb %>, None);
   (pt_cst_kn <% PrimInt63.compares %>, None);
-  (* T2.6: the other string primitives. *)
+  (* The other string primitives. *)
   (pt_cst_kn <% PrimString.string %>, None);
   (pt_cst_kn <% PrimString.cat %>, None);
   (pt_cst_kn <% PrimString.max_length %>, None);
-  (* T2.7: every float and array primitive. *)
+  (* Every float and array primitive. *)
   (pt_cst_kn <% PrimFloat.float %>, None);
   (pt_cst_kn <% PrimFloat.classify %>, None);
   (pt_cst_kn <% PrimFloat.abs %>, None);

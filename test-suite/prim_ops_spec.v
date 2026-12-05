@@ -117,7 +117,7 @@ Definition po_div_false_ty : Ast.term := <% PrimInt63.eqb (PrimInt63.div 7 2) 4 
 (** Two declared types [add] may not carry: a boolean result, and one argument
     too few. *)
 Definition po_int_int_bool : Ast.term := <% PrimInt63.int -> PrimInt63.int -> bool %>.
-Definition po_int_to_int : Ast.term := <% PrimInt63.int -> PrimInt63.int %>.
+Definition po_int_int : Ast.term := <% PrimInt63.int -> PrimInt63.int %>.
 
 Local Close Scope uint63_scope.
 Local Open Scope bs_scope.
@@ -815,9 +815,10 @@ Definition po_D13_holds : po_D13_ok = true := eq_refl.
 
     Part T has two halves, and they fail in opposite directions.  Each [TA] case
     is a type convertible to [eqb]'s but not syntactically equal to it, and must
-    be **accepted**.  Each [TR] case is a type no registered [eqb] may carry, and
-    must be **refused naming [eqb]**: the condition is per declaration, so a
-    refusal naming [toplevel] or naming the witness would be the wrong branch. *)
+    be **accepted**.  Each [TR] case is a type the registered operation may not
+    carry, and must be **refused naming that operation** ([eqb] for TR1 to TR5,
+    [add] for TR6 and TR7): the condition is per declaration, so a refusal
+    naming [toplevel] or naming the witness would be the wrong branch. *)
 
 Definition po_ty_run (ty : Ast.term) : string + string :=
   po_run po_normal (po_decl po_eqb_kn (po_with_type ty) po_env_prog).
@@ -915,7 +916,7 @@ Print po_TR6_ok.
 Definition po_TR6_holds : po_TR6_ok = true := eq_refl.
 
 Definition po_TR7 := Eval vm_compute in
-  po_run po_normal (po_decl po_add_kn (po_with_type po_int_to_int) po_add_prog).
+  po_run po_normal (po_decl po_add_kn (po_with_type po_int_int) po_add_prog).
 Print po_TR7.
 Definition po_TR7_ok : bool := Eval vm_compute in po_refused_at po_id_add po_TR7.
 Print po_TR7_ok.

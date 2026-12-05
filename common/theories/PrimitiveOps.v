@@ -85,9 +85,9 @@ Definition prim_op_denote (op : prim_op) (ls : list prim_lit) : option prim_resu
   | _, _ => None
   end.
 
-(** The tactic that decides every clause of [prim_op_denote]: a slice-1
-    operation takes at most two arguments, so three case splits on the argument
-    list and one on each literal exhaust the match. *)
+(** The tactic that decides every clause of [prim_op_denote]: every operation
+    takes at most two arguments, so three case splits on the argument list and
+    one on each literal exhaust the match. *)
 Local Ltac prim_op_cases op ls :=
   destruct op; destruct ls as [|l1 [|l2 [|l3 ls']]];
   try destruct l1; try destruct l2; cbn.
