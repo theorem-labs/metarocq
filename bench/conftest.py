@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 import bet1402
+import h1
 import ledger
 import podreport
 
@@ -213,6 +214,18 @@ class FakeManager:
         if not self.create_hidden:
             self.jobs_by_ns[namespace].append(job)
         return json.dumps(job)
+
+
+#: The H1 image repository the tests render with (``h1.REPO_ENV``); the build fixtures carry the same placeholder.
+TEST_H1_IMAGE_REPO = "registry.invalid/bet2428/h1-image"
+
+
+@pytest.fixture(autouse=True)
+def h1_image_repo(monkeypatch):
+    """Every renderer reads its image's repository from the environment (``bench/h1.py``)."""
+    monkeypatch.setenv(h1.REPO_ENV, TEST_H1_IMAGE_REPO)
+    return TEST_H1_IMAGE_REPO
+
 
 
 @pytest.fixture(scope="session")
