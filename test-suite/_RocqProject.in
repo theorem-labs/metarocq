@@ -52,10 +52,15 @@ positivity_red.v
 # primitive.v
 proj.v
 quotation_notations.v
+quote_rec_unchanged.v
 reduction_test.v
+# rocq22387/Forge.v
+# rocq22387/ForgeSig.v
 run_in_tactic.v
 safechecker_test.v
 safechecker_guard_test.v
+safechecker_implementation_lib.v
+safechecker_implementation.v
 # self_erasure.v
 sprop_tests.v
 template_partial.v

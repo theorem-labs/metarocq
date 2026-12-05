@@ -11,6 +11,7 @@ bugs: Makefile.rocq
 	bash check_assumptions.sh prim_ops_instance.v
 	bash check_fail_messages.sh coind_case.v
 	bash check_fail_messages.sh eta_f1.v
+	bash check_fail_messages.sh safechecker_implementation.v
 	bash check_opaque_unreadable.sh
 
 # SafeCheck aborts on an unreadable opaque body (also run by `bugs`).
@@ -47,6 +48,7 @@ TEST_SUITE_BLACKLIST := \
 	self_erasure.v \
 	primitive.v \
 	plugin-demo/.*.v \
+	rocq22387/.*.v \
 	opaque_unreadable.v \
 	opaque_unreadable_lib.v \
 	#
