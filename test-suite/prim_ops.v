@@ -11,22 +11,16 @@
     boolean one. This mirrors the kernel, which fires a primitive only when it is saturated and
     every argument is a value, and leaves an unsaturated or stuck application alone.
 
-    Part A reproduces computations of the kind that occur in reflexive proofs over hexadecimal
-    memory images: the byte count of a chunk, the bounds and nybble tests of a byte decoder, the
-    little-endian composition of a word, the bounds of a list of segments, and a count of words
-    scaled to bytes and back. Part B pins each operation at its boundary cases, and its separators
-    refuse a table entry that maps one operation onto another of its type: [leb] onto [ltb] and
-    back, [lsl] onto [lsr] and back, and [add], [mul] or [div] onto any of the eight operations of
-    the table of type [int -> int -> int]. Part C contains the operations that are *not* registered:
-    they must stay axioms, so their [Fail] must keep holding. Part D checks conversion: applications
-    that conversion decides by firing both sides, applications that beta reduction makes saturated
-    or whose arguments must reduce first, and unsaturated or stuck applications, which must stay as
-    they are. Parts E and F record two known completeness gaps, positivity and the guard through a
-    primitive operation; their [Fail] must keep holding.
+    Part A holds the computations of reflexive proofs over memory images; Part B, boundary cases and
+    separators, one per operation; Part C, the operations that are not registered, which must stay
+    axioms; Part D, conversion, saturation and stuck applications; Parts E and F, two known
+    completeness gaps, positivity and the guard through a primitive operation. The comment at each
+    Part, and at each group of tests, says what it checks.
 
     Each [MetaRocq SafeCheck] prints "Environment is well-formed …" when it succeeds. Each
-    [Fail MetaRocq SafeCheck] has an [(* expect: … *)] comment just before it, and
-    [check_fail_messages.sh] checks that the refusal [rocq repl] prints for it holds that text. *)
+    [Fail MetaRocq SafeCheck] follows an [(* expect: … *)] comment; [check_fail_messages.sh],
+    which the test-suite Makefile runs on this file, checks that the message of that [Fail] contains
+    the comment's text. *)
 
 From MetaRocq.Template Require Import Loader.
 From MetaRocq.SafeCheckerPlugin Require Import Loader.
@@ -195,10 +189,10 @@ MetaRocq SafeCheck po_div_max_max.
 MetaRocq SafeCheck po_div_max_one.
 MetaRocq SafeCheck po_div_unsigned.
 
-(** The separators of the eight operations of the table of type [int -> int -> int]: on the
-    arguments 7 and 2 they give eight different values (add 9, mul 14, div 3, land 2, lor 7,
-    lsl 28, lsr 1, sub 5), so an entry that maps one of [add], [mul] and [div] onto another
-    of them is refused here.  (6 and 3 would not separate: [div 6 3] and [land 6 3] are both 2.) *)
+(** The separators of the operation table's eight operations of type [int -> int -> int]: on the
+    arguments 7 and 2 they give eight different values (add 9, mul 14, div 3, land 2, lor 7, lsl 28,
+    lsr 1, sub 5), so an entry that maps one of [add], [mul] and [div] onto any other of the eight
+    is refused here.  (6 and 3 would not separate: [div 6 3] and [land 6 3] are both 2.) *)
 Definition po_add_sep : PrimInt63.eqb (PrimInt63.add 7 2) 9 = true := eq_refl.
 Definition po_mul_sep : PrimInt63.eqb (PrimInt63.mul 7 2) 14 = true := eq_refl.
 Definition po_div_sep : PrimInt63.eqb (PrimInt63.div 7 2) 3 = true := eq_refl.
