@@ -7,21 +7,26 @@
       c l_1 … l_n  ~>  v      when every l_i is a literal of the tag the operation expects
                               and the operation's denotation returns v,
 
-    read back as a literal for an integer or string result and as the registered constructor of
-    [bool] or [comparison] otherwise. This mirrors the kernel, which fires a primitive only when
-    it is saturated and every argument is a value, and leaves an unsaturated or stuck application
-    alone.
+    read back as a literal for an integer result and as the registered constructor of [bool] for a
+    boolean one. This mirrors the kernel, which fires a primitive only when it is saturated and
+    every argument is a value, and leaves an unsaturated or stuck application alone.
 
-    Part A reproduces the computations that occur in reflexive proofs over hexadecimal memory
-    images: the byte count of a chunk, the bounds and nybble tests of a byte decoder, the
-    little-endian composition of a word, and the bounds of a list of segments. Part B pins each
-    operation at its boundary cases, and separates operations of equal type from one another.
-    Part C contains the operations that are *not* registered: they must stay axioms, so their
-    [Fail] must keep holding. Part D checks the cases the checker must still refuse, and the ones
-    it must still accept.
+    Part A reproduces computations of the kind that occur in reflexive proofs over hexadecimal
+    memory images: the byte count of a chunk, the bounds and nybble tests of a byte decoder, the
+    little-endian composition of a word, the bounds of a list of segments, and a count of words
+    scaled to bytes and back. Part B pins each operation at its boundary cases, and its separators
+    refuse a table entry that maps one operation onto another of its type: [leb] onto [ltb] and
+    back, [lsl] onto [lsr] and back, and [add], [mul] or [div] onto any of the eight operations of
+    the table of type [int -> int -> int]. Part C contains the operations that are *not* registered:
+    they must stay axioms, so their [Fail] must keep holding. Part D checks conversion: applications
+    that conversion decides by firing both sides, applications that beta reduction makes saturated
+    or whose arguments must reduce first, and unsaturated or stuck applications, which must stay as
+    they are. Parts E and F record two known completeness gaps, positivity and the guard through a
+    primitive operation; their [Fail] must keep holding.
 
     Each [MetaRocq SafeCheck] prints "Environment is well-formed …" when it succeeds. Each
-    [Fail MetaRocq SafeCheck] prints the refusal, so the expected message appears in the log. *)
+    [Fail MetaRocq SafeCheck] has an [(* expect: … *)] comment just before it, and
+    [check_fail_messages.sh] checks that the refusal [rocq repl] prints for it holds that text. *)
 
 From MetaRocq.Template Require Import Loader.
 From MetaRocq.SafeCheckerPlugin Require Import Loader.
@@ -132,8 +137,8 @@ MetaRocq SafeCheck po_lsl_shifts.
 MetaRocq SafeCheck po_lsr_shifts.
 MetaRocq SafeCheck po_length_empty.
 
-(** [add], [mul] and [div] at zero, one below the limit, at the limit and past it.  [M] is
-    [max_int], 2^63 - 1. *)
+(** [add] and [mul] at zero, one below the limit, at the limit and past it; [div] by zero,
+    at zero, one below the limit and at the limit.  [M] is [max_int], 2^63 - 1. *)
 Definition po_add_zero      : PrimInt63.eqb (PrimInt63.add 0 0) 0 = true := eq_refl.
 Definition po_add_zero_r    : PrimInt63.eqb (PrimInt63.add 5 0) 5 = true := eq_refl.
 Definition po_add_below_max
@@ -190,7 +195,7 @@ MetaRocq SafeCheck po_div_max_max.
 MetaRocq SafeCheck po_div_max_one.
 MetaRocq SafeCheck po_div_unsigned.
 
-(** The separators of the eight integer operations of type [int -> int -> int]: on the
+(** The separators of the eight operations of the table of type [int -> int -> int]: on the
     arguments 7 and 2 they give eight different values (add 9, mul 14, div 3, land 2, lor 7,
     lsl 28, lsr 1, sub 5), so an entry that maps one of [add], [mul] and [div] onto another
     of them is refused here.  (6 and 3 would not separate: [div 6 3] and [land 6 3] are both 2.) *)
