@@ -83,11 +83,11 @@ Proof. reflexivity. Qed.
 Example pd_div_info : info Int63div = {| po_args := [primInt; primInt]; po_shape := SInt |}.
 Proof. reflexivity. Qed.
 
-Example pd_add_arity : arity Int63add = 2.
+Example pd_add_arity : arity Int63add = 2%nat.
 Proof. reflexivity. Qed.
-Example pd_mul_arity : arity Int63mul = 2.
+Example pd_mul_arity : arity Int63mul = 2%nat.
 Proof. reflexivity. Qed.
-Example pd_div_arity : arity Int63div = 2.
+Example pd_div_arity : arity Int63div = 2%nat.
 Proof. reflexivity. Qed.
 
 (** ** [div] is unsigned: [divs max_int 2] is [0], since [max_int] is [-1] as
