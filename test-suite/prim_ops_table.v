@@ -16,12 +16,12 @@
     [lor], [lsl], [lsr], [sub], [add], [mul] and [div] of [PrimInt63], and
     [length] and [get] of [PrimString].  Every other primitive has no entry,
     among them [PrimInt63.compare] and [PrimString.compare], [make] and [sub],
-    whose results need shapes the table does not have yet.
+    whose results need shapes the table does not have.
 
     This file reads the table through the quoter of [MetaRocq Quote Recursively]
     ([Constr_quoter]).  SafeCheck's own quoter ([Ast_quoter]) shares
-    [prim_op_of_kernel]; its mapping of each entry is held by the SafeCheck
-    rows of [prim_ops.v]. *)
+    [prim_op_of_kernel]; its mapping of each entry is held by the
+    [MetaRocq SafeCheck] commands of [prim_ops.v]. *)
 
 From MetaRocq.Utils Require Import utils bytestring.
 From MetaRocq.Common Require Import config Kernames Primitive PrimitiveOps.
@@ -76,7 +76,7 @@ Definition pt_cst_kn (t : Ast.term) : kername :=
 
 (** One row per constant: its kername and the entry the table must give it. *)
 Definition pt_rows : list (kername × option prim_op) := Eval vm_compute in [
-  (* Registered: the integer comparisons, bitwise operations and [sub]. *)
+  (* Registered: the eleven integer operations. *)
   (pt_cst_kn <% PrimInt63.eqb %>, Some Int63eq);
   (pt_cst_kn <% PrimInt63.ltb %>, Some Int63lt);
   (pt_cst_kn <% PrimInt63.leb %>, Some Int63le);
@@ -85,14 +85,13 @@ Definition pt_rows : list (kername × option prim_op) := Eval vm_compute in [
   (pt_cst_kn <% PrimInt63.lsl %>, Some Int63lsl);
   (pt_cst_kn <% PrimInt63.lsr %>, Some Int63lsr);
   (pt_cst_kn <% PrimInt63.sub %>, Some Int63sub);
-  (* Registered: the string operations [length] and [get]. *)
-  (pt_cst_kn <% PrimString.length %>, Some Stringlength);
-  (pt_cst_kn <% PrimString.get %>, Some Stringget);
-  (* Registered: integer [add], [mul] and [div]. *)
   (pt_cst_kn <% PrimInt63.add %>, Some Int63add);
   (pt_cst_kn <% PrimInt63.mul %>, Some Int63mul);
   (pt_cst_kn <% PrimInt63.div %>, Some Int63div);
-  (* The operations that need a [comparison] or a string result. *)
+  (* Registered: the string operations [length] and [get]. *)
+  (pt_cst_kn <% PrimString.length %>, Some Stringlength);
+  (pt_cst_kn <% PrimString.get %>, Some Stringget);
+  (* No entry: [PrimInt63.compare], [PrimString.compare], [make] and [sub]. *)
   (pt_cst_kn <% PrimInt63.compare %>, None);
   (pt_cst_kn <% PrimString.compare %>, None);
   (pt_cst_kn <% PrimString.make %>, None);
