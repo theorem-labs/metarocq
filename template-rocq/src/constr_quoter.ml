@@ -442,6 +442,9 @@ struct
        | Reification.POInt63lsl -> cInt63lsl
        | Reification.POInt63lsr -> cInt63lsr
        | Reification.POInt63sub -> cInt63sub
+       | Reification.POInt63add -> cInt63add
+       | Reification.POInt63mul -> cInt63mul
+       | Reification.POInt63div -> cInt63div
        | Reification.POStringlength -> cStringlength
        | Reification.POStringget -> cStringget)
 

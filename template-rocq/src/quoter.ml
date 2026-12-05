@@ -76,11 +76,13 @@ let prim_op_of_kernel (p : CPrimitives.t) : prim_op option =
   | CPrimitives.Int63lsl -> Some POInt63lsl
   | CPrimitives.Int63lsr -> Some POInt63lsr
   | CPrimitives.Int63sub -> Some POInt63sub
+  | CPrimitives.Int63add -> Some POInt63add
+  | CPrimitives.Int63mul -> Some POInt63mul
+  | CPrimitives.Int63div -> Some POInt63div
   | CPrimitives.Stringlength -> Some POStringlength
   | CPrimitives.Stringget -> Some POStringget
   (* Not in the table (§2 of the lane's design): no reduction rule fires. *)
   | CPrimitives.Int63head0 | CPrimitives.Int63tail0
-  | CPrimitives.Int63add | CPrimitives.Int63mul | CPrimitives.Int63div
   | CPrimitives.Int63mod | CPrimitives.Int63divs | CPrimitives.Int63mods
   | CPrimitives.Int63asr | CPrimitives.Int63lxor
   | CPrimitives.Int63addc | CPrimitives.Int63subc

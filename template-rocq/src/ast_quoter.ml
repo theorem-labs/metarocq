@@ -440,6 +440,9 @@ struct
     | Reification.POInt63lsl -> PrimitiveOps.Int63lsl
     | Reification.POInt63lsr -> PrimitiveOps.Int63lsr
     | Reification.POInt63sub -> PrimitiveOps.Int63sub
+    | Reification.POInt63add -> PrimitiveOps.Int63add
+    | Reification.POInt63mul -> PrimitiveOps.Int63mul
+    | Reification.POInt63div -> PrimitiveOps.Int63div
     | Reification.POStringlength -> PrimitiveOps.Stringlength
     | Reification.POStringget -> PrimitiveOps.Stringget
 

@@ -227,6 +227,9 @@ Register MetaRocq.Common.PrimitiveOps.Int63lor as metarocq.ast.prim_op.Int63lor.
 Register MetaRocq.Common.PrimitiveOps.Int63lsl as metarocq.ast.prim_op.Int63lsl.
 Register MetaRocq.Common.PrimitiveOps.Int63lsr as metarocq.ast.prim_op.Int63lsr.
 Register MetaRocq.Common.PrimitiveOps.Int63sub as metarocq.ast.prim_op.Int63sub.
+Register MetaRocq.Common.PrimitiveOps.Int63add as metarocq.ast.prim_op.Int63add.
+Register MetaRocq.Common.PrimitiveOps.Int63mul as metarocq.ast.prim_op.Int63mul.
+Register MetaRocq.Common.PrimitiveOps.Int63div as metarocq.ast.prim_op.Int63div.
 Register MetaRocq.Common.PrimitiveOps.Stringlength as metarocq.ast.prim_op.Stringlength.
 Register MetaRocq.Common.PrimitiveOps.Stringget as metarocq.ast.prim_op.Stringget.
 Register MetaRocq.Template.Ast.Env.mk_global_env as metarocq.ast.Build_global_env.
