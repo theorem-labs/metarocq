@@ -1,0 +1,221 @@
+{
+  "status": {
+    "conditions": [
+      {
+        "lastProbeTime": "2026-11-11T23:42:14Z",
+        "lastTransitionTime": "2026-11-11T23:42:14Z",
+        "message": "Job resumed",
+        "reason": "JobResumed",
+        "status": "False",
+        "type": "Suspended"
+      },
+      {
+        "lastProbeTime": "2026-11-11T23:44:14Z",
+        "lastTransitionTime": "2026-11-11T23:44:14Z",
+        "message": "Job was active longer than specified deadline",
+        "reason": "DeadlineExceeded",
+        "status": "True",
+        "type": "FailureTarget"
+      },
+      {
+        "lastProbeTime": "2026-11-11T23:44:45Z",
+        "lastTransitionTime": "2026-11-11T23:44:45Z",
+        "message": "Job was active longer than specified deadline",
+        "reason": "DeadlineExceeded",
+        "status": "True",
+        "type": "Failed"
+      }
+    ],
+    "failed": 1,
+    "ready": 0,
+    "startTime": "2026-11-11T23:42:14Z",
+    "terminating": 0,
+    "uncountedTerminatedPods": {}
+  },
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+    "creationTimestamp": "2026-11-11T23:42:13Z",
+    "generation": 2,
+    "labels": {
+      "theorem.dev/omp-session": "01a1ccf0-6094-7462-94a2-3f2e1a06617a",
+      "kueue.x-k8s.io/queue-name": "legion",
+      "theorem.dev/issue": "BET-2428",
+      "theorem.dev/bench-intent": "c2e6b8f1d4a3",
+      "theorem.dev/kind": "bet2428-bench-check"
+    },
+    "name": "bet2428-bench-check-66799c56d6f7-r4t8w",
+    "namespace": "grade",
+    "resourceVersion": "1794440685532431006",
+    "uid": "9a8b7c6d-5e4f-4a3b-9c2d-1e0f2a3b4c5d",
+    "generateName": "bet2428-bench-check-66799c56d6f7-"
+  },
+  "spec": {
+    "activeDeadlineSeconds": 3600,
+    "backoffLimit": 0,
+    "completionMode": "NonIndexed",
+    "completions": 1,
+    "manualSelector": false,
+    "parallelism": 1,
+    "podFailurePolicy": {
+      "rules": [
+        {
+          "action": "FailJob",
+          "onPodConditions": [
+            {
+              "status": "True",
+              "type": "DisruptionTarget"
+            }
+          ]
+        }
+      ]
+    },
+    "podReplacementPolicy": "Failed",
+    "selector": {
+      "matchLabels": {
+        "batch.kubernetes.io/controller-uid": "9a8b7c6d-5e4f-4a3b-9c2d-1e0f2a3b4c5d"
+      }
+    },
+    "suspend": false,
+    "template": {
+      "metadata": {
+        "annotations": {
+          "cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
+          "kueue.x-k8s.io/workload": "job-t1-end-deadline-5bfc4",
+          "node.gke.io/enable-writable-cgroups.main": "true"
+        },
+        "labels": {
+          "batch.kubernetes.io/controller-uid": "9a8b7c6d-5e4f-4a3b-9c2d-1e0f2a3b4c5d",
+          "batch.kubernetes.io/job-name": "bet2428-bench-check-66799c56d6f7-r4t8w",
+          "controller-uid": "9a8b7c6d-5e4f-4a3b-9c2d-1e0f2a3b4c5d",
+          "theorem.dev/omp-session": "01a1ccf0-6094-7462-94a2-3f2e1a06617a",
+          "job-name": "bet2428-bench-check-66799c56d6f7-r4t8w",
+          "kueue.x-k8s.io/cluster-queue-name": "grade-legion",
+          "kueue.x-k8s.io/local-queue-name": "legion",
+          "kueue.x-k8s.io/podset": "main",
+          "theorem.dev/issue": "BET-2428",
+          "theorem.dev/bench-intent": "c2e6b8f1d4a3",
+          "theorem.dev/kind": "bet2428-bench-check"
+        }
+      },
+      "spec": {
+        "automountServiceAccountToken": false,
+        "containers": [
+          {
+            "command": [
+              "/bin/bash",
+              "-c",
+              "sleep 1800"
+            ],
+            "env": [
+              {
+                "name": "POD_NAME",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.name"
+                  }
+                }
+              },
+              {
+                "name": "NODE_NAME",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "spec.nodeName"
+                  }
+                }
+              },
+              {
+                "name": "HOST_IP",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "status.hostIP"
+                  }
+                }
+              },
+              {
+                "name": "HOST_IPS",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "status.hostIPs"
+                  }
+                }
+              },
+              {
+                "name": "POD_IP",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "status.podIP"
+                  }
+                }
+              }
+            ],
+            "image": "us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/ubuntu@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "main",
+            "resources": {
+              "limits": {
+                "cpu": "1",
+                "ephemeral-storage": "2Gi",
+                "memory": "1Gi"
+              },
+              "requests": {
+                "cpu": "1",
+                "ephemeral-storage": "2Gi",
+                "memory": "1Gi"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "privileged": false,
+              "procMount": "Unmasked"
+            },
+            "terminationMessagePath": "/dev/termination-log",
+            "terminationMessagePolicy": "File"
+          }
+        ],
+        "dnsPolicy": "ClusterFirst",
+        "enableServiceLinks": false,
+        "hostUsers": false,
+        "nodeSelector": {
+          "cloud.google.com/compute-class": "grade",
+          "cloud.google.com/gke-nodepool": "grade-spot",
+          "node.gke.io/enable-writable-cgroups": "true"
+        },
+        "restartPolicy": "Never",
+        "schedulerName": "default-scheduler",
+        "securityContext": {
+          "appArmorProfile": {
+            "type": "Unconfined"
+          },
+          "seccompProfile": {
+            "type": "Unconfined"
+          }
+        },
+        "serviceAccount": "grade-jobs",
+        "serviceAccountName": "grade-jobs",
+        "terminationGracePeriodSeconds": 30,
+        "tolerations": [
+          {
+            "effect": "NoSchedule",
+            "key": "grade",
+            "operator": "Equal",
+            "value": "true"
+          },
+          {
+            "effect": "NoSchedule",
+            "key": "cloud.google.com/compute-class",
+            "operator": "Equal",
+            "value": "grade"
+          }
+        ]
+      }
+    },
+    "ttlSecondsAfterFinished": 86400,
+    "managedBy": "kueue.x-k8s.io/multikueue"
+  }
+}

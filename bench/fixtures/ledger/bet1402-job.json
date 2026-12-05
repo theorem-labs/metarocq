@@ -1,0 +1,65 @@
+{
+ "active_deadline_seconds": 37800,
+ "cluster": "theorem-us-central1",
+ "created_at": "2026-12-02T00:47:59Z",
+ "format": 1,
+ "image": "us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/bet64-etak-ctl@sha256:306718f60f70cb0a9d20816e75fca57bf61cb2d3e3afcc1287b689139c874c49",
+ "job": "bet1402-batch-f-h0f-35d459",
+ "kind": "batch",
+ "namespace": "grade",
+ "pods": [
+  {
+   "conditions": [
+    {
+     "reason": null,
+     "status": "False",
+     "type": "PodReadyToStartContainers"
+    },
+    {
+     "reason": "PodCompleted",
+     "status": "True",
+     "type": "Initialized"
+    },
+    {
+     "reason": "PodCompleted",
+     "status": "False",
+     "type": "Ready"
+    },
+    {
+     "reason": "PodCompleted",
+     "status": "False",
+     "type": "ContainersReady"
+    },
+    {
+     "reason": null,
+     "status": "True",
+     "type": "PodScheduled"
+    }
+   ],
+   "end": "2026-12-02T00:48:48Z",
+   "end_source": "pod",
+   "image_id": "us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/bet64-etak-ctl@sha256:306718f60f70cb0a9d20816e75fca57bf61cb2d3e3afcc1287b689139c874c49",
+   "image_source": "pod",
+   "instance_type": "m1-megamem-96",
+   "name": "bet1402-batch-f-h0f-35d459-lns6c",
+   "node": "gke-theorem-us-central1-grade-spot-m1-8654f842-cn96",
+   "phase": "Succeeded",
+   "reason": "Completed",
+   "start": "2026-12-02T00:48:02Z"
+  }
+ ],
+ "queue": "legion",
+ "read_at": "2026-12-02T01:44:42Z",
+ "run_ids": [
+  "f-h0f-inv2-d34830a01e73-bottom",
+  "f-h0f-inv2-173b7cf65701-bottom",
+  "f-h0f-inv2-1553ae457f5d-bottom",
+  "f-h0f-inv2-80917e0eea84-bottom",
+  "f-h0f-inv2-333d6ca7bbe0-bottom",
+  "f-h0f-inv2-3d09aeed2b0e-bottom",
+  "f-h0f-inv2-3d09aeed2b0e-contradiction",
+  "f-h0f-inv2-d1efcc74ec40-Applied.result",
+  "f-h0f-inv2-d1efcc74ec40-bottom",
+  "f-h0f-inv2-d1efcc74ec40-contradiction"
+ ]
+}
