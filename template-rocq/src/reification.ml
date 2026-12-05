@@ -7,6 +7,7 @@
 type prim_op =
   | POInt63eq | POInt63lt | POInt63le
   | POInt63land | POInt63lor | POInt63lsl | POInt63lsr | POInt63sub
+  | POInt63add | POInt63mul | POInt63div
   | POStringlength | POStringget
 
 module type Reification =

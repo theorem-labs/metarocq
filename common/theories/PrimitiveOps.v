@@ -20,7 +20,7 @@ From Equations.Prop Require Import Classes EqDecInstances.
 (** The registered operations. *)
 Variant prim_op :=
   | Int63eq | Int63lt | Int63le
-  | Int63land | Int63lor | Int63lsl | Int63lsr | Int63sub
+  | Int63land | Int63lor | Int63lsl | Int63lsr | Int63sub | Int63add | Int63mul | Int63div
   | Stringlength | Stringget.
 Derive NoConfusion EqDec for prim_op.
 
@@ -36,7 +36,7 @@ Definition info (op : prim_op) : prim_op_info :=
   match op with
   | Int63eq | Int63lt | Int63le =>
       {| po_args := [primInt; primInt]; po_shape := SBool |}
-  | Int63land | Int63lor | Int63lsl | Int63lsr | Int63sub =>
+  | Int63land | Int63lor | Int63lsl | Int63lsr | Int63sub | Int63add | Int63mul | Int63div =>
       {| po_args := [primInt; primInt]; po_shape := SInt |}
   | Stringlength => {| po_args := [primString]; po_shape := SInt |}
   | Stringget => {| po_args := [primString; primInt]; po_shape := SInt |}
@@ -77,14 +77,17 @@ Definition prim_op_denote (op : prim_op) (ls : list prim_lit) : option prim_resu
   | Int63lsl, [LInt i; LInt j] => Some (RInt (PrimInt63.lsl i j))
   | Int63lsr, [LInt i; LInt j] => Some (RInt (PrimInt63.lsr i j))
   | Int63sub, [LInt i; LInt j] => Some (RInt (PrimInt63.sub i j))
+  | Int63add, [LInt i; LInt j] => Some (RInt (PrimInt63.add i j))
+  | Int63mul, [LInt i; LInt j] => Some (RInt (PrimInt63.mul i j))
+  | Int63div, [LInt i; LInt j] => Some (RInt (PrimInt63.div i j))
   | Stringlength, [LString s] => Some (RInt (PrimString.length s))
   | Stringget, [LString s; LInt i] => Some (RInt (PrimString.get s i))
   | _, _ => None
   end.
 
-(** The tactic that decides every clause of [prim_op_denote]: a slice-1
-    operation takes at most two arguments, so three case splits on the argument
-    list and one on each literal exhaust the match. *)
+(** The tactic that decides every clause of [prim_op_denote]: every operation
+    takes at most two arguments, so three case splits on the argument list and
+    one on each literal exhaust the match. *)
 Local Ltac prim_op_cases op ls :=
   destruct op; destruct ls as [|l1 [|l2 [|l3 ls']]];
   try destruct l1; try destruct l2; cbn.
