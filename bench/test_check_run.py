@@ -1,0 +1,994 @@
+"""``check_run.py``: 5.2's gate one case per row (``test_check_inputs`` and its declaration, driver and perf rows), the
+four kind/profile combinations (``test_profiled_declaration``), 5.3's steps one case per row (``test_step_failures``),
+the beat thread, the sampler, the bucket client, and a record written by the runner read back by ``read_record``.
+
+Every case's config is ``render_job``'s (``make_runs``, ``config_doc``, ``staged_files``): objects.json is BET-1402's
+at ``e68f6769c57e``, F's rows and run records the private fixture store's (``private_fixtures.root()``; a store not
+fetched fails this module with the fetch command), the build.json F's (``build/fixtures/``), the build's and the tree's
+sizes and sha256 F's record's. Objects, requires and declarations are read from that data, never written as literals:
+this public repository holds no r188 content. BET-1402's ``runner`` is the real module; the bucket, the pod's cgroups
+and processes (``FakeHost``: no fork, no cgroup, no kill) and the beat thread are fakes.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import re
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+from typing import NamedTuple
+
+import pytest
+
+import bet1402
+import check_run as cr
+import h1
+import podreport
+import private_fixtures
+import render_job
+
+BENCH = Path(__file__).resolve().parent
+STORE = private_fixtures.root()
+ROWS = cr.read_f_rows((STORE / "f_rows.json").read_bytes())
+#: The first object of objects.json, which F accepts, and another that F accepts.
+FAST, OTHER = [name for name, row in ROWS.items() if row["verdict"]["verdict"] == "accepted"][:2]
+ENTRY = ROWS[FAST]["object_entry"]
+#: A qualified declaration of FAST (its first root, by its checker prefix), and its last identifier alone.
+DECL = ENTRY["checker_prefix"] + ENTRY["roots"][0]
+SHORT = DECL.rsplit(".", 1)[1]
+F = "66799c56d6f73adcaef876c1328b96e2180c5837"
+INTENT, JOB = "0123456789ab", "bet2428-bench-check-0123456789ab"
+POD = JOB + "-x7k2p"
+ROCQ = "/opt/opam-root/harness/bin/rocq"
+PERF_PATH = "/usr/bin/perf"
+NODE = "gke-theorem-us-central-grade-ondemand-2065fe1f-pphq"
+BUILD_OBJECT = "results/BET-1402/builds/H1-F/metarocq.tar.gz"
+BUILD_SHA = "a29607a091b449933e78385310f5812dc82271784930c20ce91c3cf80f7e0b6c"
+BUILD_SIZE, TREE_SIZE = 150041823, 841723039
+BUILD_JSON = (BENCH / "build" / "fixtures" / "bet1402-H1-F-build.json").read_bytes()
+STACK = f"Max stack size            {16 << 30}          {16 << 30}          bytes\n"
+EVENTS = "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n"
+EVENTS_KILLED = "low 0\nhigh 0\nmax 3\noom 1\noom_kill 1\noom_group_kill 0\n"
+NOW = "2026-12-06T00:00:00Z"
+QMAP = ENTRY["qmaps"][0]
+
+
+class Blob(NamedTuple):
+    """A large object of the fake bucket: what ``runner.download`` reports for it, not its bytes."""
+
+    size: int
+    sha256: str
+
+
+def _md5(data: bytes) -> str:
+    return base64.b64encode(hashlib.md5(data).digest()).decode()
+
+
+class FakeBucket:
+    """``check_run.GcsBucket``'s interface over ``store``: ``fail[method][name]`` raises ``BucketError`` that many
+    times (always, for -1); a name in ``broken`` downloads as ``runner.download`` reports a failed download."""
+
+    def __init__(self, store: dict):
+        self.store = store
+        self.fail: dict = {"list": {}, "read": {}, "stat": {}, "download": {}, "put": {}}
+        self.broken: set = set()
+        self.puts: list = []
+
+    def _check(self, method: str, name: str) -> None:
+        left = self.fail[method].get(name, 0)
+        if left:
+            self.fail[method][name] = left - 1 if left > 0 else left
+            raise cr.BucketError(f"{method} {name}: TimeoutError: timed out")
+
+    def list(self, prefix):
+        self._check("list", prefix)
+        return sorted(name for name in self.store if name.startswith(prefix))
+
+    def read(self, name):
+        self._check("read", name)
+        return self.store.get(name)
+
+    def stat(self, name):
+        self._check("stat", name)
+        value = self.store.get(name)
+        if value is None:
+            return None
+        return {"size": value.size, "md5Hash": None} if isinstance(value, Blob) else {"size": len(value), "md5Hash": _md5(value)}
+
+    def download(self, name, dest):
+        self._check("download", name)
+        value = self.store.get(name)
+        if value is None or name in self.broken:
+            return {"download_ok": False, "size": None, "sha256": None}
+        Path(dest).write_bytes(value if isinstance(value, bytes) else b"a large object")
+        if isinstance(value, Blob):
+            return {"download_ok": True, "size": value.size, "sha256": value.sha256}
+        return {"download_ok": True, "size": len(value), "sha256": hashlib.sha256(value).hexdigest()}
+
+    def put(self, local, name):
+        self.puts.append(name)
+        self._check("put", name)
+        if name in self.store:
+            raise cr.BucketError(f"upload {name}: HTTP 412")
+        self.store[name] = Path(local).read_bytes()
+
+
+class FakeChild:
+    """``runner.Child``: ready (stack set, leaf joined) as the host says; ``run`` writes the output and ends as the
+    host says (by itself, at the time cap, at the leaf's OOM kill)."""
+
+    def __init__(self, host, argv, cwd, env, leaf, output):
+        self.host, self.argv, self.cwd, self.env, self.output = host, argv, cwd, env, output
+        self.ready = host.child_ready
+        self.limits = host.limits if host.child_ready else None
+        self.pid, self.aborted, self.time_cap = 4242, False, None
+        host.children.append(self)
+
+    def abort(self):
+        self.aborted = True
+
+    def run(self, leaf, time_cap):
+        self.time_cap = time_cap
+        Path(self.output).write_text(self.host.output_text, encoding="utf-8")
+        if self.argv[0] == PERF_PATH:
+            (Path(self.cwd) / "perf.data").write_bytes(b"PERFILE2")
+        if self.host.during_run is not None:
+            self.host.during_run(self)
+        end = self.host.end
+        if end == "oom":
+            self.host.files[f"{leaf}/memory.events.local"] = EVENTS_KILLED
+        usage = SimpleNamespace(ru_utime=30.0, ru_stime=0.225, ru_maxrss=2566088)
+        return {"status": 9 if end in ("time", "oom") else 0, "usage": usage,
+                "wall": float(time_cap) if end == "time" else 30.246,
+                "timer_fired": end == "time", "child_exit_seen_first": end != "time"}
+
+
+class FakeHost:
+    """``check_run.PodHost``: the leaf, the child and the files it reads, each scripted; ``unreadable`` paths read as
+    a failed read (None)."""
+
+    def __init__(self):
+        self.env = {"PATH": "/opt/opam-root/harness/bin:/usr/bin"}
+        self.leaf = "/sys/fs/cgroup/bet1402-run-0a0b0c0d0e0f"
+        self.leaf_answer = None
+        self.child_ready, self.limits = True, STACK
+        self.end, self.output_text, self.during_run = "self", "Environment is well-formed\n", None
+        self.files, self.unreadable = {}, set()
+        self.children, self.killed, self.extracted, self.removed, self.ran = [], [], [], [], []
+        self.perf_answer: object = (0, b"", b"")
+        self.report_answer: object = (0, b"# perf report\n", b"")
+
+    def child_environ(self, spec):
+        assert spec == {"kind": "opam", "root": "/opt/opam-root", "switch": "harness"}
+        return dict(self.env)
+
+    def which(self, name, path):
+        return {"rocq": ROCQ, "perf": PERF_PATH}.get(name)
+
+    def extract(self, archive, dest):
+        self.extracted.append(dest)
+        return 3
+
+    def make_leaf(self, memory_max):
+        if self.leaf_answer is not None:
+            return self.leaf_answer
+        leaf = self.leaf
+        self.files.update({f"{leaf}/memory.peak": "2570354688\n", f"{leaf}/memory.events.local": EVENTS,
+                           f"{leaf}/memory.current": "1000\n", f"{leaf}/cgroup.procs": "4242\n",
+                           "/proc/4242/status": "Name:\trocq\nVmRSS:\t  2566088 kB\nVmStk:\t   1024 kB\n"})
+        return leaf, {"made": True, "path": leaf, "memory_max": f"{memory_max}\n", "memory_swap_max": "0\n",
+                      "memory_events_local": EVENTS}
+
+    def remove_leaf(self, path):
+        self.removed.append(path)
+
+    def child(self, argv, cwd, env, leaf, output):
+        return FakeChild(self, argv, cwd, env, leaf, output)
+
+    def read(self, path):
+        return None if path in self.unreadable else self.files.get(path)
+
+    def kill_leaf(self, leaf):
+        self.killed.append(leaf)
+
+    def run(self, argv, *, cwd, env, timeout):
+        self.ran.append(argv)
+        answer = self.perf_answer if argv[:2] == ["perf", "stat"] else self.report_answer
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+class FakeBeater:
+    """``podreport.Beater`` as ``check_run`` reads it: ``exited``, a count of failed writes, ``on_exit``."""
+
+    def __init__(self, on_exit):
+        self.on_exit, self.exited, self.failed_writes = on_exit, threading.Event(), 0
+
+    def start(self):
+        pass
+
+    def stop(self, timeout=None):
+        self.exited.set()
+
+
+class World:
+    """One Job's inputs as production makes them, the fake bucket that holds them, and the fakes of the pod."""
+
+    def __init__(self, tmp_path: Path, runner):
+        self.tmp, self.runner = tmp_path, runner
+        self.staged = render_job.staged_files()
+        self.rows = cr.read_f_rows(self.staged["f_rows.json"])
+        self.entries = cr.read_objects(self.staged["objects.json"])
+        self.tree = render_job.tree_of_r188()
+        self.build = render_job.Build(BUILD_OBJECT, BUILD_SHA, BUILD_OBJECT.rpartition("/")[0] + "/build.json",
+                                      hashlib.sha256(BUILD_JSON).hexdigest(), F)
+        self.store = {BUILD_OBJECT: Blob(BUILD_SIZE, BUILD_SHA), self.build.build_json_object: BUILD_JSON,
+                      self.tree["object"]: Blob(TREE_SIZE, cr.TREE_SHA256)}
+        self.bucket, self.host = FakeBucket(self.store), FakeHost()
+        self.beaters, self.sleeps, self.planted, self.probe = [], [], None, False
+
+    def runs(self, objects=(FAST,), kind="object", profile="none", declaration=None, planted_cap=None):
+        return render_job.make_runs(list(objects), kind=kind, profile=profile, declaration=declaration, probe_run=None,
+                                    planted_cap=planted_cap, build=self.build, entries=self.entries, rows=self.rows)
+
+    def config(self, runs):
+        config = render_job.config_doc(runs, self.build, self.staged, self.tree)
+        for key, name in (("objects", "objects.json"), ("f_rows", "f_rows.json")):
+            self.store.setdefault(config[key]["object"], self.staged[name])
+        return config
+
+    def job(self, config, *, runner="real", driver_refused=None, client=None, pod=POD):
+        runner = self.runner if runner == "real" else runner
+        reporter = SimpleNamespace(pod=podreport.Pod(podreport.ISSUE_ROOT + "pre-drivers/", JOB, pod, INTENT))
+        bucket = self.bucket if runner is not None else cr.GcsBucket(None, client)
+
+        def beater(on_exit):
+            self.beaters.append(FakeBeater(on_exit))
+            return self.beaters[-1]
+
+        return cr.CheckJob(config, environ={cr.NODE_ENV: NODE}, reporter=reporter, bucket=bucket, host=self.host,
+                           runner=runner, driver_refused=driver_refused,
+                           metadata=lambda path, timeout: (200, b"projects/1/machineTypes/n2-highmem-80"),
+                           work=str(self.tmp / "work"), clock=lambda: NOW, monotonic=lambda: 0.0,
+                           sleep=self.sleeps.append, make_beater=beater, planted=self.planted, probe=self.probe)
+
+    def record(self, run_id, pod=POD):
+        return cr.read_record(self.store[f"{cr.run_dir(run_id)}{pod}/record.json"])
+
+    def written(self, run_id):
+        return sorted(name[len(cr.run_dir(run_id)):] for name in self.store if name.startswith(cr.run_dir(run_id)))
+
+
+@pytest.fixture
+def runner(bet):
+    return bet["runner"]
+
+
+@pytest.fixture
+def world(tmp_path, runner):
+    return World(tmp_path, runner)
+
+
+def test_constants_equal_their_owners(runner):
+    root = bet1402.checkout()
+    assert cr.H1_IMAGE_DIGEST == h1.IMAGE_DIGEST
+    objects = (root / "scripts/metarocq_measurement/answers/r188/objects.json").read_bytes()
+    assert hashlib.sha256(objects).hexdigest() == cr.OBJECTS_SHA256
+    compiled = json.loads((root / "scripts/metarocq_measurement/answers/r188/compile.json").read_bytes())
+    assert compiled["tree"]["sha256"] == cr.TREE_SHA256
+    assert runner.STACK_BYTES == 16 << 30 and runner.CHECK_FILE == "bet1402_check.v"
+
+
+# --- 5.2: the inputs, one case per row -----------------------------------------------------------------------------
+
+
+def _store(name):
+    """The store's name of an input of the World: ``objects``, ``f_rows``, ``build``, ``build.json`` or ``tree``."""
+    def of(world, config):
+        return {"objects": config["objects"]["object"], "f_rows": config["f_rows"]["object"], "build": BUILD_OBJECT,
+                "build.json": world.build.build_json_object, "tree": world.tree["object"]}[name]
+    return of
+
+
+def _delete(name):
+    return lambda w, c, r: w.store.pop(_store(name)(w, c))
+
+
+def _empty(name):
+    return lambda w, c, r: w.store.__setitem__(_store(name)(w, c), Blob(0, hashlib.sha256(b"").hexdigest())
+                                                if name in ("build", "tree") else b"")
+
+
+def _other(name):
+    return lambda w, c, r: w.store.__setitem__(_store(name)(w, c), Blob(10, "2" * 64)
+                                                if name in ("build", "tree") else b'{"format": 1}')
+
+
+def _broken(name):
+    return lambda w, c, r: w.bucket.broken.add(_store(name)(w, c))
+
+
+def _times_out(name):
+    return lambda w, c, r: w.bucket.fail["stat"].__setitem__(_store(name)(w, c), -1)
+
+
+def _run(**values):
+    def change(w, c, run):
+        for key, value in values.items():
+            if value is _ABSENT:
+                run.pop(key, None)
+            else:
+                run[key] = value
+    return change
+
+
+def _caps(**values):
+    def change(w, c, run):
+        caps = dict(run["caps"])
+        for key, value in values.items():
+            if value is _ABSENT:
+                caps.pop(key)
+            else:
+                caps[key] = value
+        run["caps"] = caps
+    return change
+
+
+_ABSENT = object()
+
+
+def _another_tree(w, c, run):
+    """The config names another tree, and the bucket holds that tree's bytes: 5.2 passes only c8d5adb5."""
+    c["tree"] = {"object": "results/BET-1402/w5/other/compiled-tree.tar.gz", "sha256": "4" * 64}
+    w.store[c["tree"]["object"]] = Blob(TREE_SIZE, "4" * 64)
+
+
+def _another_objects(w, c, run):
+    """The config names another objects.json, and the bucket holds its bytes: 5.2 passes only a0954407."""
+    body = w.staged["objects.json"] + b"\n"
+    c["objects"] = {"object": cr.driver_object(hashlib.sha256(body).hexdigest(), "objects.json"),
+                    "sha256": hashlib.sha256(body).hexdigest()}
+    w.store[c["objects"]["object"]] = body
+
+
+def _entry_require(w, c, run):
+    run["object_entry"] = {**run["object_entry"], "require": run["object_entry"]["require"] + "_other"}
+
+
+INPUT_ROWS = {
+    "image H1's: pass": (None, None),
+    "image another digest": (lambda w, c, r: c.__setitem__("image_digest", "sha256:" + "0" * 64), "image"),
+    "image none read": (lambda w, c, r: c.__setitem__("image_digest", None), "image"),
+    "objects.json at its sha256: pass": (None, None),
+    "objects.json absent": (_delete("objects"), "objects: absent"),
+    "objects.json empty": (_empty("objects"), "objects: empty"),
+    "objects.json other sha256": (lambda w, c, r: c["objects"].__setitem__("sha256", "1" * 64), "objects: sha256"),
+    "objects.json download fails": (_broken("objects"), "objects: download"),
+    "objects.json of another sha256 that its bytes match": (_another_objects, "objects: sha256"),
+    "object one of the 60: pass": (None, None),
+    "object absent": (_run(object=_ABSENT), "object"),
+    "object not among the 60": (_run(object="no_such_object"), "object"),
+    "object two names": (_run(object=f"{FAST} {OTHER}"), "object"),
+    "object entry not objects.json's": (_entry_require, "object"),
+    "forged case, kind object": (_run(object="bet287-sc_loop"), "object"),
+    "forged case, kind declaration": (_run(object="bet287-sc_loop", kind="declaration"), "object"),
+    "build at the Job's sha256: pass": (None, None),
+    "build absent (404)": (_delete("build"), "build: absent"),
+    "build empty": (_empty("build"), "build: empty"),
+    "build other sha256": (_other("build"), "build: sha256"),
+    "build download fails": (_broken("build"), "build: download"),
+    "build download times out": (_times_out("build"), "build: download"),
+    "build.json other sha256": (_other("build.json"), "build: build.json: sha256"),
+    "tree at c8d5adb5: pass": (None, None),
+    "tree absent": (_delete("tree"), "tree: absent"),
+    "tree empty": (_empty("tree"), "tree: empty"),
+    "tree other sha256": (_other("tree"), "tree: sha256"),
+    "tree download fails": (_broken("tree"), "tree: download"),
+    "tree download times out": (_times_out("tree"), "tree: download"),
+    "a tree of another sha256 that its bytes match": (_another_tree, "tree: sha256"),
+    "kind object: pass": (None, None),
+    "kind absent": (_run(kind=_ABSENT), "kind"),
+    "kind empty": (_run(kind=""), "kind"),
+    "kind perf": (_run(kind="perf"), "kind"),
+    "kind another word": (_run(kind="objects"), "kind"),
+    "profile none: pass": (None, None),
+    "profile absent": (_run(profile=_ABSENT), "profile"),
+    "profile empty": (_run(profile=""), "profile"),
+    "profile another word": (_run(profile="full"), "profile"),
+    "a declaration given to kind object": (_run(declaration=DECL), "declaration"),
+    "time cap 19,780: pass": (None, None),
+    "time cap absent": (_caps(time_seconds=_ABSENT), "caps"),
+    "time cap 0": (_caps(time_seconds=0), "caps"),
+    "time cap negative": (_caps(time_seconds=-1), "caps"),
+    "time cap not a number": (_caps(time_seconds="19780"), "caps"),
+    "time cap 19,781": (_caps(time_seconds=19781), "caps"),
+    "a test cap without the label": (_caps(time_seconds=60), "caps"),
+    "memory cap F's row: pass": (None, None),
+    "memory cap absent": (_caps(memory_bytes=_ABSENT), "caps"),
+    "memory cap not a number": (_caps(memory_bytes="126976000000"), "caps"),
+    "memory cap another value": (_caps(memory_bytes=257698037760), "caps"),
+    "f_rows.json of other bytes": (_other("f_rows"), "caps: f_rows.json: sha256"),
+    "run id the inputs give: pass": (None, None),
+    "run id another": (_run(run_id=f"{F[:12]}-{FAST}-object-none-none-cap19779"), "run id"),
+}
+
+
+@pytest.mark.parametrize("row", list(INPUT_ROWS))
+def test_check_inputs(world, row):
+    change, refused = INPUT_ROWS[row]
+    config = world.config(world.runs())
+    run = config["runs"][0]
+    if change is not None:
+        change(world, config, run)
+    assert world.job(config).run_one(run).kind == "recorded"
+    record = world.record(run["run_id"])
+    assert record["input_refused"] == refused
+    if refused is None:
+        assert record["exit_status"] == 0 and len(world.host.children) == 1
+    else:
+        assert world.host.children == [] and record["exit_status"] is None
+        assert world.written(run["run_id"]) == [f"{POD}/done.json", f"{POD}/pod.log", f"{POD}/record.json"]
+
+
+def test_check_inputs_test_cap_with_its_label(world):
+    """A test cap of 1 to 19,779 s passes with the planted label ``cap`` (the run id names the cap)."""
+    world.planted = "cap"
+    for seconds in (1, 60, 19779):
+        config = world.config(world.runs(planted_cap=seconds))
+        run = config["runs"][0]
+        world.job(config).run_one(run)
+        record = world.record(run["run_id"])
+        assert (record["input_refused"], record["caps"]["time_seconds"], record["planted"]) == (None, seconds, "cap")
+        assert world.host.children[-1].time_cap == seconds
+
+
+def _probe_run(world, names):
+    """A finished probe run of FAST at F's build, written by check_run itself, whose output names ``names``."""
+    world.probe = True
+    lines = [f"{cr.PROBE_PREFIX}{json.dumps({'ev': 'decl-start', 'name': name, 'pos': i})}" for i, name in enumerate(names)]
+    world.host.output_text = "\n".join([*lines, "Environment is well-formed"]) + "\n"
+    config = world.config(world.runs())
+    assert world.job(config, pod="probe-pod").run_one(config["runs"][0]).kind == "recorded"
+    world.probe, world.host.output_text = False, "Environment is well-formed\n"
+    world.host.children.clear()
+
+
+DECLARATION_ROWS = {
+    "a qualified name the probe read names: pass": (DECL, 7200, None),
+    "declaration absent": (_ABSENT, 7200, "declaration"),
+    "declaration empty": ("", 7200, "declaration"),
+    "declaration not qualified": (SHORT, 7200, "declaration"),
+    "declaration absent from the probe read": ("Corelib.Init.Logic.not_named", 7200, "declaration"),
+    "declaration time cap 19,780": (DECL, 19780, "caps"),
+    "declaration time cap 7,199": (DECL, 7199, "caps"),
+    "declaration time cap 7,201": (DECL, 7201, "caps"),
+}
+
+
+@pytest.mark.parametrize("row", list(DECLARATION_ROWS))
+def test_check_inputs_declaration_rows(world, row):
+    """kind=declaration: a qualified name that a probe read of the same object at the same build names passes; its
+    cap is 7,200 s and no other."""
+    declaration, seconds, refused = DECLARATION_ROWS[row]
+    # The probe read names an unqualified declaration too (no real probe line does), so that the "not qualified" row
+    # is refused by the qualified-name rule itself, not by the probe read.
+    _probe_run(world, names=(DECL, "Corelib.Init.Logic.eq", SHORT))
+    config = world.config(world.runs(kind="declaration", declaration=DECL))
+    run = config["runs"][0]
+    if declaration is _ABSENT:
+        del run["declaration"]
+    else:
+        run["declaration"] = declaration
+        if declaration:
+            run["run_id"] = cr.run_id(F, FAST, "declaration", declaration, "none", seconds)
+    run["caps"] = {**run["caps"], "time_seconds": seconds}
+    assert world.job(config).run_one(run).kind == "recorded"
+    record = world.record(run["run_id"])
+    assert record["input_refused"] == refused
+    if refused is None:
+        assert world.host.children[0].time_cap == 7200
+        assert (Path(world.tmp) / "work" / "runs" / run["run_id"] / "bet1402_check.v").read_text() == (
+            f"Require {world.entries[FAST]['require']}.\nMetaRocq SafeCheck @{DECL}.\n")
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["no probe run", "the probe run of another object", "a probe line that does not read", "a probe run not on a probe build"],
+)
+def test_check_inputs_declaration_probe_read(world, case):
+    if case == "a probe line that does not read":
+        _probe_run(world, names=(DECL,))
+        key = next(name for name in world.store if name.endswith("probe-pod/output.txt"))
+        world.store[key] = world.store[key] + f"{cr.PROBE_PREFIX}{{not json\n".encode()
+    elif case == "a probe run not on a probe build":
+        world.host.output_text = f"{cr.PROBE_PREFIX}{json.dumps({'ev': 'decl-start', 'name': DECL})}\n"
+        config = world.config(world.runs())
+        world.job(config, pod="probe-pod").run_one(config["runs"][0])
+        world.host.children.clear()
+    elif case == "the probe run of another object":
+        _probe_run(world, names=(DECL,))
+    config = world.config(world.runs(kind="declaration", declaration=DECL))
+    run = config["runs"][0]
+    if case == "the probe run of another object":
+        run["probe_run"] = cr.run_id(F, OTHER, "object", None, "none", 19780)
+    world.job(config).run_one(run)
+    assert world.record(run["run_id"])["input_refused"] == "declaration" and world.host.children == []
+
+
+@pytest.mark.parametrize(
+    "answers, refused",
+    [
+        ({}, None),
+        ({"runner.py": 404}, "runner.py: absent"),
+        ({"runner.py": b""}, "runner.py: empty"),
+        ({"runner.py": b"other bytes\n"}, "runner.py: sha256"),
+        ({"runner.py": OSError("connection reset")}, "runner.py: download"),
+        ({"setup_gate.py": 404}, "setup_gate.py: absent"),
+        ({"setup_gate.py": b"other bytes\n"}, "setup_gate.py: sha256"),
+        ({"runner.py": "breaks"}, "runner.py: import"),
+    ],
+    ids=["both at their staged sha256 and runner.py imports: pass", "runner.py absent", "runner.py empty",
+         "runner.py other sha256", "runner.py download fails", "setup_gate.py absent", "setup_gate.py other sha256",
+         "runner.py import fails"],
+)
+def test_check_inputs_driver_rows(world, tmp_path, answers, refused):
+    """5.2's driver rows, from the bootstrap's own ``fetch_all`` (``render_job.BOOTSTRAP``), which writes the
+    directory that ``check_run.driver`` reads, to the refusal record written through ``podreport``'s client."""
+    if answers.get("runner.py") == "breaks":
+        world.staged["runner.py"] = b"raise ImportError('a runner.py that does not import')\n"
+        answers = {}
+    config = world.config(world.runs())
+    by_object = {}
+    for name, entry in config["driver"].items():
+        by_object[entry["object"]] = answers.get(name, world.staged[name])
+    namespace = {"__name__": "bootstrap_test"}
+    exec(render_job.BOOTSTRAP, namespace)
+    sleeps = []
+
+    def fetch(bucket, name):
+        answer = by_object[name]
+        if isinstance(answer, BaseException):
+            raise answer
+        return (404, b"Not Found") if answer == 404 else (200, answer)
+
+    directory = tmp_path / "driver"
+    assert namespace["fetch_all"](config, str(directory), fetch, sleeps.append) == 0
+    loaded, why = cr.driver(str(directory), config)
+    assert why == refused
+    if refused is None:
+        assert loaded.__file__ == str(directory / "runner.py") and loaded.compile_argv is not None
+        return
+    writes = []
+
+    def write(name, data, create_only):
+        writes.append((name.rsplit("/", 1)[-1], create_only))
+        world.store[name] = data
+
+    run = config["runs"][0]
+    world.job(config, runner=None, driver_refused=why, client=SimpleNamespace(write=write)).run_one(run)
+    assert world.record(run["run_id"])["input_refused"] == f"driver: {refused}"
+    assert writes == [("pod.log", True), ("record.json", True), ("done.json", True)] and world.host.children == []
+
+
+def test_check_inputs_order_names_the_first_row(world):
+    """Two inputs refused: the gate reports the earlier of its order (the image before the kind)."""
+    config = world.config(world.runs())
+    config["image_digest"] = None
+    run = config["runs"][0]
+    run["kind"] = "perf"
+    world.job(config).run_one(run)
+    assert world.record(run["run_id"])["input_refused"] == "image"
+
+
+@pytest.mark.parametrize("change", ["absent", "not JSON", "a key of no run", "no run id", "one run id twice",
+                                    "a driver file elsewhere", "no run", "a child environment of another form"])
+def test_parse_config_refuses(world, change):
+    """A config the pod cannot read stops it before any run; a run with no run id has no directory for its refusal."""
+    config = world.config(world.runs())
+    assert cr.parse_config(json.dumps(config)) == config
+    text = json.loads(json.dumps(config))
+    if change == "a key of no run":
+        text["runs"][0]["case"] = "bet287-sc_loop"
+    elif change == "no run id":
+        del text["runs"][0]["run_id"]
+    elif change == "one run id twice":
+        text["runs"].append(dict(text["runs"][0]))
+    elif change == "a driver file elsewhere":
+        text["driver"]["runner.py"]["object"] = "in/bet/bet2428/driver/elsewhere/runner.py"
+    elif change == "no run":
+        text["runs"] = []
+    elif change == "a child environment of another form":
+        text["child_env"] = {"kind": "image"}
+    given = {"absent": None, "not JSON": "{"}.get(change, json.dumps(text))
+    with pytest.raises(cr.ConfigRefused):
+        cr.parse_config(given)
+
+
+def test_planted_and_probe_inputs():
+    assert cr.planted_mode({cr.PLANTED_ENV: ""}) is None and cr.planted_mode({cr.PLANTED_ENV: "cap"}) == "cap"
+    for environ in ({}, {cr.PLANTED_ENV: "eviction"}):
+        with pytest.raises(cr.ConfigRefused):
+            cr.planted_mode(environ)
+    assert cr.probe_build({}) is False and cr.probe_build({cr.PROBE_ENV: "1"}) is True
+    with pytest.raises(cr.ConfigRefused):
+        cr.probe_build({cr.PROBE_ENV: "0"})
+
+
+# --- the check file and the command ----------------------------------------------------------------------------------
+
+
+def test_object_check_file_is_fs_for_every_object(runner):
+    """kind=object: BET-1402's answer_check_file gives F's check file byte for byte for each of the 60 objects, and
+    the Rocq command F's pod ran, given F's tree path."""
+    assert len(ROWS) == 60
+    for row in ROWS.values():
+        pod_dir = STORE / "f-runs" / row["run_id"] / row["pod"]
+        tree = f"/tmp/bet1402-runner/runs/{row['run_id']}/tree"
+        made = cr.make_invocation("object", "none", row["object_entry"], None, runner=runner, rocq=ROCQ, tree=tree)
+        assert made.check_file_sha256 == row["check_file_sha256"]
+        assert made.check_text.encode() == (pod_dir / "bet1402_check.v").read_bytes()
+        command = re.search(r"; command (.*)$", (pod_dir / "pod.log").read_text(), re.M).group(1)
+        assert " ".join(made.argv) == command
+
+
+@pytest.mark.parametrize("kind", ["object", "declaration"])
+@pytest.mark.parametrize("profile", ["none", "perf"])
+def test_profiled_declaration(runner, kind, profile):
+    """The four kind/profile combinations: the kind's check file and Rocq command first, then, for profile=perf,
+    perf's wrapper around that whole command; the file and the Rocq command are those of profile=none."""
+    entry = ENTRY
+    declaration = DECL if kind == "declaration" else None
+    made = cr.make_invocation(kind, profile, entry, declaration, runner=runner, rocq=ROCQ, tree="/w/tree")
+    rocq_argv = [ROCQ, "compile", "-native-compiler", "no", "-Q", f"/w/tree/{QMAP[0]}", QMAP[1],
+                 "-require-import-from", "MetaRocq.Template", "Loader",
+                 "-require-import-from", "MetaRocq.SafeCheckerPlugin", "Loader", "bet1402_check.v"]
+    if kind == "declaration":
+        assert made.check_text == f"Require {entry['require']}.\nMetaRocq SafeCheck @{DECL}.\n"
+    else:
+        assert made.check_text == runner.answer_check_file(entry["require"], entry["roots"], entry["checker_prefix"])
+    assert made.argv == (["perf", "record", "-F", "99", "-g", "--", *rocq_argv] if profile == "perf" else rocq_argv)
+    plain = cr.make_invocation(kind, "none", entry, declaration, runner=runner, rocq=ROCQ, tree="/w/tree")
+    assert (plain.check_file_sha256, plain.argv) == (made.check_file_sha256, rocq_argv)
+
+
+@pytest.mark.parametrize(
+    "answer, used, probe",
+    [
+        ((0, b"", b""), True, "ok"),
+        (FileNotFoundError(2, "No such file or directory", "perf"), False,
+         "missing executable: [Errno 2] No such file or directory: 'perf'"),
+        ((255, b"", b"Error:\nAccess to performance monitoring and observability operations is limited.\n"
+                    b"perf_event_paranoid setting is 4\n"), False,
+         "exit 255: Error: | Access to performance monitoring and observability operations is limited. | "
+         "perf_event_paranoid setting is 4"),
+        ((1, b"", b""), False, "exit 1: no message"),
+    ],
+    ids=["perf stat succeeds: wrap the command", "missing executable", "refused perf_event_open", "another non-zero"],
+)
+def test_check_inputs_perf_rows(world, answer, used, probe):
+    """profile=perf: perf's probe decides; a refusal is recorded and the same kind runs with profile=none, the same
+    check file and the unwrapped Rocq command."""
+    world.host.perf_answer = answer
+    config = world.config(world.runs(profile="perf"))
+    run = config["runs"][0]
+    world.job(config).run_one(run)
+    record = world.record(run["run_id"])
+    assert (record["input_refused"], record["profile"]) == (None, "perf")
+    assert record["perf"] == {"probe": probe, "used": used, "report": "ok" if used else None}
+    assert record["check_file_sha256"] == world.rows[FAST]["check_file_sha256"]
+    assert (record["argv"][:6] == ["perf", "record", "-F", "99", "-g", "--"]) == used
+    assert world.host.children[0].argv[0] == (PERF_PATH if used else ROCQ)
+    assert ({f"{POD}/perf.data", f"{POD}/perf-report.txt"} <= set(world.written(run["run_id"]))) == used
+
+
+# --- 5.3: the steps, one case per row --------------------------------------------------------------------------------
+
+
+def _earlier(world, run_id, record):
+    prefix = f"{cr.run_dir(run_id)}earlier-pod/"
+    world.store[prefix + "done.json"] = b"{}"
+    if record is not None:
+        world.store[prefix + "record.json"] = record
+
+
+def _a_record(run, **fields):
+    base = {key: None for key in cr.RECORD_KEYS - {"format"}}
+    base.update(run_id=run["run_id"], pod="earlier-pod", started_at=NOW, ended_at=NOW, time_cap=False,
+                wall_seconds=1.0, cpu_seconds=1.0)
+    base.update(fields)
+    return podreport.dumps(cr.record_doc(**base))
+
+
+def _leaf(**obs):
+    return "/sys/fs/cgroup/x", {"made": True, "memory_max": "126976000000\n", "memory_swap_max": "0\n",
+                                "memory_events_local": EVENTS, **obs}
+
+
+STEP_ROWS = {
+    # row: (how it changes the world before the run, the pod's exit code, what the run leaves)
+    "1: an earlier pod's record shows an exit status": ("ran", {"exit_status": 0}),
+    "1: an earlier pod's record shows the time cap": ("ran", {"time_cap": True}),
+    "1: an earlier pod's record shows the leaf's OOM kill": ("ran", {"oom_killed": True}),
+    "1: an earlier pod refused its inputs": ("again", {"input_refused": "tree: sha256"}),
+    "1: an earlier pod failed its setup": ("again", {"setup_failed": "stack: null/null"}),
+    "1: an earlier pod's record is absent": ("unreadable", None),
+    "1: an earlier pod's record does not read": ("unreadable", b"{not json"),
+    "1: an earlier pod's record is of another form": ("unreadable", b'{"format": 1}'),
+    "2: an input refused": ("input", None),
+    "3: the leaf not made": ("setup", {"leaf_answer": (None, {"made": False, "memory_max": None})}),
+    "3: memory.max reads another value": ("setup", {"leaf_answer": _leaf(memory_max="max\n")}),
+    "3: memory.swap.max reads another value": ("setup", {"leaf_answer": _leaf(memory_swap_max=None)}),
+    "4: the stack refused": ("setup", {"child_ready": False}),
+    "4: the stack reads back less": ("setup", {"limits": "Max stack size            8388608          unlimited          bytes\n"}),
+    "4: the hard stack reads back less": ("setup", {"limits": f"Max stack size            {16 << 30}          8388608          bytes\n"}),
+    "5: rocq ends by itself": ("ran-here", {"end": "self"}),
+    "5: the time cap": ("ran-here", {"end": "time"}),
+    "5: the leaf's own OOM kill": ("ran-here", {"end": "oom"}),
+    "6: a sampler read fails": ("gap", None),
+    "7: an upload fails 3 times": ("upload", None),
+    "the pod evicted, its node lost (no done.json)": ("evicted", None),
+}
+
+SETUP_FAILED = {
+    "3: the leaf not made": "cgroup: not made",
+    "3: memory.max reads another value": 'cgroup: memory.max reads "max"',
+    "3: memory.swap.max reads another value": "cgroup: memory.swap.max reads null",
+    "4: the stack refused": "stack: the child did not set its stack or join the leaf",
+    "4: the stack reads back less": "stack: 8192/null",
+    "4: the hard stack reads back less": "stack: 16777216/8192",
+}
+
+
+@pytest.mark.parametrize("row", list(STEP_ROWS))
+def test_step_failures(world, row, capsys):
+    how, detail = STEP_ROWS[row]
+    config = world.config(world.runs())
+    run = config["runs"][0]
+    here = f"{cr.run_dir(run['run_id'])}{POD}/"
+    if how == "ran":
+        _earlier(world, run["run_id"], _a_record(run, **detail))
+    elif how == "again":
+        _earlier(world, run["run_id"], _a_record(run, **detail))
+    elif how == "unreadable":
+        _earlier(world, run["run_id"], detail)
+    elif how == "input":
+        world.store[world.tree["object"]] = Blob(TREE_SIZE, "3" * 64)
+    elif how in ("setup", "ran-here"):
+        for key, value in detail.items():
+            setattr(world.host, key, value)
+    elif how == "gap":
+        world.host.unreadable = {f"{world.host.leaf}/memory.current"}
+    elif how == "upload":
+        world.bucket.fail["put"][here + "record.json"] = 3
+    elif how == "evicted":
+        world.store[f"{cr.run_dir(run['run_id'])}evicted-pod/output.txt"] = b"partial output\n"
+    before = dict(world.store)
+    code, setup_error = world.job(config).run()
+    out = capsys.readouterr().out
+    assert setup_error is None
+    ran = [child for child in world.host.children if child.time_cap is not None]
+    if how == "ran":
+        assert (code, world.store == before, world.host.children) == (0, True, [])
+        return
+    if how == "unreadable":
+        assert (code, world.store == before, world.host.children) == (4, True, [])
+        assert "refused: earlier pod unreadable: earlier-pod" in out
+        return
+    if how == "upload":
+        assert code == 3 and world.sleeps == [5, 15] and world.bucket.puts.count(here + "record.json") == 3
+        assert "no done.json; the record:" in out and f'"run_id": "{run["run_id"]}"' in out
+        assert here + "done.json" not in world.store
+        return
+    assert code == 0 and here + "done.json" in world.store
+    record = world.record(run["run_id"])
+    if how == "input":
+        assert (record["input_refused"], ran) == ("tree: sha256", [])
+    elif how == "setup":
+        assert (record["setup_failed"], record["exit_status"], ran) == (SETUP_FAILED[row], None, [])
+        assert world.host.removed == ([] if world.host.leaf_answer and world.host.leaf_answer[0] is None else
+                                      [world.host.leaf_answer[0] if world.host.leaf_answer else world.host.leaf])
+    elif how in ("again", "evicted"):
+        assert record["exit_status"] == 0 and len(ran) == 1
+        assert all(name in world.store for name in before)
+    elif how == "ran-here":
+        end = detail["end"]
+        assert (record["exit_status"], record["time_cap"], record["oom_killed"]) == {
+            "self": (0, False, False), "time": (-9, True, False), "oom": (-9, False, True)}[end]
+        assert record["memory_peak_bytes"] == 2570354688 and record["cpu_seconds"] == 30.225
+        assert here + "output.txt" in world.store and ran[0].time_cap == 19780
+    elif how == "gap":
+        samples = [json.loads(line) for line in world.store[here + "samples.jsonl"].splitlines()]
+        assert record["exit_status"] == 0 and samples and all(
+            line["gaps"] == ["memory.current"] and line["memory_current"] is None and line["at"] == NOW for line in samples)
+
+
+def test_sampler_gap_line_and_parts(tmp_path):
+    """A failed read leaves its value null and names itself, with the line's time; a part that fails goes with the
+    next."""
+    host, parts, fail = FakeHost(), [], [True]
+    host.files = {"/leaf/memory.current": "4096\n", "/leaf/cgroup.procs": "11\n12\n",
+                  "/proc/11/status": "Name:\trocq\nVmRSS:\t 10 kB\nOther:\tx\n"}
+
+    def upload(number, text):
+        if fail and fail.pop(0):
+            raise cr.BucketError("upload: HTTP 503")
+        parts.append((number, text))
+
+    sampler = cr.Sampler(host, "/leaf", str(tmp_path / "s.jsonl"), upload_part=upload, clock=lambda: NOW,
+                         monotonic=lambda: 30.0, per_part=1, log=lambda text: None)
+    first = sampler.sample()
+    assert first == {"at": NOW, "seconds": 0.0, "memory_current": 4096, "gaps": ["/proc/12/status"],
+                     "procs": [{"pid": 11, "status": {"Name": "rocq", "VmRSS": "10 kB"}}, {"pid": 12, "status": None}]}
+    del host.files["/leaf/memory.current"]
+    second = sampler.sample()
+    assert second["memory_current"] is None and second["gaps"] == ["memory.current", "/proc/12/status"]
+    assert [number for number, _ in parts] == [1] and parts[0][1].count("\n") == 2 and sampler.parts == 1
+    assert [json.loads(line) for line in (tmp_path / "s.jsonl").read_text().splitlines()] == [first, second]
+
+
+def test_sampler_loop_samples_until_stopped(tmp_path):
+    host = FakeHost()
+    host.files = {"/leaf/memory.current": "1\n", "/leaf/cgroup.procs": ""}
+    sampler = cr.Sampler(host, "/leaf", str(tmp_path / "s.jsonl"), upload_part=lambda n, t: None, clock=lambda: NOW,
+                         monotonic=lambda: 0.0, per_part=100, log=lambda text: None)
+    waits = iter([False, False, True])
+    sampler.loop(SimpleNamespace(wait=lambda seconds: next(waits)))
+    assert sampler.count == 3
+
+
+def test_beat_write_failures_stop_nothing(world):
+    """The beat thread alive after failed writes (the architect's ruling): the run goes on to its record."""
+    config = world.config(world.runs())
+    run = config["runs"][0]
+    job = world.job(config)
+    world.host.during_run = lambda child: setattr(world.beaters[0], "failed_writes", 2)
+    assert job.run() == (0, None)
+    assert world.host.killed == [] and world.record(run["run_id"])["exit_status"] == 0
+
+
+def test_beat_thread_ended_stops_the_child_and_the_pod(world):
+    """The beat thread ended while rocq ran: cgroup.kill on the leaf, no done.json for that run, no further run, and
+    end.json's setup_error names the beat (exit 6)."""
+    config = world.config(world.runs(objects=(FAST, OTHER)))
+    job = world.job(config)
+    world.host.during_run = lambda child: world.beaters[0].on_exit("the beat loop raised RuntimeError: gone")
+    assert job.run() == (6, {"step": "beat", "message": "the beat loop raised RuntimeError: gone"})
+    assert world.host.killed == [world.host.leaf] and len(world.host.children) == 1
+    assert [world.written(run["run_id"]) for run in config["runs"]] == [[], []]
+
+
+def test_a_child_that_fails_leaves_no_leaf_and_no_done(world, capsys):
+    """``runner.Child.run`` raising: the leaf is removed, the run has no done.json, and the pod exits 1 (a run failed
+    without its records); the next run of the Job still runs."""
+    config = world.config(world.runs(objects=(FAST, OTHER)))
+    failing = [True]
+
+    def fail_once(child):
+        if failing and failing.pop():
+            raise OSError("wait4: interrupted")
+
+    world.host.during_run = fail_once
+    assert world.job(config).run() == (1, None)
+    first, second = (run["run_id"] for run in config["runs"])
+    assert world.host.removed == [world.host.leaf, world.host.leaf]
+    assert world.written(first) == [] and world.record(second)["exit_status"] == 0
+    assert "failed without its records" in capsys.readouterr().out
+
+
+def test_record_round_trip(world):
+    """A run's record.json, written by check_run and uploaded, read back by read_record, with each field T3 names."""
+    world.probe = True
+    config = world.config(world.runs())
+    run = config["runs"][0]
+    world.job(config).run_one(run)
+    record = world.record(run["run_id"])
+    assert record["run_id"] == f"{F[:12]}-{FAST}-object-none-none-cap19780"
+    assert {key: record[key] for key in ("build_commit", "kind", "declaration", "profile", "exit_status", "time_cap",
+                                         "oom_killed", "memory_peak_bytes", "node", "instance_type", "image_digest",
+                                         "build_sha256", "tree_sha256", "probe", "planted", "input_refused",
+                                         "setup_failed", "wall_seconds", "cpu_seconds", "caps")} == {
+        "build_commit": F, "kind": "object", "declaration": None, "profile": "none", "exit_status": 0,
+        "time_cap": False, "oom_killed": False, "memory_peak_bytes": 2570354688, "node": NODE,
+        "instance_type": "n2-highmem-80", "image_digest": h1.IMAGE_DIGEST, "build_sha256": BUILD_SHA,
+        "tree_sha256": cr.TREE_SHA256, "probe": True, "planted": None, "input_refused": None, "setup_failed": None,
+        "wall_seconds": 30.246, "cpu_seconds": 30.225, "caps": {"time_seconds": 19780, "memory_bytes": 126976000000}}
+    assert record["check_file_sha256"] == world.rows[FAST]["check_file_sha256"]
+    assert record["argv"][0] == ROCQ and record["argv"][-1] == "bet1402_check.v" and record["executable"] == ROCQ
+    names = [name.rsplit("/", 1)[-1] for name in world.bucket.puts if name.startswith(cr.run_dir(run["run_id"]))]
+    assert names == ["bet1402_check.v", "output.txt", "pod.log", "record.json", "samples.jsonl", "done.json"]
+    with pytest.raises(ValueError):
+        cr.read_record(world.store[f"{cr.run_dir(run['run_id'])}{POD}/done.json"])
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["no exit status, time cap or OOM kill", "two refusals", "a key more", "a wall that is no number"],
+)
+def test_read_record_refuses(world, change):
+    config = world.config(world.runs())
+    run = config["runs"][0]
+    world.job(config).run_one(run)
+    doc = json.loads(world.store[f"{cr.run_dir(run['run_id'])}{POD}/record.json"])
+    if change == "no exit status, time cap or OOM kill":
+        doc["exit_status"] = None
+    elif change == "two refusals":
+        doc.update(input_refused="image", setup_failed="stack: null/null")
+    elif change == "a key more":
+        doc["verdict"] = "accepted"
+    else:
+        doc["wall_seconds"] = "30"
+    with pytest.raises(ValueError):
+        cr.read_record(json.dumps(doc).encode())
+
+
+# --- the bucket and the metadata server ----------------------------------------------------------------------------
+
+
+def test_gcs_bucket_reads_and_creates(tmp_path):
+    """Listing by pages, a 404 read as no object, and a create that raised whose object holds these bytes."""
+    def request(method, path, timeout=600):
+        if "?prefix=" in path:
+            page = {"items": [{"name": "p/b"}]} if "pageToken=t" in path else {"items": [{"name": "p/a"}], "nextPageToken": "t"}
+            return 200, {}, json.dumps(page).encode()
+        if path.endswith("o/gone?alt=media") or path.endswith("o/gone"):
+            return 404, {}, b""
+        if path.endswith("?alt=media"):
+            return 200, {}, b"body"
+        return 200, {}, json.dumps({"size": "4", "md5Hash": _md5(b"body")}).encode()
+
+    def upload(bucket, local, name):
+        raise RuntimeError(f"upload {name}: HTTP 412")
+
+    runner = SimpleNamespace(_request=request, upload=upload, _md5_b64=lambda path: _md5(Path(path).read_bytes()))
+    bucket = cr.GcsBucket(runner, None)
+    assert bucket.list("p/") == ["p/a", "p/b"]
+    assert bucket.read("x") == b"body" and bucket.read("gone") is None and bucket.stat("gone") is None
+    same, other = tmp_path / "same", tmp_path / "other"
+    same.write_bytes(b"body")
+    other.write_bytes(b"else")
+    bucket.put(str(same), "made-by-a-lost-answer")
+    with pytest.raises(cr.BucketError):
+        bucket.put(str(other), "made-by-another")
+
+
+def test_machine_type():
+    assert cr.machine_type(lambda path, timeout: (200, b"projects/123/machineTypes/n2-highmem-80")) == "n2-highmem-80"
+    assert cr.machine_type(lambda path, timeout: (404, b"")) == "not served"
+
+    def down(path, timeout):
+        raise OSError("no route to host")
+
+    assert cr.machine_type(down) == "not served"
+
+
+# --- main: the pod's own inputs --------------------------------------------------------------------------------------
+
+
+def _pod_environ(config_text):
+    return {podreport.REPORTS_ENV: podreport.ISSUE_ROOT + "pre-drivers/", podreport.INTENT_ENV: INTENT,
+            podreport.JOB_NAME_ENV: JOB, podreport.POD_ENV: POD, cr.PLANTED_ENV: "", cr.CONFIG_ENV: config_text}
+
+
+def test_main_refuses_a_config_after_start(fakes, store, tmp_path):
+    """A config of another form: start.json, then end.json naming the config (exit 2), and no run."""
+    transport = fakes["FakeTransport"](store)
+    code = cr.main(_pod_environ("{"), transport=transport, directory=str(tmp_path / "d"), work=str(tmp_path / "w"),
+                   reports_work=str(tmp_path / "reports"))
+    assert code == 2
+    ends = [name for name in store if name.endswith("/end.json")]
+    assert len(ends) == 1 and any(name.endswith("/start.json") for name in store)
+    end = json.loads(store[ends[0]])
+    assert (end["exit_code"], end["setup_error"]["step"]) == (2, "config")
+
+
+def test_main_stops_without_its_inputs(fakes, store, tmp_path):
+    transport = fakes["FakeTransport"](store)
+    environ = _pod_environ("{}")
+    del environ[podreport.INTENT_ENV]
+    assert cr.main(environ, transport=transport, directory=str(tmp_path / "d"), work=str(tmp_path / "w"),
+                   reports_work=str(tmp_path / "reports")) == 2
+    assert store == {}
