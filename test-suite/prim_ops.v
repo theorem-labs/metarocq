@@ -13,11 +13,12 @@
     alone.
 
     Part A reproduces the computations that occur in reflexive proofs over hexadecimal memory
-    images: the byte count of a chunk, the bounds and nybble tests of a byte decoder, and the
-    little-endian composition of a word. Part B pins each operation at its boundary cases, and
-    separates operations of equal type from one another. Part C contains the operations that are
-    *not* registered: they must stay axioms, so their [Fail] must keep holding. Part D checks the
-    cases the checker must still refuse, and the ones it must still accept.
+    images: the byte count of a chunk, the bounds and nybble tests of a byte decoder, the
+    little-endian composition of a word, and the bounds of a list of segments. Part B pins each
+    operation at its boundary cases, and separates operations of equal type from one another.
+    Part C contains the operations that are *not* registered: they must stay axioms, so their
+    [Fail] must keep holding. Part D checks the cases the checker must still refuse, and the ones
+    it must still accept.
 
     Each [MetaRocq SafeCheck] prints "Environment is well-formed …" when it succeeds. Each
     [Fail MetaRocq SafeCheck] prints the refusal, so the expected message appears in the log. *)
@@ -25,6 +26,7 @@
 From MetaRocq.Template Require Import Loader.
 From MetaRocq.SafeCheckerPlugin Require Import Loader.
 From Stdlib Require Import ZArith.
+From Stdlib Require List.
 From Corelib Require Import BinNums IntDef PrimInt63 Uint63Axioms PrimString.
 Local Open Scope uint63_scope.
 
@@ -82,6 +84,20 @@ Definition po_fetch_word
   := eq_refl.   (* bytes 0x0a and 0x1b, little-endian: 10 + 256 * 27 *)
 MetaRocq SafeCheck po_fetch_word.
 
+(** A list of segments, each a start and a length, every one of which must end within a
+    bound: [add] computes each end and [leb] compares it with the bound, once per segment. *)
+Definition po_segments : list (int * int) := (0, 4) :: (4, 8) :: (12, 4) :: nil.
+Definition po_segment_fits (bound : int) (sg : int * int) : bool :=
+  PrimInt63.leb (PrimInt63.add (fst sg) (snd sg)) bound.
+Definition po_segments_fit : List.forallb (po_segment_fits 16) po_segments = true
+  := eq_refl.
+MetaRocq SafeCheck po_segments_fit.
+
+(** A count of words scaled to bytes and back: [mul] and [div] in one computation. *)
+Definition po_mul_div : PrimInt63.eqb (PrimInt63.div (PrimInt63.mul 300 8) 8) 300 = true
+  := eq_refl.
+MetaRocq SafeCheck po_mul_div.
+
 (** ** Part B — boundary cases and separators, one per operation *)
 
 Definition po_eq_refl_args : PrimInt63.eqb 7 7 = true := eq_refl.
@@ -116,12 +132,85 @@ MetaRocq SafeCheck po_lsl_shifts.
 MetaRocq SafeCheck po_lsr_shifts.
 MetaRocq SafeCheck po_length_empty.
 
+(** [add], [mul] and [div] at zero, one below the limit, at the limit and past it.  [M] is
+    [max_int], 2^63 - 1. *)
+Definition po_add_zero      : PrimInt63.eqb (PrimInt63.add 0 0) 0 = true := eq_refl.
+Definition po_add_zero_r    : PrimInt63.eqb (PrimInt63.add 5 0) 5 = true := eq_refl.
+Definition po_add_below_max
+  : PrimInt63.eqb (PrimInt63.add 9223372036854775805 1) 9223372036854775806 = true := eq_refl.
+Definition po_add_to_max
+  : PrimInt63.eqb (PrimInt63.add 9223372036854775806 1) Uint63Axioms.max_int = true := eq_refl.
+Definition po_add_wraps     : PrimInt63.eqb (PrimInt63.add Uint63Axioms.max_int 1) 0 = true
+  := eq_refl.
+Definition po_add_max_max
+  : PrimInt63.eqb (PrimInt63.add Uint63Axioms.max_int Uint63Axioms.max_int)
+      9223372036854775806 = true := eq_refl.
+Definition po_mul_zero      : PrimInt63.eqb (PrimInt63.mul 0 Uint63Axioms.max_int) 0 = true
+  := eq_refl.
+Definition po_mul_zero_r    : PrimInt63.eqb (PrimInt63.mul 7 0) 0 = true := eq_refl.
+Definition po_mul_below_max
+  : PrimInt63.eqb (PrimInt63.mul 3074457345618258602 3) 9223372036854775806 = true := eq_refl.
+Definition po_mul_max_one
+  : PrimInt63.eqb (PrimInt63.mul Uint63Axioms.max_int 1) Uint63Axioms.max_int = true := eq_refl.
+Definition po_mul_wraps     : PrimInt63.eqb (PrimInt63.mul 4611686018427387904 2) 0 = true
+  := eq_refl.
+Definition po_mul_max_two
+  : PrimInt63.eqb (PrimInt63.mul Uint63Axioms.max_int 2) 9223372036854775806 = true := eq_refl.
+(* Rocq's [div] by zero is zero. *)
+Definition po_div_by_zero   : PrimInt63.eqb (PrimInt63.div 7 0) 0 = true := eq_refl.
+Definition po_div_zero_zero : PrimInt63.eqb (PrimInt63.div 0 0) 0 = true := eq_refl.
+Definition po_div_zero      : PrimInt63.eqb (PrimInt63.div 0 7) 0 = true := eq_refl.
+Definition po_div_below_max
+  : PrimInt63.eqb (PrimInt63.div 9223372036854775806 Uint63Axioms.max_int) 0 = true := eq_refl.
+Definition po_div_max_max
+  : PrimInt63.eqb (PrimInt63.div Uint63Axioms.max_int Uint63Axioms.max_int) 1 = true := eq_refl.
+Definition po_div_max_one
+  : PrimInt63.eqb (PrimInt63.div Uint63Axioms.max_int 1) Uint63Axioms.max_int = true := eq_refl.
+(* [div] is unsigned: [divs M 2] is 0, since [M] is -1 as a signed integer.  An unsigned
+   quotient is never above its dividend, so [div] has no wrap to pin. *)
+Definition po_div_unsigned
+  : PrimInt63.eqb (PrimInt63.div Uint63Axioms.max_int 2) 4611686018427387903 = true := eq_refl.
+MetaRocq SafeCheck po_add_zero.
+MetaRocq SafeCheck po_add_zero_r.
+MetaRocq SafeCheck po_add_below_max.
+MetaRocq SafeCheck po_add_to_max.
+MetaRocq SafeCheck po_add_wraps.
+MetaRocq SafeCheck po_add_max_max.
+MetaRocq SafeCheck po_mul_zero.
+MetaRocq SafeCheck po_mul_zero_r.
+MetaRocq SafeCheck po_mul_below_max.
+MetaRocq SafeCheck po_mul_max_one.
+MetaRocq SafeCheck po_mul_wraps.
+MetaRocq SafeCheck po_mul_max_two.
+MetaRocq SafeCheck po_div_by_zero.
+MetaRocq SafeCheck po_div_zero_zero.
+MetaRocq SafeCheck po_div_zero.
+MetaRocq SafeCheck po_div_below_max.
+MetaRocq SafeCheck po_div_max_max.
+MetaRocq SafeCheck po_div_max_one.
+MetaRocq SafeCheck po_div_unsigned.
+
+(** The separators of the eight integer operations of type [int -> int -> int]: on the
+    arguments 7 and 2 they give eight different values (add 9, mul 14, div 3, land 2, lor 7,
+    lsl 28, lsr 1, sub 5), so an entry that maps one of [add], [mul] and [div] onto another
+    of them is refused here.  (6 and 3 would not separate: [div 6 3] and [land 6 3] are both 2.) *)
+Definition po_add_sep : PrimInt63.eqb (PrimInt63.add 7 2) 9 = true := eq_refl.
+Definition po_mul_sep : PrimInt63.eqb (PrimInt63.mul 7 2) 14 = true := eq_refl.
+Definition po_div_sep : PrimInt63.eqb (PrimInt63.div 7 2) 3 = true := eq_refl.
+MetaRocq SafeCheck po_add_sep.
+MetaRocq SafeCheck po_mul_sep.
+MetaRocq SafeCheck po_div_sep.
+
 (** ** Part C — operations that are not registered must stay axioms
 
-    [lxor], [ltsb] and [asr] are outside the operation table, so the checker must refuse these,
-    exactly as it refuses every primitive application today. An acceptance here means an entry
-    of the table maps a kernel operation that the table does not contain. Expected message:
-    "Type error: Types are not convertible". *)
+    The operations below are outside the operation table, so the checker must refuse these,
+    exactly as it refuses every primitive application of an unregistered operation. [lxor],
+    [ltsb] and [asr] are integer operations of the table's shapes; [mod] and [divs] are the
+    neighbours of [div] (each row is true under [div] too, so an entry that maps either onto
+    [Int63div] would be accepted); [PrimInt63.compare], and [PrimString.compare], [make] and
+    [sub], need a [comparison] or a string result, which the table does not have. An acceptance
+    here means an entry of the table maps a kernel operation that the table does not contain.
+    Expected message: "Type error: Types are not convertible". *)
 
 Definition po_unregistered_lxor : PrimInt63.eqb (PrimInt63.lxor 6 3) 5 = true := eq_refl.
 Definition po_unregistered_ltsb : PrimInt63.ltsb Uint63Axioms.max_int 0 = true := eq_refl.
@@ -133,6 +222,28 @@ Fail MetaRocq SafeCheck po_unregistered_lxor.
 Fail MetaRocq SafeCheck po_unregistered_ltsb.
 (* expect: Types are not convertible *)
 Fail MetaRocq SafeCheck po_unregistered_asr.
+
+Definition po_unregistered_mod : PrimInt63.ltb (PrimInt63.mod 7 2) 4 = true := eq_refl.
+Definition po_unregistered_divs : PrimInt63.eqb (PrimInt63.divs 6 3) 2 = true := eq_refl.
+Definition po_unregistered_compare : PrimInt63.compare 1 2 = Lt := eq_refl.
+Definition po_unregistered_str_compare : PrimString.compare "a"%pstring "b"%pstring = Lt
+  := eq_refl.
+Definition po_unregistered_str_make
+  : PrimInt63.eqb (PrimString.length (PrimString.make 3 97)) 3 = true := eq_refl.
+Definition po_unregistered_str_sub
+  : PrimInt63.eqb (PrimString.length (PrimString.sub "abc"%pstring 1 1)) 1 = true := eq_refl.
+(* expect: Types are not convertible *)
+Fail MetaRocq SafeCheck po_unregistered_mod.
+(* expect: Types are not convertible *)
+Fail MetaRocq SafeCheck po_unregistered_divs.
+(* expect: Types are not convertible *)
+Fail MetaRocq SafeCheck po_unregistered_compare.
+(* expect: Types are not convertible *)
+Fail MetaRocq SafeCheck po_unregistered_str_compare.
+(* expect: Types are not convertible *)
+Fail MetaRocq SafeCheck po_unregistered_str_make.
+(* expect: Types are not convertible *)
+Fail MetaRocq SafeCheck po_unregistered_str_sub.
 
 (** ** Part D — conversion, saturation and stuck applications *)
 
@@ -163,6 +274,38 @@ MetaRocq SafeCheck po_stuck_reflexive.
 (** No computation at all: accepted before and after the rule exists. *)
 Definition po_no_computation (x : int) : PrimInt63.eqb x x = PrimInt63.eqb x x := eq_refl.
 MetaRocq SafeCheck po_no_computation.
+
+(** [add], [mul] and [div] applied to one argument: an unsaturated application is a weak-head
+    normal form, convertible to itself. *)
+Definition po_unsat_add : PrimInt63.add 1 = PrimInt63.add 1 := eq_refl.
+Definition po_unsat_mul : PrimInt63.mul 1 = PrimInt63.mul 1 := eq_refl.
+Definition po_unsat_div : PrimInt63.div 1 = PrimInt63.div 1 := eq_refl.
+MetaRocq SafeCheck po_unsat_add.
+MetaRocq SafeCheck po_unsat_mul.
+MetaRocq SafeCheck po_unsat_div.
+
+(** The same three stuck on a variable. *)
+Definition po_stuck_add : forall x : int, PrimInt63.add x 1 = PrimInt63.add x 1
+  := fun x => eq_refl.
+Definition po_stuck_mul : forall x : int, PrimInt63.mul x 1 = PrimInt63.mul x 1
+  := fun x => eq_refl.
+Definition po_stuck_div : forall x : int, PrimInt63.div x 1 = PrimInt63.div x 1
+  := fun x => eq_refl.
+MetaRocq SafeCheck po_stuck_add.
+MetaRocq SafeCheck po_stuck_mul.
+MetaRocq SafeCheck po_stuck_div.
+
+(** The same three with an argument that must reduce first: a beta redex, a [sub], and an
+    [add] beside an [lsl]. *)
+Definition po_add_beta_arg : PrimInt63.eqb (PrimInt63.add ((fun x : int => x) 7) 2) 9 = true
+  := eq_refl.
+Definition po_mul_sub_arg : PrimInt63.eqb (PrimInt63.mul (PrimInt63.sub 9 2) 2) 14 = true
+  := eq_refl.
+Definition po_div_op_args
+  : PrimInt63.eqb (PrimInt63.div (PrimInt63.add 5 2) (PrimInt63.lsl 1 1)) 3 = true := eq_refl.
+MetaRocq SafeCheck po_add_beta_arg.
+MetaRocq SafeCheck po_mul_sub_arg.
+MetaRocq SafeCheck po_div_op_args.
 
 (** ** Part E — a known completeness gap: positivity through a primitive operation
 

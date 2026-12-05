@@ -21,16 +21,22 @@
     [po_env_prog], which computes nothing at all.
 
     The operation table is a table: which operation a constant denotes is read
-    from it, not from the constant's name.  The two swap controls check exactly
+    from it, not from the constant's name.  The swap controls check exactly
     that, by moving one entry and requiring the statement that was accepted to
     be refused.  Each is read together with its unswapped twin.
 
     [po_rev.b] is a two-constructor block whose constructors are named [false]
     and [true] in that order.  It is the separator for the orientation of the
     boolean readback, which is positional: constructor 0 is [true].  The
-    [comparison] readback of the second slice has the same risk at three
-    constructors; the controls for it are not in this file, which is written
-    against the first slice's operation set.
+    operations of this file's table have integer and boolean results only: an
+    operation with a [comparison] result, whose readback has the same risk at
+    three constructors, is not in the table, and neither are its controls.
+
+    [add], [mul] and [div] have the controls of the other integer operations:
+    each separator statement is accepted (Part A), refused once doctored into a
+    false equation (Part B), and refused once its operation's entry is moved to
+    another integer operation (Part C); and [add]'s declared type is refused
+    with a boolean result or one argument too few (Part T).
 
     The last part is about weak-head normal forms.  One constructor covers a
     saturated application whose argument is a weak-head normal form that is
@@ -100,6 +106,19 @@ Definition po_int_int_int : Ast.term :=
 Definition po_wrong_tag : Ast.term :=
   Ast.tApp <% PrimInt63.eqb %> [Ast.tString "a"%pstring; Ast.tInt 1].
 
+(** The separators of [add], [mul] and [div] on 7 and 2 (see [prim_ops.v],
+    Part B), and the false equation each is doctored into below. *)
+Definition po_add_sep : PrimInt63.eqb (PrimInt63.add 7 2) 9 = true := eq_refl.
+Definition po_mul_sep : PrimInt63.eqb (PrimInt63.mul 7 2) 14 = true := eq_refl.
+Definition po_div_sep : PrimInt63.eqb (PrimInt63.div 7 2) 3 = true := eq_refl.
+Definition po_add_false_ty : Ast.term := <% PrimInt63.eqb (PrimInt63.add 7 2) 10 = true %>.
+Definition po_mul_false_ty : Ast.term := <% PrimInt63.eqb (PrimInt63.mul 7 2) 15 = true %>.
+Definition po_div_false_ty : Ast.term := <% PrimInt63.eqb (PrimInt63.div 7 2) 4 = true %>.
+(** Two declared types [add] may not carry: a boolean result, and one argument
+    too few. *)
+Definition po_int_int_bool : Ast.term := <% PrimInt63.int -> PrimInt63.int -> bool %>.
+Definition po_int_to_int : Ast.term := <% PrimInt63.int -> PrimInt63.int %>.
+
 Local Close Scope uint63_scope.
 Local Open Scope bs_scope.
 
@@ -147,6 +166,9 @@ MetaRocq Quote Recursively Definition po_lsl_prog := po_lsl_shifts.
 MetaRocq Quote Recursively Definition po_unsat_prog := po_unsat.
 MetaRocq Quote Recursively Definition po_beta_prog := po_beta_arg.
 MetaRocq Quote Recursively Definition po_stuck_prog := po_stuck.
+MetaRocq Quote Recursively Definition po_add_prog := po_add_sep.
+MetaRocq Quote Recursively Definition po_mul_prog := po_mul_sep.
+MetaRocq Quote Recursively Definition po_div_prog := po_div_sep.
 
 (** ** The declared types the row-H controls put on [eqb]
 
@@ -206,6 +228,12 @@ Definition po_lsl_shifts_kn : kername := Eval vm_compute in po_cst_kn <% po_lsl_
 Definition po_unsat_kn : kername := Eval vm_compute in po_cst_kn <% po_unsat %>.
 Definition po_beta_arg_kn : kername := Eval vm_compute in po_cst_kn <% po_beta_arg %>.
 Definition po_stuck_kn : kername := Eval vm_compute in po_cst_kn <% po_stuck %>.
+Definition po_add_kn : kername := Eval vm_compute in po_cst_kn <% PrimInt63.add %>.
+Definition po_mul_kn : kername := Eval vm_compute in po_cst_kn <% PrimInt63.mul %>.
+Definition po_div_kn : kername := Eval vm_compute in po_cst_kn <% PrimInt63.div %>.
+Definition po_add_sep_kn : kername := Eval vm_compute in po_cst_kn <% po_add_sep %>.
+Definition po_mul_sep_kn : kername := Eval vm_compute in po_cst_kn <% po_mul_sep %>.
+Definition po_div_sep_kn : kername := Eval vm_compute in po_cst_kn <% po_div_sep %>.
 
 Definition po_cmp_ind : inductive := Eval vm_compute in po_ind_of <% comparison %>.
 Definition po_mut_ind : inductive := Eval vm_compute in po_ind_of <% po_mutA %>.
@@ -227,6 +255,7 @@ Definition po_names_found_ok : bool := Eval vm_compute in
   forallb (fun kn => negb (ReflectEq.eqb kn po_nokn))
     [po_eqb_kn; po_ltb_kn; po_lsl_kn; po_int_kn; po_defined_kn;
      po_ltb_equal_kn; po_lsl_shifts_kn; po_unsat_kn; po_beta_arg_kn;
+     po_add_kn; po_mul_kn; po_div_kn; po_add_sep_kn; po_mul_sep_kn; po_div_sep_kn;
      po_cmp_ind.(inductive_mind); po_mut_ind.(inductive_mind);
      po_twobI.(inductive_mind); po_rev_ind.(inductive_mind)].
 Print po_names_found_ok.
@@ -378,6 +407,10 @@ Definition po_id_lsl_shifts : string := Eval vm_compute in string_of_kername po_
 Definition po_id_unsat : string := Eval vm_compute in string_of_kername po_unsat_kn.
 Definition po_id_beta_arg : string := Eval vm_compute in string_of_kername po_beta_arg_kn.
 Definition po_id_stuck : string := Eval vm_compute in string_of_kername po_stuck_kn.
+Definition po_id_add : string := Eval vm_compute in string_of_kername po_add_kn.
+Definition po_id_add_sep : string := Eval vm_compute in string_of_kername po_add_sep_kn.
+Definition po_id_mul_sep : string := Eval vm_compute in string_of_kername po_mul_sep_kn.
+Definition po_id_div_sep : string := Eval vm_compute in string_of_kername po_div_sep_kn.
 Definition po_id_cmp : string :=
   Eval vm_compute in string_of_kername po_cmp_ind.(inductive_mind).
 Definition po_id_twob : string :=
@@ -430,6 +463,26 @@ Definition po_A4_ok : bool := Eval vm_compute in negb (po_rejected po_A4).
 Print po_A4_ok.
 Definition po_A4_holds : po_A4_ok = true := eq_refl.
 
+(** [po_A5] to [po_A7] are the positive twins of the controls on [add], [mul]
+    and [div] below. *)
+Definition po_A5 := Eval vm_compute in po_run po_normal po_add_prog.
+Print po_A5.
+Definition po_A5_ok : bool := Eval vm_compute in negb (po_rejected po_A5).
+Print po_A5_ok.
+Definition po_A5_holds : po_A5_ok = true := eq_refl.
+
+Definition po_A6 := Eval vm_compute in po_run po_normal po_mul_prog.
+Print po_A6.
+Definition po_A6_ok : bool := Eval vm_compute in negb (po_rejected po_A6).
+Print po_A6_ok.
+Definition po_A6_holds : po_A6_ok = true := eq_refl.
+
+Definition po_A7 := Eval vm_compute in po_run po_normal po_div_prog.
+Print po_A7.
+Definition po_A7_ok : bool := Eval vm_compute in negb (po_rejected po_A7).
+Print po_A7_ok.
+Definition po_A7_holds : po_A7_ok = true := eq_refl.
+
 (** ** Part B — doctored statements
 
     [po_B1] replaces [ltb 2 2 = false] by [ltb 2 2 = true], which the operation
@@ -480,6 +533,32 @@ Definition po_B5_ok : bool := Eval vm_compute in
 Print po_B5_ok.
 Definition po_B5_holds : po_B5_ok = true := eq_refl.
 
+(** [po_B6] to [po_B8]: each separator of [add], [mul] and [div] doctored into
+    a false equation, which the operation refutes. *)
+Definition po_B6 := Eval vm_compute in
+  po_run po_normal (po_decl po_add_sep_kn (po_with_type po_add_false_ty) po_add_prog).
+Print po_B6.
+Definition po_B6_ok : bool := Eval vm_compute in
+  po_refused_at po_id_add_sep po_B6 && po_error_contains po_not_convertible po_B6.
+Print po_B6_ok.
+Definition po_B6_holds : po_B6_ok = true := eq_refl.
+
+Definition po_B7 := Eval vm_compute in
+  po_run po_normal (po_decl po_mul_sep_kn (po_with_type po_mul_false_ty) po_mul_prog).
+Print po_B7.
+Definition po_B7_ok : bool := Eval vm_compute in
+  po_refused_at po_id_mul_sep po_B7 && po_error_contains po_not_convertible po_B7.
+Print po_B7_ok.
+Definition po_B7_holds : po_B7_ok = true := eq_refl.
+
+Definition po_B8 := Eval vm_compute in
+  po_run po_normal (po_decl po_div_sep_kn (po_with_type po_div_false_ty) po_div_prog).
+Print po_B8.
+Definition po_B8_ok : bool := Eval vm_compute in
+  po_refused_at po_id_div_sep po_B8 && po_error_contains po_not_convertible po_B8.
+Print po_B8_ok.
+Definition po_B8_holds : po_B8_ok = true := eq_refl.
+
 (** ** Part C — the table decides, not the name
 
     One entry is moved to another operation of the same argument tags, and the
@@ -512,6 +591,48 @@ Print po_C2.
 Definition po_C2_ok : bool := Eval vm_compute in po_refused_at po_id_lsl_shifts po_C2.
 Print po_C2_ok.
 Definition po_C2_holds : po_C2_ok = true := eq_refl.
+
+(** C4 to C6: the entries of [add], [mul] and [div] moved to [Int63sub],
+    [Int63add] and [Int63lsr], which give 5, 9 and 1 on the separators' 7 and
+    2.  Their twins are [po_A5] to [po_A7]. *)
+Definition po_C4_env := Eval vm_compute in
+  po_retro (po_swap_op po_add_kn Int63sub) po_add_prog.
+Definition po_C4_moved_ok : bool := Eval vm_compute in
+  ReflectEq.eqb (Retroknowledge.prim_op_of po_C4_env.1.(Ast.Env.retroknowledge) po_add_kn)
+      (Some Int63sub).
+Print po_C4_moved_ok.
+Definition po_C4_moved_holds : po_C4_moved_ok = true := eq_refl.
+Definition po_C4 := Eval vm_compute in po_run po_normal po_C4_env.
+Print po_C4.
+Definition po_C4_ok : bool := Eval vm_compute in po_refused_at po_id_add_sep po_C4.
+Print po_C4_ok.
+Definition po_C4_holds : po_C4_ok = true := eq_refl.
+
+Definition po_C5_env := Eval vm_compute in
+  po_retro (po_swap_op po_mul_kn Int63add) po_mul_prog.
+Definition po_C5_moved_ok : bool := Eval vm_compute in
+  ReflectEq.eqb (Retroknowledge.prim_op_of po_C5_env.1.(Ast.Env.retroknowledge) po_mul_kn)
+      (Some Int63add).
+Print po_C5_moved_ok.
+Definition po_C5_moved_holds : po_C5_moved_ok = true := eq_refl.
+Definition po_C5 := Eval vm_compute in po_run po_normal po_C5_env.
+Print po_C5.
+Definition po_C5_ok : bool := Eval vm_compute in po_refused_at po_id_mul_sep po_C5.
+Print po_C5_ok.
+Definition po_C5_holds : po_C5_ok = true := eq_refl.
+
+Definition po_C6_env := Eval vm_compute in
+  po_retro (po_swap_op po_div_kn Int63lsr) po_div_prog.
+Definition po_C6_moved_ok : bool := Eval vm_compute in
+  ReflectEq.eqb (Retroknowledge.prim_op_of po_C6_env.1.(Ast.Env.retroknowledge) po_div_kn)
+      (Some Int63lsr).
+Print po_C6_moved_ok.
+Definition po_C6_moved_holds : po_C6_moved_ok = true := eq_refl.
+Definition po_C6 := Eval vm_compute in po_run po_normal po_C6_env.
+Print po_C6.
+Definition po_C6_ok : bool := Eval vm_compute in po_refused_at po_id_div_sep po_C6.
+Print po_C6_ok.
+Definition po_C6_holds : po_C6_ok = true := eq_refl.
 
 (** C3: the table is keyed on the declaration the quoter reads, never on a
     type.  A user axiom with exactly [eqb]'s type, used beside the real [eqb],
@@ -782,6 +903,23 @@ Print po_TR5.
 Definition po_TR5_ok : bool := Eval vm_compute in po_refused_at po_id_eqb po_TR5.
 Print po_TR5_ok.
 Definition po_TR5_holds : po_TR5_ok = true := eq_refl.
+
+(** TR6 and TR7: [add]'s declared type with a boolean result, and with one
+    argument too few, in [po_add_prog], whose table registers [add].  Each must
+    be refused naming [add]. *)
+Definition po_TR6 := Eval vm_compute in
+  po_run po_normal (po_decl po_add_kn (po_with_type po_int_int_bool) po_add_prog).
+Print po_TR6.
+Definition po_TR6_ok : bool := Eval vm_compute in po_refused_at po_id_add po_TR6.
+Print po_TR6_ok.
+Definition po_TR6_holds : po_TR6_ok = true := eq_refl.
+
+Definition po_TR7 := Eval vm_compute in
+  po_run po_normal (po_decl po_add_kn (po_with_type po_int_to_int) po_add_prog).
+Print po_TR7.
+Definition po_TR7_ok : bool := Eval vm_compute in po_refused_at po_id_add po_TR7.
+Print po_TR7_ok.
+Definition po_TR7_holds : po_TR7_ok = true := eq_refl.
 
 (** * Part E — weak-head normal forms
 
