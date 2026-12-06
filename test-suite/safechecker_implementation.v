@@ -1322,6 +1322,80 @@ MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row17Src.t"
   Row17UnsealedInnerFunctor.client.
 
+(* rowShapes: row17-signed-functor-outside *)
+(* [G] has no signature of its own, but an application outside sealed [S]
+   uses [S.G]'s declared result type.  Its [t] must stay apart from [N.t].
+   The empty block has no generated eliminators, and [f]'s dependency on [t]
+   is in its body: this avoids Rocq refusing constructor, eliminator or
+   function-type comparisons while sealing [S], before quotation can run. *)
+Module Row17SignedFunctorOutside.
+  Unset Elimination Schemes.
+  Module Type T.
+    Inductive t : Set := .
+    Parameter f : nat.
+  End T.
+  Module N.
+    Inductive t : Set := .
+    Definition h (x : t) : nat := match x with end.
+    Definition f : nat := (fun _ : t -> nat => 0) h.
+  End N.
+  Set Elimination Schemes.
+  Module Type ST. Declare Module G (X : T) : T. End ST.
+  Module S : ST. Module G (X : T). Include X. End G. End S.
+  Module Inner := S.G N.
+  Definition client : nat := Inner.f.
+End Row17SignedFunctorOutside.
+
+MetaRocq SafeCheck Row17SignedFunctorOutside.client.
+MetaRocq Test SafeCheck Bodyless "" Row17SignedFunctorOutside.client.
+MetaRocq Test SafeCheck Program Row17SignedFunctorOutside.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17SignedFunctorOutside.Inner.t,MetaRocq.TestSuite.safechecker_implementation.Row17SignedFunctorOutside.Inner.f,MetaRocq.TestSuite.safechecker_implementation.Row17SignedFunctorOutside.Inner.f@sig"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17SignedFunctorOutside.N.t"
+  Row17SignedFunctorOutside.client.
+MetaRocq Test SafeCheck Renamings
+  "region Row17SignedFunctorOutside.Inner renames Row17SignedFunctorOutside.N.t to Row17SignedFunctorOutside.Inner.t"
+  Row17SignedFunctorOutside.client.
+
+(* rowShapes: row17-signed-functor-twice *)
+(* Two applications of [S.G] inside another sealed [P] are two sealing
+   points: each has its own target, so there is no row-26 conflict. *)
+Module Row17SignedFunctorTwice.
+  Unset Elimination Schemes.
+  Module Type T.
+    Inductive t : Set := .
+    Parameter f : nat.
+  End T.
+  Module N.
+    Inductive t : Set := .
+    Definition h (x : t) : nat := match x with end.
+    Definition f : nat := (fun _ : t -> nat => 0) h.
+  End N.
+  Set Elimination Schemes.
+  Module Type ST. Declare Module G (X : T) : T. End ST.
+  Module S : ST. Module G (X : T). Include X. End G. End S.
+  Module Type PT.
+    Declare Module Inner1 : T.
+    Declare Module Inner2 : T.
+  End PT.
+  Module P : PT.
+    Module Inner1 := S.G N.
+    Module Inner2 := S.G N.
+  End P.
+  Definition client : nat := P.Inner1.f + P.Inner2.f.
+End Row17SignedFunctorTwice.
+
+MetaRocq SafeCheck Row17SignedFunctorTwice.client.
+MetaRocq Test SafeCheck Bodyless "" Row17SignedFunctorTwice.client.
+MetaRocq Test SafeCheck Program Row17SignedFunctorTwice.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17SignedFunctorTwice.P.Inner1.t,MetaRocq.TestSuite.safechecker_implementation.Row17SignedFunctorTwice.P.Inner1.f,MetaRocq.TestSuite.safechecker_implementation.Row17SignedFunctorTwice.P.Inner1.f@sig,MetaRocq.TestSuite.safechecker_implementation.Row17SignedFunctorTwice.P.Inner2.t,MetaRocq.TestSuite.safechecker_implementation.Row17SignedFunctorTwice.P.Inner2.f,MetaRocq.TestSuite.safechecker_implementation.Row17SignedFunctorTwice.P.Inner2.f@sig"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17SignedFunctorTwice.N.t"
+  Row17SignedFunctorTwice.client.
+MetaRocq Test SafeCheck Renamings
+  "region Row17SignedFunctorTwice.P.Inner1 renames Row17SignedFunctorTwice.N.t to Row17SignedFunctorTwice.P.Inner1.t|region Row17SignedFunctorTwice.P.Inner2 renames Row17SignedFunctorTwice.N.t to Row17SignedFunctorTwice.P.Inner2.t"
+  Row17SignedFunctorTwice.client.
+
 (** * Row 17 by the user name a reference carries — a reference whose user
       name is a block that a sealed module's signature states, and whose
       canonical name is another block, stands for the stated block wherever

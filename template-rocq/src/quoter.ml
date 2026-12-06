@@ -897,16 +897,34 @@ struct
     | Some false -> Some Univ.Level.Set.empty
     | Some true -> Some (Univ.Level.Set.union (block_levels source) (block_levels target_mib))
 
-  (* A sealing point's functor head must have its own signature, or apply or
-     alias a functor that does.  Merely lying below a sealed module makes a
-     functor's implementation need reading ([sealed_of]), but does not seal
-     an application made inside that same module. *)
-  let rec functor_has_signature st mp =
+  (* Whether the head [mp] of a functor applied at [application] seals that
+     application: the head has its own signature, applies or aliases such a
+     head, or lies below a sealed module that does not enclose
+     [application].  Outside a sealed [S], [S.G] has [S]'s declared type, so
+     its application is a sealing point; inside [S], the same [G] is read as
+     written and its application is not.  A sealed ancestor is one with its
+     own signature or the result of a functor head that seals that ancestor's
+     own position.  Reading still uses the broader [sealed_of]. *)
+  let rec functor_has_signature st ~application mp =
     let mb = module_in_impl st mp in
     own_sealed mb
+    || sealed_ancestor_outside st ~application mp
     || match mod_expr mb with
-       | Algebraic e -> functor_has_signature st (head_of_expression e)
+       | Algebraic e -> functor_has_signature st ~application (head_of_expression e)
        | Abstract | Struct _ | FullStruct -> false
+
+  and sealed_ancestor_outside st ~application mp =
+    match mp with
+    | MPdot (parent, _) ->
+      let seals_parent () =
+        try
+          let mb = module_in_impl st parent in
+          own_sealed mb || applies_functor (functor_has_signature st ~application:parent) mb
+        with e when CErrors.noncritical e -> false
+      in
+      (not (ModPath.subpath parent application) && seals_parent ())
+      || sealed_ancestor_outside st ~application parent
+    | MPfile _ | MPbound _ -> false
 
   (* The nearest sealing point around [mp], itself included.  A strengthened
      submodule retains its declared type but its resolver maps its path to
@@ -917,7 +935,7 @@ struct
       try
         let mb = module_in_impl st mp in
         ModPath.equal (Mod_subst.mp_of_delta (mod_delta mb) mp) mp
-        && (own_sealed mb || applies_functor (functor_has_signature st) mb)
+        && (own_sealed mb || applies_functor (functor_has_signature st ~application:mp) mb)
       with e when CErrors.noncritical e -> false
     in
     let rec nearest mp =
@@ -1799,11 +1817,15 @@ struct
           wk.wk_hidden_blocks
       in
       if track_origins then begin
-        let requesters =
+        (* Constants are decided in walk order; hidden blocks follow in the
+           deterministic increasing order of their canonical names. *)
+        let constant_requesters =
           List.map (fun kn -> kn, constant_terms (final kn)) wk.wk_constant_order
         in
-        let requesters =
-          KerName.Map.fold (fun kn mib acc -> (kn, mind_terms mib) :: acc) hidden requesters
+        let block_requesters =
+          List.map (fun (kn, mib) -> kn, mind_terms mib) (KerName.Map.bindings hidden)
+        in
+        let requesters = constant_requesters @ block_requesters
         in
         check_copy_reuse ~region_of !made requesters
       end;
