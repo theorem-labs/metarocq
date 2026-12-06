@@ -330,3 +330,15 @@ directory there already that holds other content; it writes a marker with the st
 `private_fixtures.root()`, which the tests and `render_job.py` call, gives the extracted directory once its marker
 names the locked store and its files are the store's; else it refuses, naming the fetch command, so a test run
 without the store fails (it is never skipped).
+
+## The probe build: `PROBE.md`, `../safechecker-plugin/probe_patch.py`
+
+Plan.md v20, T2 and C1. The probe build is the base (F, or a later head merged with this branch) with hooks that
+only print, and only when `BET2428_PROBE=1` reaches the `rocq` process (`render_job.py --probe` sets it). The hooks
+are written into the extracted OCaml after extraction by `safechecker-plugin/probe_patch.py`, which
+`safechecker-plugin/clean_extraction.sh` runs: each text it rewrites must be found exactly once, else the build stops.
+No Rocq source and no proof changes. The module the hooks call is `safechecker-plugin/src/bet2428_probe.ml`;
+`PROBE.md` is the format of every line it prints, written before its writer and its reader (`probe_read.py`, plan
+5.4). `test_probe_patch.py` runs the patch over F's real extracted files, read from `BET2428_EXTRACTED_SRC` (the
+`src/` of `extracted-src.tar.gz` of F's build, `results/BET-2428/bench/build-outputs/66799c56d6f73adcaef876c1328b96e2180c5837/`),
+each pinned by its sha256; with the variable unset the test fails, it never skips.
