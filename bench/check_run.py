@@ -162,7 +162,11 @@ F_ROW_KEYS = frozenset(
 F_ROWS_SOURCE_KEYS = frozenset(
     ("answer", "checker", "host", "commit", "build_tarball_sha256", "tree_sha256", "objects_json_sha256", "driver_commit", "runs", "jobs")
 )
-RECORD_KEYS = frozenset(
+#: ``record.json``'s format 1 (every T2, T3 and T4 run until 2026-12-06), and format 2, which adds ``node_cpu`` (the
+#: architect's ruling, dispatch://BET-2428/comment/d14334bd-abf8-4840-8592-59717c600ec8). The runner writes format 2;
+#: :func:`read_record` reads both and no other.
+RECORD_FORMAT = 2
+RECORD_KEYS_V1 = frozenset(
     (
         "format",
         "run_id",
@@ -203,6 +207,16 @@ RECORD_KEYS = frozenset(
         "ended_at",
     )
 )
+RECORD_KEYS = RECORD_KEYS_V1 | {"node_cpu"}
+RECORD_KEYS_BY_FORMAT = {1: RECORD_KEYS_V1, RECORD_FORMAT: RECORD_KEYS}
+#: ``node_cpu``: the node's CPU model (the first ``model name`` of ``/proc/cpuinfo``), ``os.cpu_count()`` (the node's,
+#: as BET-1402's W5 probe measured: a container sees every CPU of its node) and ``MemTotal`` of ``/proc/meminfo`` in
+#: kB, each null where it did not read, with the reason under ``errors``.
+NODE_CPU_FIELDS = ("model", "cpus", "mem_total_kb")
+NODE_CPU_KEYS = frozenset((*NODE_CPU_FIELDS, "errors"))
+CPUINFO, MEMINFO = "/proc/cpuinfo", "/proc/meminfo"
+_MODEL_NAME = re.compile(r"model name\s*:(.*)")
+_MEM_TOTAL = re.compile(r"MemTotal:\s*([0-9]+) kB")
 
 
 class ConfigRefused(ValueError):
@@ -544,11 +558,85 @@ def probe_declarations(output: str) -> frozenset:
 # --- the run record ------------------------------------------------------------------------------------------------
 
 
+def read_node_cpu(read_text: Callable[[str], str] | None = None, cpu_count: Callable[[], int | None] = os.cpu_count) -> dict:
+    """``node_cpu`` of the node this pod runs on (:data:`NODE_CPU_FIELDS`): the first ``model name`` of
+    ``/proc/cpuinfo`` as the file spells it, ``os.cpu_count()``, and ``MemTotal`` of ``/proc/meminfo`` in kB. A value
+    that does not read is null, and ``errors`` names why (the file's ``OSError``, no such line, a line of another
+    form, ``os.cpu_count()`` answering None); it is never a default. ``read_text`` reads a file (``OSError`` when it
+    cannot)."""
+    if read_text is None:
+        def read_text(path: str) -> str:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                return handle.read()
+    values: dict = {field: None for field in NODE_CPU_FIELDS}
+    errors: dict = {}
+    try:
+        lines = read_text(CPUINFO).splitlines()
+        found = next((m for m in map(_MODEL_NAME.match, lines) if m is not None), None)
+        if found is None:
+            errors["model"] = f"{CPUINFO} has no 'model name' line"
+        elif not found.group(1).strip():
+            errors["model"] = f"{CPUINFO}'s first 'model name' line is empty"
+        else:
+            values["model"] = found.group(1).strip()
+    except OSError as error:
+        errors["model"] = f"{CPUINFO}: {type(error).__name__}: {error}"
+    try:
+        cpus = cpu_count()
+    except Exception as error:  # noqa: BLE001 - any failure of the call is this field's error, never a default
+        cpus, errors["cpus"] = None, f"os.cpu_count() raised {type(error).__name__}: {error}"
+    if "cpus" not in errors:
+        if _whole(cpus) and cpus > 0:
+            values["cpus"] = cpus
+        else:
+            errors["cpus"] = f"os.cpu_count() answered {cpus!r}"
+    try:
+        lines = read_text(MEMINFO).splitlines()
+        total = [line for line in lines if line.startswith("MemTotal:")]
+        match = _MEM_TOTAL.fullmatch(total[0].strip()) if len(total) == 1 else None
+        if not total:
+            errors["mem_total_kb"] = f"{MEMINFO} has no MemTotal line"
+        elif match is None or int(match.group(1)) <= 0:
+            errors["mem_total_kb"] = f"{MEMINFO}: MemTotal is not one line '<kB> kB' above 0: {total}"
+        else:
+            values["mem_total_kb"] = int(match.group(1))
+    except OSError as error:
+        errors["mem_total_kb"] = f"{MEMINFO}: {type(error).__name__}: {error}"
+    return {**values, "errors": errors}
+
+
+def node_cpu_problem(value: object) -> str | None:
+    """Why ``value`` is not a ``node_cpu`` of :func:`read_node_cpu`'s form, or None: the four keys; ``model`` a text,
+    ``cpus`` and ``mem_total_kb`` whole numbers above 0; and each field null exactly when ``errors`` names it, with a
+    text. The writer (:func:`record_doc`) and the reader (:func:`read_record`) both ask it."""
+    if not isinstance(value, dict) or set(value) != NODE_CPU_KEYS:
+        return f"node_cpu is not {{{', '.join(sorted(NODE_CPU_KEYS))}}}"
+    errors = value["errors"]
+    if not isinstance(errors, dict) or not set(errors) <= set(NODE_CPU_FIELDS):
+        return "node_cpu's errors is not a mapping of its fields"
+    if not all(isinstance(text, str) and text.strip() for text in errors.values()):
+        return "node_cpu's errors are not texts"
+    for field in NODE_CPU_FIELDS:
+        given = value[field]
+        if (given is None) != (field in errors):
+            return f"node_cpu's {field} is null without its error, or given with one"
+        if given is None:
+            continue
+        shaped = (isinstance(given, str) and bool(given.strip())) if field == "model" else (_whole(given) and given > 0)
+        if not shaped:
+            return f"node_cpu's {field} {given!r} is not of its form"
+    return None
+
+
 def record_doc(**fields) -> dict:
-    """A run's ``record.json``: every key of :data:`RECORD_KEYS` (``TypeError`` for a missing or extra one)."""
+    """A run's ``record.json``, format :data:`RECORD_FORMAT`: every key of :data:`RECORD_KEYS` (``TypeError`` for a
+    missing or extra one), its ``node_cpu`` of :func:`read_node_cpu`'s form (``ValueError``)."""
     if set(fields) != RECORD_KEYS - {"format"}:
         raise TypeError(f"record fields {sorted(set(fields) ^ (RECORD_KEYS - {'format'}))} missing or extra")
-    return {"format": FORMAT, **fields}
+    problem = node_cpu_problem(fields["node_cpu"])
+    if problem is not None:
+        raise ValueError(problem)
+    return {"format": RECORD_FORMAT, **fields}
 
 
 def _number(value: object) -> bool:
@@ -557,15 +645,22 @@ def _number(value: object) -> bool:
 
 def read_record(data: object) -> dict:
     """A run's ``record.json`` (:func:`record_doc`), the one reader of its form: ``ValueError`` names why it does not
-    read. A record holds ``input_refused`` or ``setup_failed`` (``rocq`` did not run) or neither (it ran)."""
+    read. It reads format 1 (no ``node_cpu``) and format 2 (``node_cpu`` of :func:`node_cpu_problem`'s form), each
+    with exactly its keys, and no other format. A record holds ``input_refused`` or ``setup_failed`` (``rocq`` did not
+    run) or neither (it ran)."""
     if not isinstance(data, bytes) or not data:
         raise ValueError("absent or empty")
     try:
         doc = json.loads(data)
     except ValueError:
         raise ValueError("not JSON") from None
-    if not isinstance(doc, dict) or set(doc) != RECORD_KEYS or doc["format"] != FORMAT:
-        raise ValueError("not a record of check_run's form")
+    if not isinstance(doc, dict) or not _whole(doc.get("format")) or doc["format"] not in RECORD_KEYS_BY_FORMAT:
+        raise ValueError(f"not a record of check_run's form: format {doc.get('format') if isinstance(doc, dict) else None!r} "
+                         f"is not {' or '.join(map(str, sorted(RECORD_KEYS_BY_FORMAT)))}")
+    if set(doc) != RECORD_KEYS_BY_FORMAT[doc["format"]]:
+        raise ValueError(f"not a record of check_run's form: its keys are not those of format {doc['format']}")
+    if doc["format"] == RECORD_FORMAT and node_cpu_problem(doc["node_cpu"]) is not None:
+        raise ValueError(node_cpu_problem(doc["node_cpu"]))
     if not all(isinstance(doc[key], str) and doc[key] for key in ("run_id", "pod", "started_at", "ended_at")):
         raise ValueError("no run id, pod or times")
     refusals = [doc[key] for key in ("input_refused", "setup_failed") if doc[key] is not None]
@@ -919,7 +1014,7 @@ class CheckJob:
 
     def __init__(self, config: dict, *, environ: Mapping[str, str], reporter, bucket, host, runner, driver_refused,
                  metadata, work: str = WORK, clock=_now, monotonic=time.monotonic, sleep=time.sleep,
-                 make_beater=None, planted: str | None, probe: bool):
+                 make_beater=None, planted: str | None, probe: bool, node_cpu: Callable[[], dict] = read_node_cpu):
         self.config, self.environ, self.reporter, self.bucket, self.host = config, environ, reporter, bucket, host
         self.runner, self.driver_refused, self.metadata, self.work = runner, driver_refused, metadata, work
         self.clock, self.monotonic, self.sleep = clock, monotonic, sleep
@@ -936,6 +1031,8 @@ class CheckJob:
         self._setup: tuple | None = None
         self._perf: tuple | None = None
         self._instance_type: str | None = None
+        self._read_node_cpu = node_cpu
+        self._node_cpu: dict | None = None
         self._log_file = None
         self._started_at: str | None = None
 
@@ -1116,6 +1213,12 @@ class CheckJob:
             self._instance_type = machine_type(self.metadata)
         return self._instance_type
 
+    def node_cpu(self) -> dict:
+        """``node_cpu`` (:func:`read_node_cpu`), read once a pod: every run of the Job runs on its node."""
+        if self._node_cpu is None:
+            self._node_cpu = self._read_node_cpu()
+        return self._node_cpu
+
     # --- one run --------------------------------------------------------------------------------------------------
 
     def _record(self, run: Mapping, **fields) -> dict:
@@ -1144,6 +1247,7 @@ class CheckJob:
             caps=run.get("caps"),
             node=self.node,
             instance_type=self.instance_type(),
+            node_cpu=self.node_cpu(),
             check_file_sha256=None,
             argv=None,
             executable=None,

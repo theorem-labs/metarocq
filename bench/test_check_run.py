@@ -53,6 +53,14 @@ STACK = f"Max stack size            {16 << 30}          {16 << 30}          byte
 EVENTS = "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n"
 EVENTS_KILLED = "low 0\nhigh 0\nmax 3\noom 1\noom_kill 1\noom_group_kill 0\n"
 NOW = "2026-12-06T00:00:00Z"
+#: ``/proc/cpuinfo`` and ``/proc/meminfo`` of a node, in the files' form (Linux x86-64); MemTotal and the CPU count
+#: are those the real node of ``fixtures/nodes/`` reports as its capacity (kubelet takes both from these files).
+CPUINFO_TEXT = ("processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 85\n"
+                "model name\t: Intel(R) Xeon(R) CPU @ 2.80GHz\nstepping\t: 7\ncpu MHz\t\t: 2800.218\n\n"
+                "processor\t: 1\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 85\n"
+                "model name\t: Intel(R) Xeon(R) CPU @ 2.80GHz\nstepping\t: 7\n")
+MEMINFO_TEXT = "MemTotal:       660454944 kB\nMemFree:        650000000 kB\nMemAvailable:   655000000 kB\n"
+NODE_CPU = cr.read_node_cpu({cr.CPUINFO: CPUINFO_TEXT, cr.MEMINFO: MEMINFO_TEXT}.__getitem__, lambda: 80)
 QMAP = ENTRY["qmaps"][0]
 
 
@@ -241,7 +249,7 @@ class World:
             self.store.setdefault(config[key]["object"], self.staged[name])
         return config
 
-    def job(self, config, *, runner="real", driver_refused=None, client=None, pod=POD):
+    def job(self, config, *, runner="real", driver_refused=None, client=None, pod=POD, node_cpu=NODE_CPU):
         runner = self.runner if runner == "real" else runner
         reporter = SimpleNamespace(pod=podreport.Pod(podreport.ISSUE_ROOT + "pre-drivers/", JOB, pod, INTENT))
         bucket = self.bucket if runner is not None else cr.GcsBucket(None, client)
@@ -254,7 +262,8 @@ class World:
                            runner=runner, driver_refused=driver_refused,
                            metadata=lambda path, timeout: (200, b"projects/1/machineTypes/n2-highmem-80"),
                            work=str(self.tmp / "work"), clock=lambda: NOW, monotonic=lambda: 0.0,
-                           sleep=self.sleeps.append, make_beater=beater, planted=self.planted, probe=self.probe)
+                           sleep=self.sleeps.append, make_beater=beater, planted=self.planted, probe=self.probe,
+                           node_cpu=lambda: node_cpu)
 
     def record(self, run_id, pod=POD):
         return cr.read_record(self.store[f"{cr.run_dir(run_id)}{pod}/record.json"])
@@ -697,6 +706,7 @@ def _earlier(world, run_id, record):
 
 def _a_record(run, **fields):
     base = {key: None for key in cr.RECORD_KEYS - {"format"}}
+    base["node_cpu"] = NODE_CPU
     base.update(run_id=run["run_id"], pod="earlier-pod", started_at=NOW, ended_at=NOW, time_cap=False,
                 wall_seconds=1.0, cpu_seconds=1.0)
     base.update(fields)
@@ -896,6 +906,9 @@ def test_record_round_trip(world):
         "instance_type": "n2-highmem-80", "image_digest": h1.IMAGE_DIGEST, "build_sha256": BUILD_SHA,
         "tree_sha256": cr.TREE_SHA256, "probe": True, "planted": None, "input_refused": None, "setup_failed": None,
         "wall_seconds": 30.246, "cpu_seconds": 30.225, "caps": {"time_seconds": 19780, "memory_bytes": 126976000000}}
+    assert record["format"] == 2
+    assert record["node_cpu"] == {"model": "Intel(R) Xeon(R) CPU @ 2.80GHz", "cpus": 80, "mem_total_kb": 660454944,
+                                  "errors": {}}
     assert record["check_file_sha256"] == world.rows[FAST]["check_file_sha256"]
     assert record["argv"][0] == ROCQ and record["argv"][-1] == "bet1402_check.v" and record["executable"] == ROCQ
     names = [name.rsplit("/", 1)[-1] for name in world.bucket.puts if name.startswith(cr.run_dir(run["run_id"]))]
@@ -906,7 +919,10 @@ def test_record_round_trip(world):
 
 @pytest.mark.parametrize(
     "change",
-    ["no exit status, time cap or OOM kill", "two refusals", "a key more", "a wall that is no number"],
+    ["no exit status, time cap or OOM kill", "two refusals", "a key more", "a wall that is no number",
+     "format 2 without node_cpu", "format 1 with node_cpu", "format 3", "format true", "format 2.0",
+     "node_cpu null", "node_cpu model null without its error", "node_cpu cpus given with an error",
+     "node_cpu cpus zero", "node_cpu an unknown field error"],
 )
 def test_read_record_refuses(world, change):
     config = world.config(world.runs())
@@ -919,10 +935,115 @@ def test_read_record_refuses(world, change):
         doc.update(input_refused="image", setup_failed="stack: null/null")
     elif change == "a key more":
         doc["verdict"] = "accepted"
-    else:
+    elif change == "a wall that is no number":
         doc["wall_seconds"] = "30"
-    with pytest.raises(ValueError):
+    elif change == "format 2 without node_cpu":
+        del doc["node_cpu"]
+    elif change == "format 1 with node_cpu":
+        doc["format"] = 1
+    elif change.startswith("format "):
+        doc["format"] = {"format 3": 3, "format true": True, "format 2.0": 2.0}[change]
+    elif change == "node_cpu null":
+        doc["node_cpu"] = None
+    elif change == "node_cpu model null without its error":
+        doc["node_cpu"]["model"] = None
+    elif change == "node_cpu cpus given with an error":
+        doc["node_cpu"]["errors"] = {"cpus": "os.cpu_count() answered None"}
+    elif change == "node_cpu cpus zero":
+        doc["node_cpu"]["cpus"] = 0
+    else:
+        doc["node_cpu"]["errors"] = {"swap": "no such line"}
+    reasons = {
+        "format 2 without node_cpu": "its keys are not those of format 2",
+        "format 1 with node_cpu": "its keys are not those of format 1",
+        "format 3": "format 3 is not 1 or 2",
+        "format true": "format True is not 1 or 2",
+        "format 2.0": "format 2.0 is not 1 or 2",
+        "node_cpu null": "node_cpu is not {cpus, errors, mem_total_kb, model}",
+        "node_cpu model null without its error": "node_cpu's model is null without its error, or given with one",
+        "node_cpu cpus given with an error": "node_cpu's cpus is null without its error, or given with one",
+        "node_cpu cpus zero": "node_cpu's cpus 0 is not of its form",
+        "node_cpu an unknown field error": "node_cpu's errors is not a mapping of its fields",
+    }
+    with pytest.raises(ValueError) as refused:
         cr.read_record(json.dumps(doc).encode())
+    if change in reasons:
+        assert reasons[change] in str(refused.value)
+
+
+def test_read_record_reads_format_1(world):
+    """A real format-1 record, the first probe run's (the private store's ``probe/first-run/record.json``, written by
+    check_run before node_cpu), reads; the same with ``node_cpu`` added or ``format`` 2 does not."""
+    data = (STORE / "probe" / "first-run" / "record.json").read_bytes()
+    doc = cr.read_record(data)
+    assert doc["format"] == 1 and "node_cpu" not in doc and set(doc) == cr.RECORD_KEYS_V1 and cr.rocq_ran(doc)
+    for change in ({"node_cpu": NODE_CPU}, {"format": 2}):
+        with pytest.raises(ValueError, match="its keys are not those of format"):
+            cr.read_record(json.dumps({**json.loads(data), **change}).encode())
+
+
+def test_record_doc_refuses_a_node_cpu_of_another_form(world):
+    config = world.config(world.runs())
+    base = json.loads(_a_record(config["runs"][0]))
+    del base["format"]
+    assert cr.record_doc(**base)["format"] == cr.RECORD_FORMAT == 2
+    for node_cpu in (None, {**NODE_CPU, "model": None}, {**NODE_CPU, "cpus": True}):
+        with pytest.raises(ValueError, match="node_cpu"):
+            cr.record_doc(**{**base, "node_cpu": node_cpu})
+
+
+def test_read_node_cpu_reads_the_three_values():
+    assert NODE_CPU == {"model": "Intel(R) Xeon(R) CPU @ 2.80GHz", "cpus": 80, "mem_total_kb": 660454944, "errors": {}}
+    node = json.loads((BENCH / "fixtures" / "nodes" / "node-grade-ondemand.json").read_bytes())
+    assert (str(NODE_CPU["cpus"]), f"{NODE_CPU['mem_total_kb']}Ki") == (node["status"]["capacity"]["cpu"],
+                                                                       node["status"]["capacity"]["memory"])
+    # gVisor's /proc/cpuinfo (this issue pod's, read 2026-12-06) says "unknown": the reader keeps what the file says.
+    gvisor = cr.read_node_cpu({cr.CPUINFO: "processor\t: 0\nmodel name\t: unknown\n", cr.MEMINFO: MEMINFO_TEXT}.__getitem__,
+                              lambda: 3)
+    assert (gvisor["model"], gvisor["cpus"], gvisor["errors"]) == ("unknown", 3, {})
+    assert cr.node_cpu_problem(cr.read_node_cpu()) is None
+
+
+def _unreadable(path):
+    raise PermissionError(13, "Permission denied", path)
+
+
+@pytest.mark.parametrize(
+    "files, cpus, wanted",
+    [
+        ({}, lambda: 80, {"model": "/proc/cpuinfo: PermissionError: [Errno 13] Permission denied: '/proc/cpuinfo'",
+                          "mem_total_kb": "/proc/meminfo: PermissionError: [Errno 13] Permission denied: '/proc/meminfo'"}),
+        ({cr.CPUINFO: "processor\t: 0\nvendor_id\t: GenuineIntel\n", cr.MEMINFO: MEMINFO_TEXT}, lambda: 80,
+         {"model": "/proc/cpuinfo has no 'model name' line"}),
+        ({cr.CPUINFO: "processor\t: 0\nmodel name\t: \n", cr.MEMINFO: MEMINFO_TEXT}, lambda: 80,
+         {"model": "/proc/cpuinfo's first 'model name' line is empty"}),
+        ({cr.CPUINFO: CPUINFO_TEXT, cr.MEMINFO: "MemFree:  1 kB\n"}, lambda: 80,
+         {"mem_total_kb": "/proc/meminfo has no MemTotal line"}),
+        ({cr.CPUINFO: CPUINFO_TEXT, cr.MEMINFO: "MemTotal:  660454944 MB\n"}, lambda: 80,
+         {"mem_total_kb": "/proc/meminfo: MemTotal is not one line '<kB> kB' above 0: ['MemTotal:  660454944 MB']"}),
+        ({cr.CPUINFO: CPUINFO_TEXT, cr.MEMINFO: MEMINFO_TEXT}, lambda: None, {"cpus": "os.cpu_count() answered None"}),
+    ],
+    ids=["both files unreadable", "no model name line", "an empty model name", "no MemTotal line",
+         "MemTotal of another unit", "os.cpu_count() answers None"],
+)
+def test_read_node_cpu_keeps_each_read_error(files, cpus, wanted):
+    """Each value that does not read is null with its error kept, never a default; the record writer takes it."""
+    read = lambda path: files[path] if path in files else _unreadable(path)  # noqa: E731
+    value = cr.read_node_cpu(read, cpus)
+    assert value["errors"] == wanted
+    assert {field for field in cr.NODE_CPU_FIELDS if value[field] is None} == set(wanted)
+    assert cr.node_cpu_problem(value) is None
+
+
+def test_record_of_an_unreadable_node(world):
+    """A pod whose /proc files do not read still records each run, its node_cpu null with the errors."""
+    config = world.config(world.runs())
+    run = config["runs"][0]
+    unread = cr.read_node_cpu(_unreadable, lambda: None)
+    world.job(config, node_cpu=unread).run_one(run)
+    record = world.record(run["run_id"])
+    assert (record["exit_status"], record["node_cpu"]["model"], record["node_cpu"]["cpus"]) == (0, None, None)
+    assert set(record["node_cpu"]["errors"]) == set(cr.NODE_CPU_FIELDS)
 
 
 # --- the bucket and the metadata server ----------------------------------------------------------------------------

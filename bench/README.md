@@ -249,12 +249,19 @@ unreadable`, `run id`; then `setup_failed` for `child environment`, `rocq`, `bui
 and the run directory `gs://theorem-build-io/results/BET-2428/bench/run-dirs/<run id>/<pod>/`, which receives, each
 object create-only, the check file `bet1402_check.v`, `output.txt`, `pod.log`, `samples.jsonl` (with
 `samples-<n>.jsonl` every 15 minutes during the run), `perf.data` and `perf-report.txt` for a perf run, `record.json`,
-then `done.json`. `record.json` (`read_record` is its reader) holds every key of `check_run.RECORD_KEYS`: the run id,
-pod, Job, intent, object, kind, declaration and its probe run, profile and `perf` (`{probe, used, report}`), `probe`,
-`planted`, the build commit, the sha256 of the build, tree, `objects.json`, `f_rows.json` and the driver files, the
-image digest, caps, node, instance type (the metadata server's `instance/machine-type`, or `not served`), the check
-file's sha256, `argv` and the executable, `input_refused`, `setup_failed`, exit status, `time_cap`, `oom_killed`, wall
-and CPU seconds, `memory_peak_bytes`, the raw facts, and the times. A kind=declaration run passes only for a
+then `done.json`. `record.json` (`read_record` is its reader) is format 2 and holds every key of
+`check_run.RECORD_KEYS`: the run id, pod, Job, intent, object, kind, declaration and its probe run, profile and `perf`
+(`{probe, used, report}`), `probe`, `planted`, the build commit, the sha256 of the build, tree, `objects.json`,
+`f_rows.json` and the driver files, the image digest, caps, node, instance type (the metadata server's
+`instance/machine-type`, or `not served`: the grade pods' metadata server serves no instance type, so `node_types.py`
+reads it on the worker), `node_cpu` (`read_node_cpu`: `{model, cpus, mem_total_kb, errors}`, the first `model name` of
+`/proc/cpuinfo`, `os.cpu_count()` and `MemTotal` of `/proc/meminfo`, read once a pod; each value that does not read
+is null and `errors` names why, never a default; the architect's ruling,
+dispatch://BET-2428/comment/d14334bd-abf8-4840-8592-59717c600ec8), the check file's sha256, `argv` and the
+executable, `input_refused`, `setup_failed`, exit status, `time_cap`, `oom_killed`, wall and CPU seconds,
+`memory_peak_bytes`, the raw facts, and the times. `read_record` reads format 1 too (`RECORD_KEYS_V1`, no
+`node_cpu`: every run before 2026-12-06), each format with exactly its keys, and no other format. A kind=declaration
+run passes only for a
 declaration that a finished probe run of the same object at the same build names in a `decl-start` probe line
 (`BET2428-PROBE {"ev": "decl-start", "name": ...}`).
 
@@ -298,8 +305,37 @@ file; no fork, cgroup, kill, bucket or cluster):
 ```sh
 cd "$LEGION_WORKSPACE" && BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/gt-e68f \
   uv run --with pytest --no-project pytest -p no:cacheprovider bench/test_check_run.py bench/test_render_job.py \
-  bench/test_private_fixtures.py -q
+  bench/test_private_fixtures.py bench/test_node_types.py -q
 ```
+
+## The nodes' instance types: `node_types.py`
+
+The architect's ruling (dispatch://BET-2428/comment/d14334bd-abf8-4840-8592-59717c600ec8): each run records its
+node's instance type and the CPU model beside its wall and CPU time. `check_run.py` records the CPU model
+(`node_cpu`), but not the instance type: the grade pods' metadata server does not serve `instance/machine-type`, and a
+pod has no Kubernetes token. The issue pod reads the node's label `node.kubernetes.io/instance-type` on the worker,
+while the node exists (a worker scales a node away after its Job):
+
+```sh
+export PATH="$TMPDIR/gke/bin:$PATH"
+python3 bench/node_types.py snapshot          # while the issue's Jobs run
+python3 bench/node_types.py lookup <node> [<node> ...]
+```
+
+`snapshot` lists the pods labelled `theorem.dev/issue=BET-2428` in namespace `grade` of both grade workers
+(`$TMPDIR/grade-kubeconfig`, contexts `gke_theorem-agent-infra_us-central1_theorem-us-central1` and
+`gke_theorem-agent-infra_us-west1-b_grade-us-west1`) and in namespace `builds-bet` of the builds worker
+(`$TMPDIR/central-kubeconfig`), reads each scheduled pod's node once (`grade_stage.kubectl`, each call bounded by
+`grade_stage.READ_SECONDS`), and writes one JSON line per pod, `{format, time, context, namespace, job, pod, phase,
+node, instance_type, error}`, to stdout and create-only to
+`gs://theorem-build-io/results/BET-2428/bench/node-types/<YYYYmmddTHHMMSSZ>.jsonl`. A pod not yet scheduled has
+`node` null; a node read that fails (a node already gone: `NotFound`) or a node without the label has
+`instance_type` null and the read's message in `error`; a pod list that fails is one line of its worker with `error`.
+Exit 0: written and every read answered; 1: written with a failed read, or refused. `lookup` reads that folder:
+the `.jsonl` snapshots and the implementer's hand snapshot `node-types-20261206T0339Z.tsv` (tab-separated: context,
+job, pod, phase, node, instance type). It refuses a node that no snapshot gives an instance type (naming the failed
+reads, if any), two snapshots that give a node two types, and any object or line of another form. The fixtures are
+real worker answers read 2026-12-06, the pods' env values removed (`fixtures/nodes/SOURCES.md`).
 
 ## The private fixture store: `private_fixtures.py`, `private_fixtures.lock`
 

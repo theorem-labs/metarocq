@@ -114,7 +114,10 @@ def record_bytes(object_name=OBJECT, *, commit=HEAD, time_cap=True, exit_status=
                 intent="0123456789ab", object=object_name, kind="object", profile="none", probe=probe,
                 build_commit=commit, started_at=NOW, ended_at=NOW, time_cap=time_cap, oom_killed=False,
                 exit_status=exit_status, wall_seconds=wall, cpu_seconds=wall, memory_peak_bytes=7_000_000_000,
-                node="gke-node", instance_type="n2-highmem-80")
+                node="gke-node", instance_type="n2-highmem-80",
+                node_cpu=check_run.read_node_cpu({check_run.CPUINFO: "model name\t: Intel(R) Xeon(R) CPU @ 2.80GHz\n",
+                                                  check_run.MEMINFO: "MemTotal:       660454944 kB\n"}.__getitem__,
+                                                 lambda: 80))
     base.update(fields)
     return json.dumps(check_run.record_doc(**base), sort_keys=True).encode()
 
@@ -286,7 +289,7 @@ def test_read_probe_row9_a_conversion_line_before_any_declaration():
 
 @pytest.mark.parametrize(("record", "reason"), [(None, "no record"), (b"", "no record"),
                                                 (record_bytes(build_commit=None), "no record: it names no build commit"),
-                                                (b"{}", "no record: not a record of check_run's form"),
+                                                (b"{}", "no record: not a record of check_run's form: format None is not 1 or 2"),
                                                 (record_bytes(input_refused="tree: sha256", time_cap=False),
                                                  r"no record: rocq did not run \(tree: sha256\)")],
                          ids=["absent", "empty", "no-build-commit", "other-form", "rocq-did-not-run"])
