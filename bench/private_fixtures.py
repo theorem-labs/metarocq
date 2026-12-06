@@ -7,7 +7,8 @@ check files, run records and outputs. Those files live in one tarball,
 ``gs://theorem-build-io/results/BET-2428/bench/private-fixtures/<sha256>.tar.gz``, whose sha256 and object name
 ``private_fixtures.lock`` pins. The tarball holds regular files only: ``f_rows.json`` (F's 60 rows,
 ``make_f_rows.py``), ``f-runs/`` (F's run directories), ``f-jobs/`` (their Job records), ``forged/`` (F's reads of the
-111 forged cases on H1, ``x4_record.check_forged``'s) and ``SOURCES.md``.
+111 forged cases on H1, ``x4_record.check_forged``'s), ``probe/first-run/`` (T2's first probe run, cut;
+``test_probe_read.py``'s) and ``SOURCES.md``.
 
 - ``make SOURCE --out TARBALL [--write-lock]`` builds the tarball from a directory, deterministically (members in
   name order, mode 0644, mtime 0, uid and gid 0, no owner names, GNU tar, gzip with mtime 0 and no file name), and

@@ -1,12 +1,13 @@
-"""``probe_read.py``: ``read_probe`` one case per row of plan.md v20, 5.4, ``profile_md``, and the slot for T2's first
-real probe run.
+"""``probe_read.py``: ``read_probe`` one case per row of plan.md v20, 5.4, ``profile_md``, and T2's first real probe
+run.
 
-The probe build has not run yet, so the outputs here are constructed, line by line, in the exact form of the probe's
-writer (``safechecker-plugin/src/bet2428_probe.ml``: compact JSON, keys in ``bench/PROBE.md``'s order, seconds with
-6 decimals, counts as integers; :class:`ProbeLines`). The records are ``check_run.record_doc``'s (the runner's own
-writer) and the samples ``check_run.Sampler``'s (its own writer, over a fake ``/proc``). Declaration names are
-invented (``Diag.example.*``), never an r188 name. ``test_read_probe_on_the_first_real_probe_run`` reads the private
-fixture store's ``probe/first-run/`` and fails, saying so, until the implementer adds it after the first probe run.
+The real run (``test_read_probe_on_the_first_real_probe_run``) is an accepted run of 31 s: it has no cap, no refusal
+and no ``gc`` line. The rows it cannot show are tested on outputs constructed, line by line, in the exact form of the
+probe's writer (``safechecker-plugin/src/bet2428_probe.ml``: compact JSON, keys in ``bench/PROBE.md``'s order, seconds
+with 6 decimals, counts as integers; :class:`ProbeLines`). The records are ``check_run.record_doc``'s (the runner's own
+writer) and the samples ``check_run.Sampler``'s (its own writer, over a fake ``/proc``). Constructed declaration names
+are invented (``Diag.example.*``), never an r188 name; the real run is read from the private fixture store's
+``probe/first-run/``.
 """
 
 from __future__ import annotations
@@ -348,13 +349,33 @@ def test_profile_md_renders_the_runs_and_marks_censored_and_hypothesis():
 
 
 def test_read_probe_on_the_first_real_probe_run():
-    """T2's first real probe run (plan 6.2), from the private fixture store's ``probe/first-run/``: ``output.txt``
-    (its first and last 50 lines), ``samples.jsonl``, ``record.json``. Fails until the implementer adds it."""
+    """T2's first real probe run (plan 6.2; ``probe/first-run/SOURCE.md`` of the private fixture store names its run
+    directory): ``record.json`` and ``samples.jsonl`` whole, ``output.txt`` cut to its first 51 and last 50 probe lines
+    and every other line. Every probe line the real writer printed reads; the figures are checked against the raw
+    lines, read here by a plain scan, and against the record."""
     folder = private_fixtures.root() / pr.REAL_FIXTURE
     if not folder.is_dir():
-        pytest.fail(f"the first real probe run is not in the private fixture store yet: add {pr.REAL_FIXTURE} "
+        pytest.fail(f"the first real probe run is not in the private fixture store: add {pr.REAL_FIXTURE} "
                     "(output.txt, samples.jsonl, record.json and SOURCE.md naming its run directory) in a new store version "
-                    "after T2's first probe run (bench/README.md, 'The private fixture store')")
-    read = pr.read_probe((folder / "output.txt").read_text(encoding="utf-8"),
-                         (folder / "samples.jsonl").read_text(encoding="utf-8"), (folder / "record.json").read_bytes())
-    assert read["declarations"] and read["slowest"] is not None and read["lost_lines"] == 0
+                    "(bench/README.md, 'The private fixture store')")
+    output = (folder / "output.txt").read_text(encoding="utf-8")
+    record = (folder / "record.json").read_bytes()
+    read = pr.read_probe(output, (folder / "samples.jsonl").read_text(encoding="utf-8"), record)
+    events = [json.loads(line[len(pr.PREFIX):]) for line in output.splitlines() if line.startswith(pr.PREFIX)]
+    ends = [event for event in events if event["ev"] == "decl-end"]
+    assert (len(events), len(read["declarations"]), len(ends)) == (101, 46, 46)
+    assert [(d["name"], d["pos"], d["wall_s"], d["result"]) for d in read["declarations"]] == [
+        (e["name"], e["pos"], e["wall_s"], e["result"]) for e in ends]
+    slowest = max(ends, key=lambda e: e["wall_s"])
+    doc = json.loads(record)
+    assert (doc["wall_seconds"], doc["exit_status"], doc["probe"], doc["build_commit"]) == (
+        31.237, 0, True, "5b1a7a05a01bcda888ec76ccb9f6c4bc15d985ca")
+    assert read["slowest"] == {"name": slowest["name"], "pos": slowest["pos"], "wall_s": slowest["wall_s"], "censored": False,
+                               "share": round(slowest["wall_s"] / 31.237, 6)}
+    assert (read["ended"]["verdict"], read["ended"]["row"], read["stopped_in"], read["open_phases"]) == ("accepted", 4, None, [])
+    assert read["lost_lines"] == 6_414  # the cut: seq 51 to 6,464
+    assert [(p["phase"], p["wall_s"]) for p in read["phases"]] == [
+        ("quoting", 2.698574), ("translation", 0.430598), ("checking", 19.398942), ("glue-checking", 19.82981)]
+    assert read["samples"] == {"count": 2, "gaps": 0, "memory_current_max": 2574520320, "vm_hwm_kb_max": 2567708,
+                               "vm_stk_kb_max": 1668}
+    assert read["run_dir"] == f"results/BET-2428/bench/run-dirs/{doc['run_id']}/{doc['pod']}/"

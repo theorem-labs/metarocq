@@ -310,9 +310,9 @@ data from one tarball, `gs://theorem-build-io/results/BET-2428/bench/private-fix
 and object name `private_fixtures.lock` pins. It holds `f_rows.json` (F's 60 rows, `make_f_rows.py`), `f-runs/` (F's
 60 run directories), `f-jobs/` (their 60 Job records, the image repository replaced), `forged/` (F's reads of the 111
 forged cases on H1: `submit.py read`'s lines and each run's `record.json` and `pod.log`, which `x4_record.check_forged`
-reads) and `SOURCES.md` (the commands and sha256 of each copy). Objects, requires and declarations in the tests are
-read from it, or from `objects.json` in `BET2428_GT_E68F`, never written as literals;
-`test_private_fixtures.py::test_no_task_data_in_repo` fails on any file
+reads), `probe/first-run/` (T2's first probe run, cut; `test_probe_read.py`) and `SOURCES.md` (the commands and sha256
+of each copy). Objects, requires and declarations in the tests are read from it, or from `objects.json` in
+`BET2428_GT_E68F`, never written as literals; `test_private_fixtures.py::test_no_task_data_in_repo` fails on any file
 that `jj file list` lists under `bench/` and that holds an r188 object's name, the answer's library or the checked
 roots' leading word, each read from `objects.json`.
 
@@ -367,10 +367,12 @@ declaration in progress, the stage that spent most of the slowest declaration's 
 counters, peak, stack, stuck constants; `hypothesis: no counters measured` where none were printed), then each run's
 slowest declarations and the conversion in progress at a censored run's last `gc` line.
 
-No probe run exists yet: the tests build outputs in the exact form of `bet2428_probe.ml`'s writer. The slot
-`test_probe_read.py::test_read_probe_on_the_first_real_probe_run` reads the private store's `probe/first-run/`
-(`output.txt` cut to its first and last 50 lines, `samples.jsonl`, `record.json`, `SOURCE.md`) and fails, saying so,
-until the implementer adds it in a new store version after T2's first probe run.
+`test_probe_read.py::test_read_probe_on_the_first_real_probe_run` reads T2's first probe run from the private store's
+`probe/first-run/`: `record.json` and `samples.jsonl` whole, `output.txt` cut to its first and last 50 probe lines and
+every other line (the head extended by one line so that no declaration is cut open; `SOURCE.md` there names the run
+directory, the rule and each sha256). That run is accepted in 31 s, with no cap, refusal or `gc` line, so the other
+rows are tested on outputs built in the exact form of `bet2428_probe.ml`'s writer. On 2026-12-06 `read_probe` read
+T2's three runs (probe build `5b1a7a05`) whole and refused no line: 3,252, 3,254 and 3,252 declarations.
 
 ## The record: `x4_record.py`
 
