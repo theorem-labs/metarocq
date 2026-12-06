@@ -4,6 +4,17 @@ Implementation of a fuel-free, correct and complete type checker for PCUIC.
 It is suited for extraction which would remove the termination and
 correctness/completeness proofs.
 
+The η checker (`PCUICTypeCheckerEta.convert`) first compares terms syntactically.
+If they differ, it tries the call-by-need machine with 1,000,000 steps, then the
+existing η conversion oracle on the original inputs. If the oracle reports an
+error, the checker retries the original machine with its unchanged 4,000,000,000
+step budget. Only a positive answer accepts a comparison. When every solver
+declines, the checker reports the saved oracle error, including its original
+nested fuel site and weak-head-normal-form diagnostic fallback.
+`PCUICCallByNeedEta.cbn_conv_budget` is sound at every budget by
+`PCUICCallByNeedSoundEta.cbn_conv_budget_soundE`; changing the short budget
+changes which solver runs, not what counts as evidence of conversion.
+
 
 | File                  | Description                                          |
 |-----------------------|------------------------------------------------------|
