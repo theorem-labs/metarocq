@@ -11,12 +11,12 @@ table as its test in ``test_x4_record.py``.
 - :func:`check_record` (5.7): the record's own check, before it is uploaded.
 - :func:`row17_evidence` (5.5): row 17's evidence, in the shape BET-2432's ``goal.object_outcome`` takes.
 
-BET-2432 has not merged, so the two functions of its drivers that :func:`check_record` needs are injected callables
-with the signatures its approved plan v9 gives (dispatch://BET-2432/artifact/plan-md@v9, sections 3.2 and 3.5):
-``object_outcome(run_dir, *, pins, answers, cases, jobs_dir, baseline, goal_window_seconds, goal_memory_bytes,
-special_evidence=None)``, whose result has ``row`` and ``outcomes``; and the drivers' pod-hours over the canonical
-ledger ``results/BET-2428/jobs/``, which ``submit.ledger_hours`` assembles (plan v9 names the function, not its
-arguments, so the caller binds them and passes a callable of no argument that gives hours). The pre-drivers figure is
+BET-2432 has not merged, so the two functions of its drivers that :func:`check_record` needs are injected callables.
+The pending ``goal.object_outcome`` takes a local ``run_dir`` plus ``pins``, ``answers``, ``cases``, ``jobs_dir``,
+``baseline``, goal limits, optional ``special_evidence`` and ``bet2433``. Its result has ``row``, ``outcomes``,
+``reason`` and ``evidence`` (``run``, ``subject``, and, when the reader reached it, ``identity`` with checker/commit).
+The drivers' pod-hours over ``results/BET-2428/jobs/`` are passed as a bound callable of no argument.
+The pre-drivers figure is
 ``ledger.budget_snapshot``'s spent hours, also passed bound. No function here reads the bucket or reaches a cluster,
 and none runs a command but ``bench/bet1402.py``'s ``git rev-parse`` check of the checkout that BET-1402's modules
 (``axioms``, ``runner``, ``submit``) come from: every other input is data its caller read.
@@ -583,17 +583,34 @@ class ForgedCheck(NamedTuple):
 _NO_VERDICT_ROWS = (1, 2, 3, 8, 9)
 
 
-def check_forged(inventory: Mapping[str, Mapping], f_reads: Mapping, head_reads: Mapping) -> ForgedCheck:
+def _forged_provenance(read: ForgedRead, *, checker: str, commit: str) -> str | None:
+    if not isinstance(read.record, Mapping):
+        return "no record"
+    for field, expected in (("checker", checker), ("commit", commit)):
+        if read.record.get(field) != expected:
+            return f"has {field} {read.record.get(field)!r}, expected {expected!r}"
+    if read.record.get("run_id") != read.run_id:
+        return "run_id differs from its read"
+    return None
+
+
+def check_forged(inventory: Mapping[str, Mapping], f_reads: Mapping, head_reads: Mapping, *,
+                 expected_commit: str, expected_checker: str) -> ForgedCheck:
     """5.9 (R3, k6) over the forged runs of F on H1 (``inventory``: :func:`forged_inventory`), F's reads and the
-    head's (each case to its :class:`ForgedRead`, or None for no read). Per case, in this order: F's read (row 7: it
-    must read, refused, accepted or of no verdict); F's commands and the head's (row 10); the preserved inputs (row
-    8: source and check-file sha256, both child commands after :func:`normalize_argv`); then the head's verdict (rows
-    1 to 4). Only the driver commit, the checker, the issue key and the results prefix may differ (row 9; each change
-    recorded). A head read of a case outside the inventory is refused (row 6); an inventory of other than 111 runs
-    refuses every case (row 7)."""
+    head's (each case to its :class:`ForgedRead`, or None for no read). The expected candidate commit (40 hex digits)
+    and selected checker are required. F's records must name F's pinned commit and checker; every candidate must
+    name the expected identity, before verdict or command comparison. Then check child commands (row 10),
+    preserved inputs (row 8), and the verdict (rows 1 to 4). Driver, issue and staging-prefix changes remain allowed.
+    An extra case is refused (row 6); an inventory of other than 111 runs refuses (row 7)."""
     refusals, notes, commands = [], [], {}
     if len(inventory) != FORGED_H1_COUNT:
         return ForgedCheck((f"the inventory holds {len(inventory)} forged runs of F on H1, not {FORGED_H1_COUNT}",), (), {})
+    if not isinstance(expected_commit, str) or not _COMMIT.fullmatch(expected_commit):
+        raise Refused("expected candidate commit is not 40 lowercase hexadecimal digits")
+    if not _text(expected_checker):
+        raise Refused("expected candidate checker is absent or not text")
+    f_checker = bet1402.load("manifests").F
+    f_commit = json.loads((bet1402.checkout() / "scripts/metarocq_measurement/pins.json").read_bytes())["checkers"][f_checker]["commit"]
     rocq = h1_rocq()
     for case in sorted(set(head_reads) - set(inventory)):
         refusals.append(f"{case}: a head run of a case not in the inventory")
@@ -602,6 +619,15 @@ def check_forged(inventory: Mapping[str, Mapping], f_reads: Mapping, head_reads:
         if not isinstance(f_read, ForgedRead) or f_read.case != case or f_read.answer != "accepted":
             refusals.append(f"{case}: F's run does not read ({getattr(f_read, 'answer', 'no read')})")
             continue
+        problem = _forged_provenance(f_read, checker=f_checker, commit=f_commit)
+        if problem is not None:
+            refusals.append(f"{case}: F's provenance {problem}")
+            continue
+        if isinstance(head, ForgedRead):
+            problem = _forged_provenance(head, checker=expected_checker, commit=expected_commit)
+            if problem is not None:
+                refusals.append(f"{case}: the head's provenance {problem}")
+                continue
         if f_read.verdict == "accepted":
             notes.append(f"{case}: F accepted it on H1; recorded, decides nothing")
             continue
@@ -985,6 +1011,53 @@ def _check_object(name: str, entry: Mapping, *, outcome: Callable, project_files
     return out
 
 
+def _location(value: object) -> tuple | None:
+    """A full GCS object prefix, or a resolved local path; never just a run's basename."""
+    if isinstance(value, Path):
+        value = str(value)
+    if not _text(value):
+        return None
+    if value.startswith("gs://"):
+        bucket, slash, key = value[5:].partition("/")
+        if not bucket or not slash or not key.strip("/") or "?" in value or "#" in value:
+            return None
+        return "gs", bucket, key.rstrip("/")
+    if "://" in value:
+        return None
+    try:
+        return "local", str(Path(value).resolve())
+    except (OSError, ValueError):
+        return None
+
+
+def _outcome_provenance(result: object, *, local: tuple, name: str, checker: str, commit: object,
+                        answer: str) -> str | None:
+    evidence = getattr(result, "evidence", None)
+    if not isinstance(evidence, Mapping):
+        return "object_outcome no evidence provenance"
+    run = _location(evidence.get("run"))
+    if run is None:
+        return "object_outcome no run provenance"
+    if run != local:
+        return "object_outcome run provenance differs from the selected local read"
+    subject = evidence.get("subject")
+    if not isinstance(subject, Mapping):
+        return "object_outcome no subject provenance"
+    if subject != {"kind": "answer", "answer": answer, "object": name}:
+        return "object_outcome subject provenance differs from the reported object"
+    identity = evidence.get("identity")
+    if not isinstance(identity, Mapping):
+        reason = getattr(result, "reason", None)
+        prefix = f"object_outcome row {result.row} ({reason}):" if reason else "object_outcome"
+        return f"{prefix} no identity provenance"
+    if identity.get("checker") != checker:
+        return "object_outcome checker provenance differs from the selected checker"
+    # An invalid header already refuses the whole record; do not turn its one missing field into 60 mismatches.
+    if isinstance(commit, str) and _COMMIT.fullmatch(commit) and identity.get("commit") != commit:
+        return "object_outcome commit provenance differs from head_commit"
+    return None
+
+
 def check_record(
     record: object, objects: bytes, *, object_outcome: Callable, outcome_inputs: Mapping[str, Mapping],
     drivers_hours: Callable[[], float], pre_drivers_hours: Callable[[], float], diff_text: str,
@@ -993,7 +1066,8 @@ def check_record(
     """5.7 (k7): every refusal of ``record`` (empty: pass), each naming its object, cause, field or directive.
     ``objects``: ``answers/r188/objects.json`` (sha256 ``check_run.OBJECTS_SHA256``), whose 60 objects the check
     walks (6.1); ``object_outcome``: BET-2432's function (module docstring), called for each head row with
-    ``outcome_inputs[object]`` (its ``run_dir`` and keyword arguments); ``drivers_hours`` and ``pre_drivers_hours``:
+    ``outcome_inputs[object]`` (local ``run_dir``, optional reported ``source_run_dir``, required
+    ``expected_checker``, and the driver's keyword arguments); ``drivers_hours`` and ``pre_drivers_hours``:
     the drivers' pod-hours over ``results/BET-2428/jobs/`` and ``budget_snapshot``'s spent hours over
     ``results/BET-2428/pre-drivers/jobs/``; ``diff_text``: ``git diff <base>..<head>``; ``rocq_project_files``: the
     files ``test-suite/_RocqProject.in`` lists at the head."""
@@ -1007,18 +1081,38 @@ def check_record(
         return (f"the record is not of the form {sorted(RECORD_KEYS)}",)
     rows = record["objects"]
     out = [f"{name}: not one of the 60 objects" for name in sorted(set(rows) - set(names))]
+    answer = bet1402.load("manifests").PEAKS_ANSWER
 
     def outcome(name: str) -> tuple:
         inputs = outcome_inputs.get(name)
         if not isinstance(inputs, Mapping) or "run_dir" not in inputs:
             return None, "no inputs of object_outcome for its head run"
+        local = _location(inputs["run_dir"])
+        if local is None or local[0] != "local":
+            return None, "object_outcome run_dir is not a local read directory"
+        reported = _location(rows[name]["head_row"]["run_dir"])
+        if reported is None:
+            return None, "the reported head run has no usable location"
+        if reported[0] == "local" and local != reported:
+            return None, "object_outcome run_dir differs from the reported local head run"
+        if "source_run_dir" not in inputs and reported[0] != "local":
+            return None, "no source_run_dir for its head run"
+        source = _location(inputs["source_run_dir"]) if "source_run_dir" in inputs else local
+        if source != reported:
+            return None, "object_outcome source_run_dir differs from the reported head run"
+        checker = inputs.get("expected_checker")
+        if not _text(checker):
+            return None, "no expected_checker for its head run"
         try:
-            result = object_outcome(inputs["run_dir"], **{k: v for k, v in inputs.items() if k != "run_dir"})
+            result = object_outcome(inputs["run_dir"], **{
+                k: v for k, v in inputs.items() if k not in ("run_dir", "source_run_dir", "expected_checker")})
         except Exception as error:  # noqa: BLE001 - any failure of the injected reader is row 7's refusal
             return None, f"object_outcome over its run's own read failed: {type(error).__name__}: {error}"
         if not isinstance(getattr(result, "row", None), int) or not isinstance(getattr(result, "outcomes", None), (tuple, list)):
             return None, f"object_outcome gave no row and outcomes ({result!r})"
-        return result, None
+        problem = _outcome_provenance(result, local=local, name=name, checker=checker,
+                                      commit=record["head_commit"], answer=answer)
+        return result, problem
 
     for name in names:
         entry = rows.get(name)

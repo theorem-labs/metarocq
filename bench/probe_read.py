@@ -11,7 +11,9 @@ in order); the record is ``check_run``'s ``record.json``, read by ``check_run.re
 A read (plain data, the shape ``x4_record.row17_evidence`` takes): the run (id, sample index, pod, Job, run directory,
 object, kind, build commit, how it ended), each declaration that ``check_wf_decls`` started (its seconds, words,
 collections, heap, stack, stuck constants and conversions; censored when the cap stopped it, ``ended by`` the verdict
-or error when the run ended without a cap, its counters then from its last ``gc`` line), the slowest declaration and
+or error when the run ended without a cap, its counters then from its last ``gc`` line). Open declaration times
+cover only the last captured observation, not the process's unobserved tail; absent observations remain unknown.
+The read also gives the slowest measured declaration and
 its share of the run's wall, the declaration the run stopped in, the phases, the samples (or ``no samples``), and the
 lost probe lines (gaps of ``seq``). The sample index is the record's (``check_run.read_record``: format 3's own, 1 for
 formats 1 and 2), so the read, its run directory and output location, and its rows in :func:`profile_md` each name
@@ -357,7 +359,8 @@ def _declaration(start: dict, line: int) -> dict:
     return {"name": start["name"], "pos": start["pos"], "start_line": line, "start_t": start["t"], "end_line": None,
             "result": None, "failed_at": None, "wall_s": None, "cpu_s": None, "fresh_s": None,
             "words": None, "proc": None, "stuck": None, "conv": None, "conversions": [],
-            "censored": False, "ended_by": None, "last_gc": None}
+            "censored": False, "ended_by": None, "last_gc": None,
+            "timing_basis": "no usable timing observation", "timing_line": None, "timing_t": None}
 
 
 def read_probe(output_text: object, samples_text: object, record: object) -> dict:
@@ -395,6 +398,12 @@ def read_probe(output_text: object, samples_text: object, record: object) -> dic
         lost += event["seq"] - previous_seq - 1
         previous_seq = event["seq"]
         ev = event["ev"]
+        if open_decl is not None and ev not in ("probe", "decl-start"):
+            elapsed = event["decl_s"] if ev == "gc" and event["decl"] is not None else round(
+                event["t"] - open_decl["start_t"], 6)
+            if elapsed >= 0:
+                open_decl.update(wall_s=elapsed, timing_basis="through last captured event",
+                                 timing_line=number, timing_t=event["t"])
         if ev == "probe":
             if number != first_number:
                 raise Refused(f"probe line {number}: a second probe line (the first at line {first_number})")
@@ -412,6 +421,7 @@ def read_probe(output_text: object, samples_text: object, record: object) -> dic
                 end_line=number, result=event["result"], failed_at=event["failed_at"], wall_s=event["wall_s"],
                 cpu_s=event["cpu_s"], fresh_s=event["fresh_s"], words={w: event[w] for w in _WORDS},
                 proc={p: event[p] for p in _PROC}, stuck=event["stuck"], conv=event["conv"],
+                timing_basis="decl-end", timing_line=number, timing_t=event["t"],
             )
             open_decl = None
         elif ev == "convert":
@@ -446,11 +456,9 @@ def read_probe(output_text: object, samples_text: object, record: object) -> dic
                                "wall_s": event["wall_s"], "cpu_s": event["cpu_s"], "exn": event["exn"]})
     verdict = _verdict(doc, rocq_lines)
     capped = doc["time_cap"] is True or doc["oom_killed"] is True
-    run_end = first["t"] + doc["wall_seconds"]
     stopped = None
     if open_decl is not None:
         gc = open_decl["last_gc"]
-        open_decl["wall_s"] = round(max(0.0, run_end - open_decl["start_t"]), 6)
         if gc is not None:
             open_decl.update(
                 words={w: gc[w] for w in _WORDS}, proc={p: gc[p] for p in _PROC}, stuck=gc["decl_stuck"],
@@ -466,7 +474,8 @@ def read_probe(output_text: object, samples_text: object, record: object) -> dic
     elif declarations and declarations[-1]["result"] == "error":
         stopped = declarations[-1]
     run_wall = doc["wall_seconds"]
-    slowest = max(declarations, key=lambda d: (d["wall_s"], -d["start_line"])) if declarations else None
+    measured = [d for d in declarations if d["wall_s"] is not None]
+    slowest = max(measured, key=lambda d: (d["wall_s"], -d["start_line"])) if measured else None
     output_bytes = output_text.encode("utf-8")
     run_dir = check_run.run_dir(doc["run_id"]) + doc["pod"] + "/"
     return {
@@ -486,6 +495,7 @@ def read_probe(output_text: object, samples_text: object, record: object) -> dic
         "stopped_in": None if stopped is None else {
             "name": stopped["name"], "pos": stopped["pos"], "stuck": stopped["stuck"] or [],
             "censored": stopped["censored"], "ended_by": stopped["ended_by"], "result": stopped["result"],
+            "timing_basis": stopped["timing_basis"],
             "quoted": _quoted(lines, stopped),
         },
         "phases": phases, "open_phases": sorted(open_phases), "gc_lines": gc_lines, "lost_lines": lost,
@@ -547,7 +557,7 @@ def profile_md(reads: Sequence[Mapping], *, top: int = 10) -> str:
     sample, its ``top`` slowest declarations. Two samples of one run are two rows and two sections, never one. A cause
     with no counters measured is marked ``hypothesis``."""
     out = ["# Profile of the probe runs (plan.md v20, T4, R1)", "",
-           "| Object | Sample | Run directory | Job | Ended | Wall s | Declarations | Slowest | Seconds | Share | Censored "
+           "| Object | Sample | Run directory | Job | Ended | Wall s | Declarations | Slowest measured | Seconds | Observed share | Censored "
            "in progress | Stage | Machine reasons | GC (minor/major words, collections, top heap words) | Peak B | "
            "Stack kB | Stuck constants |",
            "| --- | ---: | --- | --- | --- | ---: | ---: | --- | ---: | ---: | --- | --- | --- | --- | ---: | ---: | --- |"]
@@ -564,12 +574,15 @@ def profile_md(reads: Sequence[Mapping], *, top: int = 10) -> str:
         if stack is None and isinstance(samples, Mapping):
             stack = samples["vm_stk_kb_max"]
         ended = read["ended"]["verdict"] + (" (time cap)" if read["ended"]["time_cap"] else "")
-        progress = "-" if censored is None else f"{censored['name']}, {_s(censored['wall_s'])} s, censored"
+        progress = "-" if censored is None else (
+            f"{censored['name']}, {_s(censored['wall_s'])} s, censored, {censored['timing_basis']}")
         out.append(" | ".join([
             f"| {read['object']}", str(read["sample"]), read["run_dir"], read["job"], ended, _s(read["wall_seconds"]),
             _n(len(read["declarations"])), "-" if slow is None else slow["name"] + (" (censored)" if slow["censored"] else ""),
-            "-" if slow is None else _s(slow["wall_s"]),
-            "-" if slow is None or slow["share"] is None else f"{slow['share']:.1%}" + (" (at least)" if slow["censored"] else ""),
+            "-" if slow is None else _s(slow["wall_s"]) + (
+                f" ({decl['timing_basis']})" if decl["timing_basis"] != "decl-end" else ""),
+            "-" if slow is None or slow["share"] is None else f"{slow['share']:.1%}" + (
+                f" ({decl['timing_basis']})" if decl["timing_basis"] != "decl-end" else ""),
             progress, _stage_of(decl["conv"] if decl else None), _whys(decl["conv"] if decl else None), gc,
             _n(read["memory_peak_bytes"]), _n(stack), _stuck_text(decl["stuck"] if decl else None) + " |",
         ]))
@@ -581,10 +594,13 @@ def profile_md(reads: Sequence[Mapping], *, top: int = 10) -> str:
                    f"{read['samples']['gaps']})") + f", lost probe lines: {read['lost_lines']}.", "",
                 "| Declaration | Position | Wall s | CPU s | check_fresh s | Ended | Stage | Steps | Stuck constants |",
                 "| --- | ---: | ---: | ---: | ---: | --- | --- | ---: | --- |"]
-        ranked = sorted(read["declarations"], key=lambda d: (-d["wall_s"], d["start_line"]))[:top]
+        ranked = sorted(read["declarations"], key=lambda d: (
+            d["wall_s"] is None, -d["wall_s"] if d["wall_s"] is not None else 0, d["start_line"]))[:top]
         for d in ranked:
             how = ("censored (" + d["ended_by"] + ")" if d["censored"] else f"ended by {d['ended_by']}" if d["ended_by"]
                    else d["result"] + (f" at {d['failed_at']}" if d["failed_at"] else ""))
+            if d["timing_basis"] != "decl-end":
+                how += f"; {d['timing_basis']}"
             steps = None
             if d["last_gc"] is not None and d["end_line"] is None:
                 steps = d["last_gc"]["decl_steps"]

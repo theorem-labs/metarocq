@@ -610,10 +610,13 @@ does not parse, an end line with no start line or two start lines open, a conver
 `diagnostic capture`. A read gives each declaration's seconds, words, collections, heap, stack, stuck constants and
 conversions; a declaration the cap stopped is `censored`, one open when the run ended otherwise is `ended by` the T1
 verdict (BET-1402's `outcome.run_verdict` over the output's Rocq lines) and its first `Error:` message; either takes
-its counters and stuck constants from its last `gc` line. The time of an open declaration is measured from its start
-line to the run's end, the run's end being the `probe` line's time plus the record's wall seconds: the `probe` line is
-printed when the plugin loads, after `rocq` starts, so this figure can exceed the true time by the seconds before that
-load. The read also gives the run's id and sample index (the record's: format 3's own, 1 for formats 1 and 2), its run
+its counters and stuck constants from its last `gc` line. Historical format-2 output has no process-start clock
+origin. An open declaration therefore uses its last captured event: `gc.decl_s` for a GC observation of that
+declaration, otherwise that event's `t` minus its `decl-start.t`. It never adds plugin-load `t` to process wall
+seconds. `timing_basis` is `through last captured event`, with `timing_line` and `timing_t` naming the observation.
+With no usable observation after the start, `wall_s` stays null, the basis is `no usable timing observation`, and
+both observation fields are null. A completed declaration keeps its `decl-end` wall/CPU measurements and has basis
+`decl-end`. The read also gives the run's id and sample index (the record's: format 3's own, 1 for formats 1 and 2), its run
 directory and output location, the slowest declaration and its share of the run's wall, the declaration the run
 stopped in (row 17's evidence reads its stuck constants), the phases, the samples or `no samples`, and the probe lines
 lost (gaps of `seq`). `read_or_refusal` gives the read or `{"refused": <reason>}`. `profile_md(reads)` renders T4's
@@ -629,6 +632,17 @@ every other line (the head extended by one line so that no declaration is cut op
 directory, the rule and each sha256). That run is accepted in 31 s, with no cap, refusal or `gc` line, so the other
 rows are tested on outputs built in the exact form of `bet2428_probe.ml`'s writer. On 2026-12-06 `read_probe` read
 T2's three runs (probe build `5b1a7a05`) whole and refused no line: 3,252, 3,254 and 3,252 declarations.
+
+### Evidence and timing failure rules
+
+| Rule | Failure input | Required result |
+| --- | --- | --- |
+| Evaluate the reported head run | successful local A supplied for a report naming failed B, even with the same basename | refuse the source mapping before evaluating an outcome |
+| Bind returned provenance | returned run, answer/object, checker or checker commit differs; provenance is absent or malformed | refuse with the mismatched or missing field; retain the upstream failure row and reason when identity was unavailable |
+| Execute the selected forged candidate | F substituted for the candidate across all 111 cases; wrong or missing candidate checker/immutable commit; non-F baseline | refuse provenance before command normalization; changed driver, issue and staging prefix remain allowed |
+| Measure historical open declarations on one clock | plugin-load delay or a cap after the last captured event | use only elapsed time through the last captured event, never plugin-load time plus process wall |
+| Distinguish missing timing from zero work | no usable observation after a declaration starts | keep its elapsed seconds unknown and state `no usable timing observation` |
+| Preserve complete measurements | a declaration has its `decl-end` event | keep its measured wall and CPU seconds unchanged |
 
 ## The record: `x4_record.py`
 
@@ -647,9 +661,12 @@ Plan.md v20, 5.5 to 5.9, T9 and k3, k6, k7: pure functions over plain data, no c
   holds 5.7 rows 18 and 19; `rocq_project_files` reads `_RocqProject.in`.
 - `compare_assumptions(base_out, head_out)` over two `guard.sh` output folders (`print-assumptions.out`, `.exit`,
   `roots.txt`), read by BET-1402's `axioms.py`: the same roots and the same assumption names, or the names each lacks.
-- `check_forged(inventory, f_reads, head_reads)`: the 111 H1 runs of `forged_cases.json` (`forged_inventory` checks
-  its sha256), F's reads and the head's (`read_forged` over `submit.py read`'s line and the pod's `record.json` and
-  `pod.log`). The child commands come from `pod.log` (`runner.py:1293-1302`); `normalize_argv` maps only H1's Rocq,
+- `check_forged(inventory, f_reads, head_reads, *, expected_commit, expected_checker)`: the 111 H1 runs of
+  `forged_cases.json` (`forged_inventory` checks its sha256), F's reads and the head's (`read_forged` over
+  `submit.py read`'s line and the pod's `record.json` and `pod.log`). Both expected candidate fields are required;
+  the commit is immutable (40 lowercase hex digits). Each F record must name checker F and F's pinned commit,
+  and each candidate record must name the selected checker and candidate commit. These checks precede command
+  normalization and verdict credit. The child commands come from `pod.log` (`runner.py:1293-1302`); `normalize_argv` maps only H1's Rocq,
   each `-Q`/`-R` directory and the file compiled below the staging root (`bet1402_staging_root`: BET-1402's runner's
   `<WORK>/runs/<run id>`; a head read names its own) to `<ROCQ>` and `<STAGING>/...`. Only BET-1402's `pod.log` form
   is read: a head read of BET-2432's drivers in another form is refused (row 10) until its first real read is a
@@ -658,6 +675,15 @@ Plan.md v20, 5.5 to 5.9, T9 and k3, k6, k7: pure functions over plain data, no c
   rocq_project_files)`: every refusal of 5.7's rows 1 to 19 (empty: pass). BET-2432's `goal.object_outcome` and the
   drivers' `submit.ledger_hours` are injected callables until BET-2432 merges (the module docstring gives their
   signatures); the record's form is `RECORD_KEYS`, `OBJECT_KEYS` and `ROW_FIELDS`.
+  `outcome_inputs[name]` has one mapping contract: `run_dir` is the selected local driver-read directory;
+  `source_run_dir` is its original reported GCS directory; `expected_checker` is the selected checker identity.
+  For a local reported directory, `source_run_dir` may be omitted and the resolved local paths must match.
+  For a GCS report it is required, and the full bucket/key must match, not just a directory basename.
+  Only the remaining driver arguments are forwarded to `object_outcome`. Its returned `evidence.run` must resolve
+  to the local read, `evidence.subject` must name the answer and reported object, and `evidence.identity` must
+  name the selected checker and report's `head_commit`. Missing identity refuses with the upstream row/reason
+  when available; it never creates identity for a malformed or absent run. The pending upstream API does not
+  return a download-origin attestation: the caller supplies the explicit local-to-GCS mapping from its download.
 - `row17_evidence(object, final_row, probe_read, probe_build, base_commit, *, ancestry, forms)`: 5.5's rows 1 to 9,
   the evidence in BET-2432 plan v9's `special_evidence` shape (`base_commit`, `ancestry`, `operation_stop`, which
   also names the probe run's `run_id` and `sample`; a read whose run id is not of `run_id`'s form with its own sample
@@ -673,6 +699,73 @@ injected callables, the diff, `_RocqProject.in`, the ancestry answer, the three 
 row <n> takes no row 17` for a final row of 10 or 12 to 16, which 5.5's table does not list; the diffs of
 `fixtures/record/diffs/` were made in a scratch clone, not with `git -C "$LEGION_WORKSPACE"`.
 `test_row17_evidence_reaches_object_outcome` is not written: it needs BET-2432's merged `goal.py`.
+
+### Reader migration inventory
+
+Source searches for `check_forged`, `check_record`, `outcome_inputs`, `_fake_outcome`, `_inputs`, `read_probe`,
+`read_or_refusal`, `profile_md`, `slowest` and `wall_s` found:
+
+| Changed interface/data | Readers and migration |
+| --- | --- |
+| Required forged candidate identity | `test_x4_record.py`: all direct `check_forged` calls and `_one` pass `expected_commit` and `expected_checker`; no production caller exists in this tree |
+| Outcome local/source/checker mapping and returned provenance | `x4_record.check_record` consumes it; independent `_inputs`, `_source_runs`, `_source_outcome` and `_check` in `test_x4_record.py` replace the report-echo fixture; `test_capture_diagnostics.py` imports/calls the independent helpers |
+| Nullable open `wall_s`, declaration `timing_basis`/`timing_line`/`timing_t` | `probe_read.read_probe` ranks only measured declarations; `profile_md` handles unknown values and labels captured bounds; `test_probe_read.py` covers both; completed `slowest` output retains its old fields |
+| `stopped_in.timing_basis` | emitted by `read_probe`; `profile_md` reads declaration timing; `x4_record.row17_evidence` consumes only the unchanged stopped declaration/stuck/quoted fields; `test_x4_record.py` and `test_capture_diagnostics.py` retain those contracts |
+| Unchanged raw records and probe bytes | `check_run.probe_declarations` and `CheckJob.probe_names` parse declaration names independently, not normalized times; `test_check_run.py` and `test_capture_diagnostics.py` also call `read_probe`, with no changed signature |
+| Historical profile consumers outside this repo | regenerate the local `t4` and `t4d` reads and profile/cause tables from raw files below; do not load `reads.pkl` |
+
+### Rebuilding profile inputs from local raw runs
+
+Run this against the fixed reader from the repository root, with `BET2428_PROFILE_RAW` naming the directory that
+holds the existing `t4/` and `t4d/` trees. It writes only to a new `$TMPDIR` directory, reads all 15 full runs and all
+15 declaration runs, and does not publish anything. It reads each original `record.json`, `output.txt` and the
+consolidated samples, or numerically ordered sample parts when no consolidated file exists.
+
+```sh
+export BET2428_PROFILE_RAW=/path/to/local/profile-raw
+export BET2428_GT_E68F=/path/to/pinned/gt-e68f
+export PYTHONDONTWRITEBYTECODE=1
+export PROFILE_REBUILT="$(mktemp -d "$TMPDIR/bet2428-profile-fixed.XXXXXX")"
+uv run --no-project python - "$PROFILE_REBUILT" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path("bench").resolve()))
+import probe_read
+
+raw = Path(os.environ["BET2428_PROFILE_RAW"])
+dest = Path(sys.argv[1])
+for arm in ("t4", "t4d"):
+    records = sorted((raw / arm).glob("*/*/record.json"))
+    assert len(records) == 15, (arm, len(records))
+    reads = []
+    with (dest / f"{arm}.reads.jsonl").open("w", encoding="utf-8") as normalized:
+        for record in records:
+            folder = record.parent
+            samples = folder / "samples.jsonl"
+            if samples.is_file():
+                sample_text = samples.read_text(encoding="utf-8")
+            else:
+                parts = sorted(folder.glob("samples-*.jsonl"), key=lambda p: int(p.stem.split("-")[-1]))
+                sample_text = "".join(p.read_text(encoding="utf-8") for p in parts)
+            read = probe_read.read_probe((folder / "output.txt").read_text(encoding="utf-8"),
+                                         sample_text, record.read_bytes())
+            json.dump(read, normalized, sort_keys=True)
+            normalized.write("\n")
+            reads.append(read)
+    (dest / f"{arm}.reader.md").write_text(probe_read.profile_md(reads), encoding="utf-8")
+    print(arm, len(reads), dest / f"{arm}.reads.jsonl")
+print("Local regenerated inputs:", dest)
+PY
+```
+
+Raw run wall/CPU/peak fields and completed `decl-end` measurements do not change. Open-declaration times and their
+displayed shares now cover only the named captured observation; the unobserved tail remains unknown. The affected
+censored figures must not support speed factors, subsystem shares, prefix ceilings or resource decisions. Recompute
+the published profile and cause tables from these fresh reads, identify changed conclusions, and obtain gap review
+of that exact corrected profile version. Do not treat a regenerated pickle or a pre-fix summary as raw evidence.
 
 ## The diagnostic captures: `capture_diagnostics.py`, `diagnostic_fuel.v`, `diagnostic_stack.v`, `DiagnosticPlugin/`
 

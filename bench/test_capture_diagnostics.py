@@ -23,8 +23,8 @@ import ledger
 import probe_read
 import x4_record as xr
 from test_probe_read import record_bytes
-from test_x4_record import (FINAL, FORMS, GH_NO, NAMES, OBJECTS, PROBE_BUILD, PROJECT, _check, _fake_outcome, _inputs,
-                            _passing_record)
+from test_x4_record import (FINAL, FORMS, GH_NO, NAMES, OBJECTS, PROBE_BUILD, PROJECT, _check, _inputs,
+                            _passing_record, _source_outcome)
 
 SESSION = "01234567-89ab-cdef-0123-456789abcdef"
 INTENT = "0123456789ab"
@@ -295,17 +295,16 @@ def test_diagnostics_are_not_comparison_rows(tmp_path):
     """5.10: ``check_record`` and ``row17_evidence`` reject a diagnostic capture, and so does ``read_probe``."""
     _code, doc, output, _logged = _capture(tmp_path, "fuel", FakeHost(printed=FUEL_OUTPUT, stack=16 << 20))
     assert doc["outcome"] == "fixture"
-    passing = _passing_record()
     record = _passing_record()
     name = NAMES[0]
     record["objects"][name]["head_row"] = doc
-    refusals = xr.check_record(record, OBJECTS, object_outcome=_fake_outcome(passing), outcome_inputs=_inputs(passing),
+    refusals = xr.check_record(record, OBJECTS, object_outcome=_source_outcome(), outcome_inputs=_inputs(),
                                drivers_hours=lambda: 250.5, pre_drivers_hours=lambda: 140.25, diff_text="",
                                rocq_project_files=PROJECT)
     assert refusals == (f"{name}: its head row is a diagnostic capture",)
     located = _passing_record()
     located["objects"][name]["head_row"]["run_dir"] = f"gs://theorem-build-io/results/BET-2428/bench/diagnostics/fuel/{POD}/"
-    assert _check(located, outcome=_fake_outcome(passing)) == (f"{name}: its head row is a diagnostic capture",)
+    assert _check(located, outcome=_source_outcome()) == (f"{name}: its head row is a diagnostic capture",)
     form = sorted(FORMS)[0]
     assert xr.row17_evidence(form, doc, None, PROBE_BUILD, "2" * 40, ancestry=GH_NO, forms=FORMS) == xr.Row17(None, "diagnostic capture")
     read = {"declarations": [], "object": form, "run_dir": f"results/BET-2428/bench/diagnostics/fuel/{POD}/"}

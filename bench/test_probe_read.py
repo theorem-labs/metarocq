@@ -62,6 +62,7 @@ class ProbeLines:
 
     def decl_start(self, name, pos, cpu=1.0):
         self.add("decl-start", {"name": name, "pos": pos, "cpu": cpu})
+        self.decl_start_t = self.t
 
     def decl_end(self, name, pos, *, wall_s=1.0, result="ok", failed_at=None, stuck=(), conversions=None):
         self.add("decl-end", {"name": name, "pos": pos, "result": result, "failed_at": failed_at, "wall_s": wall_s,
@@ -78,7 +79,8 @@ class ProbeLines:
     def gc(self, phase, decl, pos, *, stuck=(), conv_stage=None, decl_conv=None):
         running = conv_stage is not None
         head = {"kind": "tConst", "name": "Diag.example.f"}
-        self.add("gc", {"phase": phase, "decl": decl, "pos": pos, "decl_s": None if decl is None else 30.0,
+        self.add("gc", {"phase": phase, "decl": decl, "pos": pos,
+                        "decl_s": None if decl is None else self.t + 30.0 - self.decl_start_t,
                         "decl_conv": None if decl is None else (decl_conv or conv()),
                         "decl_steps": None if decl is None else 1000,
                         "decl_stuck": None if decl is None else list(stuck), "conv_stage": conv_stage,
@@ -210,7 +212,9 @@ def test_read_probe_row2_a_declaration_in_progress_at_the_cap_is_censored():
     read = pr.read_probe(w.text(), "", record_bytes(time_cap=True, wall=19780.0))
     slow = read["declarations"][1]
     assert (slow["name"], slow["censored"], slow["ended_by"], slow["end_line"]) == ("Diag.example.slow", True, "time cap", None)
-    assert slow["wall_s"] == round(T0 + 19780.0 - start, 6)
+    assert slow["wall_s"] == 60.0
+    assert (slow["timing_basis"], slow["timing_line"], slow["timing_t"]) == (
+        "through last captured event", 7, w.t)
     assert slow["stuck"] == [{"name": "Corelib.Strings.PrimString.make", "by": "reducer-prim-no-denotation", "n": 9}]
     assert slow["conv"]["machine"]["why"] == {"CbnWSteps": 1} and slow["last_gc"]["conv_steps"] == 999
     assert read["slowest"]["censored"] is True and read["slowest"]["name"] == "Diag.example.slow"
@@ -320,7 +324,8 @@ def test_read_probe_row11_a_declaration_open_at_a_run_that_ended_without_a_cap()
     read = pr.read_probe(output, "", record_bytes(time_cap=False, exit_status=1, wall=50.0))
     deep = read["declarations"][0]
     assert (deep["censored"], deep["ended_by"]) == (False, "no verdict: input: Stack overflow.")
-    assert deep["wall_s"] == round(T0 + 50.0 - start, 6)
+    assert deep["wall_s"] == 30.0
+    assert deep["timing_basis"] == "through last captured event"
     assert read["stopped_in"]["ended_by"] == deep["ended_by"]
 
 
@@ -347,8 +352,8 @@ def test_profile_md_renders_the_runs_and_marks_censored_and_hypothesis():
     assert lines[0] == "# Profile of the probe runs (plan.md v20, T4, R1)"
     row = lines[4]
     assert row.startswith(f"| {OBJECT} | 1 | {capped['run_dir']} | bet2428-bench-check-0123456789ab | no verdict: time (time cap) |")
-    assert "| Diag.example.slow (censored) |" in row and "(at least)" in row
-    assert "Diag.example.slow, " in row and ", censored |" in row
+    assert "| Diag.example.slow (censored) |" in row and "(through last captured event)" in row
+    assert "Diag.example.slow, 60.000 s, censored, through last captured event |" in row
     assert "| CbnWSteps 1 |" in row and "Corelib.Strings.PrimString.make (reducer-prim-no-denotation) 9" in row
     assert lines[-1].startswith("The conversion in progress at the last gc line (probe line 7): stage machine, 12.500 s, "
                                 "machine steps 999, heads")
@@ -358,6 +363,66 @@ def test_profile_md_renders_the_runs_and_marks_censored_and_hypothesis():
     w2.decl_start("Diag.example.nocount", 0)
     unmeasured = pr.read_probe(w2.text(), "", record_bytes(time_cap=True, wall=60.0))
     assert "hypothesis: no counters measured" in pr.profile_md([unmeasured]).splitlines()[4]
+
+
+@pytest.mark.parametrize("loader_delay", [0.0, 250.0])
+@pytest.mark.parametrize("wall", [1000.0, 19780.0])
+def test_open_timing_uses_the_last_gc_observation_not_loader_or_cap(loader_delay, wall):
+    w = ProbeLines(T0 + loader_delay)
+    w.probe()
+    w.decl_start("Diag.example.open", 0)
+    w.gc("checking", "Diag.example.open", 0)
+    read = pr.read_probe(w.text(), "", record_bytes(time_cap=True, wall=wall))
+    d = read["declarations"][0]
+    assert (d["wall_s"], d["timing_basis"], d["timing_line"], d["timing_t"]) == (
+        30.0, "through last captured event", 3, T0 + loader_delay + 31.0)
+    assert read["slowest"]["share"] == round(30.0 / wall, 6)
+    assert read["stopped_in"]["timing_basis"] == "through last captured event"
+    assert "(at least)" not in pr.profile_md([read])
+
+
+def test_open_timing_uses_gc_elapsed_counter_at_its_own_capture():
+    w = ProbeLines()
+    w.probe()
+    w.decl_start("Diag.example.open", 0)
+    w.gc("checking", "Diag.example.open", 0)
+    gc = json.loads(w.lines[-1][len(pr.PREFIX):])
+    gc["decl_s"] = 12.0
+    w.lines[-1] = pr.PREFIX + ProbeLines.value(gc)
+    read = pr.read_probe(w.text(), "", record_bytes())
+    assert read["declarations"][0]["wall_s"] == 12.0
+
+
+def test_open_timing_uses_a_later_probe_event_without_extending_gc_counters():
+    w = ProbeLines()
+    w.probe()
+    w.decl_start("Diag.example.open", 0)
+    w.gc("checking", "Diag.example.open", 0)
+    w.convert("Diag.example.open", 0)
+    read = pr.read_probe(w.text(), "", record_bytes())
+    d = read["declarations"][0]
+    assert (d["wall_s"], d["timing_line"], d["timing_t"], d["last_gc"]["line"]) == (
+        31.0, 4, T0 + 32.0, 3)
+
+
+@pytest.mark.parametrize("capped", [True, False], ids=["cap", "error"])
+def test_open_declaration_without_observation_has_unknown_timing_not_zero(capped):
+    w = ProbeLines()
+    w.probe()
+    w.decl_start("Diag.example.unobserved", 0)
+    read = pr.read_probe(w.text(), "", record_bytes(time_cap=capped, exit_status=None if capped else 1))
+    d = read["declarations"][0]
+    assert (d["wall_s"], d["timing_basis"], d["timing_line"], d["timing_t"]) == (
+        None, "no usable timing observation", None, None)
+    assert read["slowest"] is None
+    assert read["stopped_in"]["timing_basis"] == "no usable timing observation"
+    assert "no usable timing observation" in pr.profile_md([read])
+
+
+def test_complete_declaration_keeps_its_decl_end_measurement_and_basis():
+    read = pr.read_probe(_finished().text([SUCCESS]), "", record_bytes(time_cap=False, exit_status=0, wall=10.0))
+    assert [(d["wall_s"], d["cpu_s"], d["timing_basis"]) for d in read["declarations"]] == [
+        (0.25, 0.25, "decl-end"), (4.0, 4.0, "decl-end"), (1.5, 1.5, "decl-end")]
 
 
 POD = "bet2428-bench-check-0123456789ab-x7k2p"

@@ -321,12 +321,12 @@ DERIVED = "bet287-sc_G3"
 
 def test_check_forged_first_run_with_no_head_runs_refuses_all_111():
     assert len(INVENTORY) == 111 and set(F_READS) == set(INVENTORY)
-    result = xr.check_forged(INVENTORY, F_READS, {})
+    result = xr.check_forged(INVENTORY, F_READS, {}, expected_commit=HEAD, expected_checker="X4")
     assert result.refusals == tuple(f"{case}: F refused it, and the head has no run of it" for case in sorted(INVENTORY))
 
 
 def test_check_forged_rows_1_and_9_head_shaped_reads_pass_and_record_the_attribution():
-    result = xr.check_forged(INVENTORY, F_READS, HEAD_READS)
+    result = xr.check_forged(INVENTORY, F_READS, HEAD_READS, expected_commit=HEAD, expected_checker="X4")
     assert result.refusals == ()
     assert f"{DERIVED}: driver_commit {F_READS[DERIVED].record['driver_commit']} at F, {'3' * 40} at the head" in result.notes
     assert f"{DERIVED}: checker F at F, X4 at the head" in result.notes
@@ -339,7 +339,8 @@ def _one(case: str, head: xr.ForgedRead | None, f_reads=None):
         del heads[case]
     else:
         heads[case] = head
-    return xr.check_forged(INVENTORY, f_reads or F_READS, heads)
+    return xr.check_forged(INVENTORY, F_READS if f_reads is None else f_reads, heads,
+                           expected_commit=HEAD, expected_checker="X4")
 
 
 def test_check_forged_row2_a_refused_case_accepted_at_the_head():
@@ -371,13 +372,14 @@ def test_check_forged_row5_a_case_f_accepted_is_recorded():
 def test_check_forged_row6_a_head_run_outside_the_inventory():
     heads = dict(HEAD_READS)
     heads["inv-0000-not-a-case"] = HEAD_READS[DERIVED]._replace(case="inv-0000-not-a-case")
-    assert xr.check_forged(INVENTORY, F_READS, heads).refusals == ("inv-0000-not-a-case: a head run of a case not in the inventory",)
+    assert xr.check_forged(INVENTORY, F_READS, heads, expected_commit=HEAD, expected_checker="X4").refusals == (
+        "inv-0000-not-a-case: a head run of a case not in the inventory",)
 
 
 def test_check_forged_row7_another_inventory_or_an_unread_f_run():
     inventory = dict(INVENTORY)
     del inventory[DERIVED]
-    assert xr.check_forged(inventory, F_READS, HEAD_READS).refusals == (
+    assert xr.check_forged(inventory, F_READS, HEAD_READS, expected_commit=HEAD, expected_checker="X4").refusals == (
         "the inventory holds 110 forged runs of F on H1, not 111",)
     f_reads = dict(F_READS)
     f_reads[DERIVED] = F_READS[DERIVED]._replace(answer="refused: no finished pod")
@@ -436,6 +438,55 @@ def test_check_forged_row10_a_child_invocation_that_cannot_be_verified(case, log
     result = _one(case, _mutant(case, log=log))
     assert len(result.refusals) == 1
     assert result.refusals[0].startswith(f"{case}: the head's child invocation cannot be verified: {reason}")
+
+
+def test_check_forged_f_cannot_substitute_for_all_111_candidate_executions():
+    result = xr.check_forged(INVENTORY, F_READS, F_READS, expected_commit=HEAD, expected_checker="X4")
+    assert result.refusals == tuple(
+        f"{case}: the head's provenance has checker 'F', expected 'X4'" for case in sorted(INVENTORY))
+    assert result.commands == {}
+
+
+@pytest.mark.parametrize(("side", "field", "value", "reason"), [
+    ("head", "checker", "Other", "checker 'Other', expected 'X4'"),
+    ("head", "checker", None, "checker None, expected 'X4'"),
+    ("head", "commit", F, f"commit {F!r}, expected {HEAD!r}"),
+    ("head", "commit", "short", f"commit 'short', expected {HEAD!r}"),
+    ("head", "commit", None, f"commit None, expected {HEAD!r}"),
+    ("F", "checker", "X4", "checker 'X4', expected 'F'"),
+    ("F", "commit", HEAD, f"commit {HEAD!r}, expected {F!r}"),
+])
+def test_check_forged_provenance_precedes_command_normalization(side, field, value, reason):
+    reads = dict(F_READS if side == "F" else HEAD_READS)
+    source = reads[DERIVED]
+    record = dict(source.record)
+    if value is None:
+        del record[field]
+    else:
+        record[field] = value
+    reads[DERIVED] = source._replace(record=record, pod_log="")
+    result = xr.check_forged(INVENTORY, reads if side == "F" else F_READS,
+                             reads if side == "head" else HEAD_READS, expected_commit=HEAD, expected_checker="X4")
+    assert result.refusals == (f"{DERIVED}: {'F' if side == 'F' else 'the head'}'s provenance has {reason}",)
+
+
+@pytest.mark.parametrize(("commit", "checker"), [(None, "X4"), ("short", "X4"), (HEAD, None), (HEAD, "")])
+def test_check_forged_requires_an_explicit_immutable_candidate_identity(commit, checker):
+    with pytest.raises(xr.Refused, match="^expected candidate"):
+        xr.check_forged(INVENTORY, F_READS, HEAD_READS, expected_commit=commit, expected_checker=checker)
+
+
+@pytest.mark.parametrize("side", ["F", "head"])
+@pytest.mark.parametrize("record", [None, [], {}], ids=["absent", "wrong-type", "empty"])
+def test_check_forged_refuses_absent_or_malformed_record_provenance(side, record):
+    reads = dict(F_READS if side == "F" else HEAD_READS)
+    reads[DERIVED] = reads[DERIVED]._replace(record=record)
+    result = xr.check_forged(INVENTORY, reads if side == "F" else F_READS,
+                             reads if side == "head" else HEAD_READS, expected_commit=HEAD, expected_checker="X4")
+    owner = "F" if side == "F" else "the head"
+    expected_checker = "F" if side == "F" else "X4"
+    reason = f"has checker None, expected {expected_checker!r}" if record == {} else "no record"
+    assert result.refusals == (f"{DERIVED}: {owner}'s provenance {reason}",)
 
 
 def test_normalize_argv_maps_only_the_three_physical_paths():
@@ -640,30 +691,48 @@ def _passing_record():
     }
 
 
-def _fake_outcome(record):
-    """``object_outcome`` of BET-2432's documented signature, answering each head run's row from ``record``."""
-    by_run = {entry["head_row"]["run_dir"]: entry["outcome"] for entry in record["objects"].values()
-              if isinstance(entry.get("head_row"), dict)}
+def _source_runs():
+    """Independent source evidence, keyed by local read path, never by the report being checked."""
+    runs = {}
+    answer = bet1402.load("manifests").PEAKS_ANSWER
+    for index, name in enumerate(NAMES):
+        row, outcomes = 1, ("inside",)
+        if name in FORMS:
+            row, outcomes = 17, ("stops at an operation of BET-2433",)
+        elif name == SLOW_EXCLUDED:
+            row, outcomes = 8, ("outside: time",)
+        local = str(Path(f"/fixture/head/o{index:02d}").resolve())
+        runs[local] = ObjectOutcome(row, outcomes, None, {
+            "run": local,
+            "subject": {"kind": "answer", "answer": answer, "object": name},
+            "identity": {"checker": "X4", "commit": HEAD},
+        })
+    return runs
+
+
+def _source_outcome(sources=None):
+    by_run = _source_runs() if sources is None else copy.deepcopy(sources)
 
     def object_outcome(run_dir, *, pins, answers, cases, jobs_dir, baseline, goal_window_seconds, goal_memory_bytes,
-                       special_evidence=None):
+                       special_evidence=None, bet2433=None):
         assert (goal_window_seconds, goal_memory_bytes) == (9_890, 126_976_000_000)
-        found = by_run[run_dir]
-        return ObjectOutcome(found["row"], tuple(found["outcomes"]), None, None)
+        return copy.deepcopy(by_run[str(Path(run_dir).resolve())])
 
     return object_outcome
 
 
-def _inputs(record):
-    return {name: {"run_dir": entry["head_row"]["run_dir"], "pins": {}, "answers": {}, "cases": {}, "jobs_dir": "jobs",
-                   "baseline": (entry["f_row"] or {}).get("run_dir"), "goal_window_seconds": 9_890,
-                   "goal_memory_bytes": 126_976_000_000}
-            for name, entry in record["objects"].items() if isinstance(entry.get("head_row"), dict)}
+def _inputs():
+    return {name: {"run_dir": f"/fixture/head/o{index:02d}",
+                   "source_run_dir": f"gs://theorem-build-io/results/BET-2428/runs/x4-h1-o{index:02d}/p/",
+                   "expected_checker": "X4", "pins": {}, "answers": {}, "cases": {}, "jobs_dir": "jobs",
+                   "baseline": None, "goal_window_seconds": 9_890, "goal_memory_bytes": 126_976_000_000}
+            for index, name in enumerate(NAMES)}
 
 
-def _check(record, *, outcome=None, diff="f-against-f", drivers=250.5, pre=140.25):
+def _check(record, *, outcome=None, inputs=None, diff="f-against-f", drivers=250.5, pre=140.25):
     return xr.check_record(
-        record, OBJECTS, object_outcome=outcome or _fake_outcome(record), outcome_inputs=_inputs(record),
+        record, OBJECTS, object_outcome=outcome if outcome is not None else _source_outcome(),
+        outcome_inputs=_inputs() if inputs is None else inputs,
         drivers_hours=lambda: drivers, pre_drivers_hours=lambda: pre, diff_text=_diff(diff), rocq_project_files=PROJECT)
 
 
@@ -746,9 +815,8 @@ def test_check_record_row6_drivers_below_pre_drivers_less_a_second_a_pod():
 def test_check_record_row7_an_outcome_other_than_object_outcomes():
     name = ACCEPTED[3]
     record = _passing_record()
-    outcome = _fake_outcome(copy.deepcopy(record))
     record["objects"][name]["outcome"] = {"row": 2, "outcomes": ["inside"]}
-    assert _check(record, outcome=outcome) == (
+    assert _check(record) == (
         f"{name}: its outcome (row 2) differs from object_outcome over its run's own read (row 1)",)
 
 
@@ -787,7 +855,12 @@ def test_check_record_row13_one_of_the_45_not_inside():
         record["objects"][name].update(outcome={"row": 3, "outcomes": ["outside: time"]}, cause="slower head",
                                        price={"agent_hours": 2, "basis": "a guess"}, issue="none")
 
-    assert _changed(outside) == (f"{name}: one of the 45, not inside: R3 holds each of them inside",)
+    record = _passing_record()
+    outside(record)
+    sources = _source_runs()
+    local = _inputs()[name]["run_dir"]
+    sources[local] = sources[local]._replace(row=3, outcomes=("outside: time",))
+    assert _check(record, outcome=_source_outcome(sources)) == (f"{name}: one of the 45, not inside: R3 holds each of them inside",)
 
 
 def test_check_record_rows_14_and_15_a_fixed_cause_and_its_case():
@@ -856,5 +929,98 @@ def test_check_record_refuses_another_objects_json_and_reports_a_failed_injected
     refusals = _check(record, outcome=broken)
     assert refusals[0] == f"{NAMES[0]}: object_outcome over its run's own read failed: OSError: the run directory is gone"
     assert len(refusals) == 60
+
+
+def test_check_record_successful_a_cannot_prove_a_report_naming_failed_b():
+    name = ACCEPTED[0]
+    record = _passing_record()
+    sources = _source_runs()
+    local = _inputs()[name]["run_dir"]
+    failed = f"/fixture/failed/{Path(local).name}"
+    sources[failed] = sources[local]._replace(row=6, outcomes=("wrong verdict",),
+                                             evidence={**sources[local].evidence, "run": failed})
+    record["objects"][name]["head_row"]["run_dir"] = "gs://theorem-build-io/results/BET-2428/runs/failed/p/"
+    assert _check(record, outcome=_source_outcome(sources)) == (
+        f"{name}: object_outcome source_run_dir differs from the reported head run",)
+    inputs = _inputs()
+    inputs[name].update(run_dir=failed, source_run_dir=record["objects"][name]["head_row"]["run_dir"])
+    assert _check(record, outcome=_source_outcome(sources), inputs=inputs) == (
+        f"{name}: its outcome (row 1) differs from object_outcome over its run's own read (row 6)",)
+
+
+@pytest.mark.parametrize(("field", "value", "reason"), [
+    ("run", "/fixture/elsewhere/o00", "run provenance differs from the selected local read"),
+    ("subject", {"kind": "answer", "answer": "other", "object": "Diag_other"}, "subject provenance differs from the reported object"),
+    ("identity", {"checker": "Other", "commit": HEAD}, "checker provenance differs from the selected checker"),
+    ("identity", {"checker": "X4", "commit": F}, "commit provenance differs from head_commit"),
+    ("identity", None, "no identity provenance"),
+    ("subject", None, "no subject provenance"),
+    ("run", None, "no run provenance"),
+])
+def test_check_record_binds_returned_source_provenance(field, value, reason):
+    name = ACCEPTED[0]
+    sources = _source_runs()
+    local = _inputs()[name]["run_dir"]
+    sources[local].evidence[field] = value
+    assert _check(_passing_record(), outcome=_source_outcome(sources)) == (f"{name}: object_outcome {reason}",)
+
+
+@pytest.mark.parametrize("evidence", [None, [], {}, {"run": 3}])
+def test_check_record_refuses_malformed_or_absent_provenance(evidence):
+    name = ACCEPTED[0]
+    sources = _source_runs()
+    local = _inputs()[name]["run_dir"]
+    sources[local] = sources[local]._replace(evidence=evidence)
+    reason = "no evidence provenance" if not isinstance(evidence, dict) else "no run provenance"
+    assert _check(_passing_record(), outcome=_source_outcome(sources)) == (f"{name}: object_outcome {reason}",)
+
+
+def test_check_record_names_upstream_failure_when_identity_was_unavailable():
+    name = ACCEPTED[0]
+    sources = _source_runs()
+    local = _inputs()[name]["run_dir"]
+    evidence = sources[local].evidence
+    del evidence["identity"]
+    sources[local] = ObjectOutcome(13, ("no comparison row",), "record is malformed", evidence)
+    assert _check(_passing_record(), outcome=_source_outcome(sources)) == (
+        f"{name}: object_outcome row 13 (record is malformed): no identity provenance",)
+
+
+@pytest.mark.parametrize("field", ["source_run_dir", "expected_checker"])
+def test_check_record_requires_explicit_download_mapping_and_checker(field):
+    name = ACCEPTED[0]
+    inputs = _inputs()
+    del inputs[name][field]
+    assert _check(_passing_record(), inputs=inputs) == (f"{name}: no {field} for its head run",)
+
+
+def test_check_record_local_paths_bind_by_resolved_location():
+    name = ACCEPTED[0]
+    inputs = _inputs()
+    record = _passing_record()
+    local = Path(inputs[name]["run_dir"])
+    record["objects"][name]["head_row"]["run_dir"] = str(local / ".." / local.name)
+    del inputs[name]["source_run_dir"]
+    assert _check(record, inputs=inputs) == ()
+
+
+def test_check_record_an_explicit_mapping_cannot_replace_a_reported_local_run():
+    name = ACCEPTED[0]
+    record = _passing_record()
+    inputs = _inputs()
+    record["objects"][name]["head_row"]["run_dir"] = "/fixture/failed/o00"
+    inputs[name]["source_run_dir"] = "/fixture/failed/o00"
+    assert _check(record, inputs=inputs) == (
+        f"{name}: object_outcome run_dir differs from the reported local head run",)
+
+
+@pytest.mark.parametrize("field", ["kind", "answer", "object"])
+def test_check_record_binds_each_subject_component(field):
+    name = ACCEPTED[0]
+    sources = _source_runs()
+    local = _inputs()[name]["run_dir"]
+    sources[local].evidence["subject"][field] = "Diag_other"
+    assert _check(_passing_record(), outcome=_source_outcome(sources)) == (
+        f"{name}: object_outcome subject provenance differs from the reported object",)
 
 
