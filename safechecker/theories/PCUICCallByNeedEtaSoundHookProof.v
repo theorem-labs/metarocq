@@ -16,17 +16,22 @@ From MetaRocq.PCUIC Require Import PCUICWellScopedCumulativity PCUICWellScopedCu
 
 (** * The call-by-need fast path is sound at the hook of the η checker
 
-  [PCUICTypeCheckerEta.convert] answers "convertible" when [cbn_conv X_type X le Γ t u] is
-  [true] ([PCUICCallByNeedEta.cbn_conv], the η environment's copy of the machine). This file
-  proves that answer sound: [cbn_conv_sound] gives [∥ Σ ;;; Γ ⊢E t ≤[le] u ∥] from [wfE Σ],
-  [abstract_env_ext_rel X Σ] and the E well-typedness of [t] and [u] in [Γ], and
-  [convert_cbn_sound] restates it in exactly the shape of [convert]'s obligation, which is the
-  statement of [PCUICCallByNeedSoundEta.CbnConvSoundE] (its instance [cbn_conv_soundE_proved] is
-  there).
+  [PCUICTypeCheckerEta.convert] runs the full entry [cbn_conv X_type X le Γ t u]
+  ([PCUICCallByNeedEta.cbn_conv], the η environment's copy of the machine) after the syntactic
+  comparison and the short budgeted pass decline, and only when its oracle then reports an
+  error. A [true] answer there is "convertible". This file proves that answer sound:
+  [cbn_conv_sound] gives [∥ Σ ;;; Γ ⊢E t ≤[le] u ∥] from [wfE Σ], [abstract_env_ext_rel X Σ]
+  and the E well-typedness of [t] and [u] in [Γ], and [convert_cbn_sound] restates it over the
+  inputs of [convert]'s full-machine branch: its [ht], [hu] and
+  [Hfull : true = cbn_conv X_type X le Γ t u]. That restatement is the statement of
+  [PCUICCallByNeedSoundEta.CbnConvSoundE]; the branch applies its instance
+  [cbn_conv_soundE_proved], which is there.
 
-  The budgeted entry has the same soundness statement at every budget:
-  [cbn_conv_budget_sound] and [convert_cbn_budget_sound]. Its proof uses the same root
-  codes and readings, transporting the start invariant with [cbn_minv_set_steps].
+  [convert] tries the budgeted entry [cbn_conv_budget] before its oracle, at the budget
+  [PCUICTypeCheckerEta.cbn_short_steps]. That entry has the same soundness statement at every
+  budget: [cbn_conv_budget_sound] and [convert_cbn_budget_sound], which [convert] applies through
+  [PCUICCallByNeedSoundEta.cbn_conv_budget_soundE]. Its proof uses the same root codes and
+  readings, transporting the start invariant with [cbn_minv_set_steps].
 
   The proof follows [cbn_run]'s first call. [cbn_run_eq] exposes it: [cbn_conv_term] at fuel
   [cbn_depth] and level [#|Γ|] on the two root codes [cbn_run_c1], [cbn_run_c2], in the start state
@@ -40,16 +45,16 @@ From MetaRocq.PCUIC Require Import PCUICWellScopedCumulativity PCUICWellScopedCu
   The comparison theorem [forall d, cbn_spec_all d] is
   [PCUICCallByNeedEtaSoundConv.cbn_spec_all_holds]. Its read-back premise [cbn_rb_sound] is
   [PCUICCallByNeedEtaSoundReadBack.cbn_rb_sound_holds]. Every other premise of [cbn_spec_term]'s call
-  is discharged here from the obligation's own context, so [convert_cbn_sound] has no hypothesis
-  beyond the obligation's.
+  is discharged here from [convert_cbn_sound]'s own premises, so it has no hypothesis beyond the
+  [ht], [hu] and [Hfull] that [convert]'s full-machine branch holds.
 
   ** What the η copies [PCUICCallByNeedEtaSound*] change in base's proof
 
   The thirteen files [PCUICCallByNeedEtaSound*.v] are base's [PCUICCallByNeedSound*.v] (integ-all8
   1a92b56c) with the module names renamed (PCUICCallByNeedSound* to PCUICCallByNeedEtaSound*,
-  PCUICCallByNeed to PCUICCallByNeedEta, PCUICWfEnv to PCUICWfEnvEta) and these premises threaded;
-  no base file is changed, no step needs new metatheory, and none uses subject reduction, validity
-  or inversion.
+  PCUICCallByNeed to PCUICCallByNeedEta, PCUICWfEnv to PCUICWfEnvEta), these premises threaded,
+  and the budget lemmas of the last item added; no base file is changed, no step needs new
+  metatheory, and none uses subject reduction, validity or inversion.
   - The syntactic comparison's soundness [PCUICSafeConversion.cmpb_term_correct] is a local copy
     ([PCUICCallByNeedEtaSoundConv.cbn_cmpb_term_correct]) over the η environment, so that
     [PCUICTypeCheckerEta] still builds without the conversion file.
@@ -66,7 +71,11 @@ From MetaRocq.PCUIC Require Import PCUICWellScopedCumulativity PCUICWellScopedCu
     [subject_closedE], [wf_local_closed_contextE]; the constant-body facts read
     [on_declared_constantE], [typing_wf_universesE] and [wf_universes_closeduE]; the instance-length
     property [cbn_consts_okb] of E-typed terms is base's proof by [typingE_ind_env]
-    ([PCUICCallByNeedEtaSoundHook.cbn_typing_consts_okb]). *)
+    ([PCUICCallByNeedEtaSoundHook.cbn_typing_consts_okb]).
+  - BET-2428 adds five lemmas for the budgeted entry [cbn_conv_budget] that have no base
+    counterpart: [PCUICCallByNeedEtaSoundLevel.cbn_minv_set_steps], and in this file
+    [cbn_conv_budget_unfold], [cbn_run_budget_eq], [cbn_conv_budget_sound] and
+    [convert_cbn_budget_sound]. *)
 
 Section HookProof.
   Context {cf : checker_flags} (X_type : abstract_env_impl) (X : X_type.π2.π1).
@@ -145,9 +154,10 @@ Section HookProof.
              (subject_closedE (wfΣ := wfΣ) huB) (hq eq_refl)).
   Qed.
 
-  (** [cbn_conv_sound] in the shape of [PCUICTypeCheckerEta.convert]'s obligation for the
-    branch [@exist true Hcbn]: the premises are exactly that obligation's [ht], [hu] and
-    [Hcbn], and [wfE Σ] comes from [abstract_env_ext_sq_wf]. *)
+  (** [cbn_conv_sound] over the inputs of [PCUICTypeCheckerEta.convert]'s full-machine branch,
+    which runs after an oracle error: that branch's [ht], [hu] and [Hfull] are this lemma's [ht],
+    [hu] and [Hcbn], and [wfE Σ] comes from [abstract_env_ext_sq_wf]. The branch reaches this
+    lemma through [PCUICCallByNeedSoundEta.cbn_conv_soundE_proved]. *)
   Lemma convert_cbn_sound (le : conv_pb) (Γ : context) (t u : term)
       (ht : forall Σ (wfΣ : abstract_env_ext_rel X Σ), welltypedE Σ Γ t)
       (hu : forall Σ (wfΣ : abstract_env_ext_rel X Σ), welltypedE Σ Γ u) :

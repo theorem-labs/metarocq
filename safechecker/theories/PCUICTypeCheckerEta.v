@@ -590,10 +590,10 @@ Section Typecheck.
     CoreTactics.equations_simpl;
     try Tactics.program_solve_wf.
 
-  (** Candidate short-pass budget; the original full-machine budget remains unchanged. *)
+  (** Step budget of the short machine pass that [convert] tries before the oracle. The full pass
+      after an oracle error keeps [PCUICCallByNeedEta.cbn_steps]. *)
   Definition cbn_short_steps : N := 1000000%N.
 
-  Local Strategy opaque [PCUICCallByNeedEta.cbn_conv PCUICCallByNeedEta.cbn_conv_budget].
   Opaque PCUICCallByNeedEta.cbn_conv PCUICCallByNeedEta.cbn_conv_budget.
 
   Lemma convert_eqb_sound (le : conv_pb) Γ t u

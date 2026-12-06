@@ -263,6 +263,9 @@ Section schedule_rows.
   Definition schedule_accepts {A : Type} (r : PCUICTypeCheckerEta.check_result A) : bool :=
     match r with PCUICTypeCheckerEta.Checked_c _ => true | _ => false end.
 
+  (* S1 and S2 check only the accepted result. With an error-only oracle, a run that reached the
+     oracle would go on to the full machine, so these rows do not show which solver accepted.
+     A trace of the extracted checker gives that evidence. *)
   Example S1_syntactic pb :
     schedule_accepts (PCUICTypeCheckerEta.convert _ schedule_X (CO := error_only_oracle
       (ConvNotEnoughFuel "S1-unreachable")) pb [] iv_False iv_False schedule_hfalse schedule_hfalse) = true.
@@ -355,7 +358,8 @@ Section schedule_rows.
 
   Example changing_budget_does_not_accept_negative pb :
     map (fun steps => cbn_conv_budget _ schedule_X steps pb [] iv_False iv_PP)
-      [0%N; 1%N; 1000000%N; 4000000000%N] = [false; false; false; false].
+      [0%N; 1%N; PCUICTypeCheckerEta.cbn_short_steps; PCUICCallByNeedEta.cbn_steps]
+    = [false; false; false; false].
   Proof. destruct pb; vm_compute; reflexivity. Qed.
 End schedule_rows.
 
@@ -378,10 +382,7 @@ Section schedule_failure_inventory.
       (X : X_type.π2.π1) steps pb Γ t u w :
     cbn_run_budget X_type X Γ #|Γ| steps pb t u = CbnFail w ->
     cbn_conv_budget X_type X steps pb Γ t u = false.
-  Proof.
-    intro h. unfold cbn_conv_budget. rewrite h.
-    destruct w; reflexivity.
-  Qed.
+  Proof. intro h. unfold cbn_conv_budget. rewrite h. reflexivity. Qed.
   Example no_rule_is_not_acceptance {cf : checker_flags} (X_type : abstract_env_impl)
       (X : X_type.π2.π1) steps pb Γ t u :
     cbn_run_budget X_type X Γ #|Γ| steps pb t u = CbnNoRule ->
@@ -389,6 +390,8 @@ Section schedule_failure_inventory.
   Proof. intro h. unfold cbn_conv_budget. now rewrite h. Qed.
 End schedule_failure_inventory.
 
+(* These prints write the assumptions of each named constant to the build log for review. They are
+   not a check: a new axiom changes the output but does not fail the build. *)
 Print Assumptions schedule_slow_wfE.
 Print Assumptions schedule_prod_t_typed.
 Print Assumptions S3_oracle_after_exhaustion.

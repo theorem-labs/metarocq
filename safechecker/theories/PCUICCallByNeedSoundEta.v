@@ -42,8 +42,9 @@ Class CbnConvSoundE {cf : checker_flags} : Prop :=
   with [wf Σ] threaded as [wfE Σ] (from [abstract_env_ext_sq_wf]), base's reduction and
   [ws_cumul_pb] lemmas replaced by their [ClosedBodies]/E twins, and the hook's typed facts read
   over [typingE] (the list: the header of [PCUICCallByNeedEtaSoundHookProof]).  The proof uses no
-  subject reduction, no validity and no inversion; its only premises are the obligation's [ht],
-  [hu] and [Hcbn]. *)
+  subject reduction, no validity and no inversion; its only premises are [ht], [hu] and the
+  machine's [true] answer, which [PCUICTypeCheckerEta.convert]'s full-machine branch holds as its
+  [ht], [hu] and [Hfull]. *)
 (* instance: PROVED — the E statement itself, over PCUICCallByNeedEta.cbn_conv and a PCUICWfEnvEta environment; no premise beyond the statement's own. *)
 #[global] Instance cbn_conv_soundE_proved {cf : checker_flags} : CbnConvSoundE.
 Proof. red. exact (@PCUICCallByNeedEtaSoundHookProof.convert_cbn_sound cf). Qed.
