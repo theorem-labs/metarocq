@@ -88,7 +88,7 @@ cd "$LEGION_WORKSPACE" && BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/g
 
 ## The builds-bet Jobs: `build/`
 
-Plan.md v20, T2 and 5.11. Three Jobs in namespace `builds-bet` on the MultiKueue manager, each rendered by
+Plan.md v20, T2 and 5.11. Four Jobs in namespace `builds-bet` on the MultiKueue manager, each rendered by
 `build/render_build.py` (host side, Python 3.13) and submitted through `ledger.py create`:
 
 | Job | `--` | Kind label | generateName | Script | Reads | Writes |
@@ -96,6 +96,7 @@ Plan.md v20, T2 and 5.11. Three Jobs in namespace `builds-bet` on the MultiKueue
 | build of one commit | (default) | `bet2428-bench-build` | `bet2428-bench-build-<12 hex>-` | `reports.sh` + `build.sh` | `in/bet/bet2428/build-inputs/` | `results/BET-2428/bench/build-outputs/<commit>/` |
 | guard-axiom read of a build | `--guard` | `bet2428-bench-guard` | `bet2428-bench-guard-<12 hex>-` | `reports.sh` + `guard.sh` | that build's folder | `results/BET-2428/bench/guard-axioms/<commit>/` |
 | TERM test of the pod reports | `--test-build-end` | `bet2428-bench-build` | `bet2428-bench-build-end-test-` | build.sh's GCS block + `test_build_end.sh` | | its own pod reports |
+| workbench of one commit (below, "The workbench") | `--workbench` | `bet2428-bench-build` | `bet2428-bench-workbench-<12 hex>-` | `reports.sh` + `workbench.sh` | `in/bet/bet2428/build-inputs/`, `in/bet/bet2428/workbench/<intent>/` | `results/BET-2428/bench/workbench/<intent>/` |
 
 `--with-test-suite` builds `all test-suite` into `build-outputs/<commit>-test-suite/` (and makes a guard read that
 build into `guard-axioms/<commit>-test-suite/`). Each Job has the shape of BET-1402's (`w4-builds/jobs/H1-F.yaml`,
@@ -116,7 +117,7 @@ with the variable unset or of another form is refused.
 
 ```sh
 python3 bench/build/render_build.py --commit <40 hex> --reports pre-drivers --session <omp session id> \
-  [--with-test-suite] [--guard | --test-build-end] [--planted no-end] [--stage] --out job.json
+  [--with-test-suite] [--guard | --test-build-end | --workbench] [--planted no-end] [--stage] --out job.json
 ```
 
 It draws an intent id, stamps the manifest (`ledger.stamp_intent`), writes it as JSON to `--out` (never over a file:
@@ -162,6 +163,84 @@ real `git archive` of F; the fakes of `conftest.py`):
 ```sh
 cd "$LEGION_WORKSPACE" && BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/gt-e68f \
   uv run --with pytest --no-project pytest -p no:cacheprovider bench/build/test_render_build.py -q
+```
+
+## The workbench: `build/workbench.sh`, `workbench.py`
+
+Plan.md v23, G1: development tooling for T5 and T6. The issue pod runs no Rocq, and a build Job takes about 35 minutes
+a try, so one builds-bet Job builds a tree once and then compiles, one at a time, the file sets a proof worker sends
+it, and returns each log. `render_build.py --workbench` renders it: the build Job's shape (H1's image, 16 CPUs and
+64 GiB, the kind `bet2428-bench-build`, `theorem.dev/cpu-qos: guaranteed` on the pod) with the generateName
+`bet2428-bench-workbench-<12 hex>-`, `activeDeadlineSeconds` 14,400, `backoffLimit` 0 and the disruption rule alone;
+the build's variables without `PATCH`, `WITH_TEST_SUITE` and `DEST`, and `WB_IN`
+(`gs://theorem-build-io/in/bet/bet2428/workbench`), `WB_OUT` (`gs://theorem-build-io/results/BET-2428/bench/workbench`),
+`WB_SECONDS` 13,500 (the loop's own stop, 900 s before the deadline) and `WB_POLL` 15. Its script is `reports.sh`, then
+`workbench.sh` with its marker line replaced by build.sh's GCS client block (`gcs_block`; a workbench.sh that holds the
+marker other than once, as a line of its own, is refused). It refuses `--with-test-suite` and `--planted`; `--stage`
+stages the source tarball and `podreport.py` as for a build.
+
+```sh
+export PATH="$TMPDIR/gke/bin:$PATH"   # kubectl's gke-gcloud-auth-plugin, for wait
+python3 bench/build/render_build.py --workbench --commit <40 hex> --reports pre-drivers --session <omp session id> \
+  --stage --out wb.json                # then the ledger.py create line it prints
+python3 bench/workbench.py send --intent <id> --repo <jj workspace root> --base <the same commit> \
+  --cmd 'make -C test-suite -f Makefile.rocq eta_cbn_schedule.vo' [--output <path>]...
+python3 bench/workbench.py wait --intent <id> --n <n> [--timeout 10800] [--log-out <file>]
+python3 bench/workbench.py stop --intent <id>
+```
+
+**`workbench.sh`** (in the Job only): build.sh's phases start, inputs, env, deps-check, extlib, equations and configure,
+with their commands and exit codes (the tree is copied to `/scratch/pristine` before configure); then
+`make -j"$JOBS" all TIMED=1`, uploaded as `base/log.txt` and `base/exit.json` (`{exit, seconds, commit}`), and the line
+`workbench base exit <rc> seconds <s>` (a failed base build ends the work, exit 33). Then the loop over
+n = 1, 2, ...: the object `stop` ends it (`workbench stop`, exit 0); past `WB_SECONDS` it ends (`workbench out of time`,
+exit 0, and a request found then is not started); request `<n>.tar.gz` is processed, then n + 1; else
+`workbench idle <UTC time>` at most once a minute and a poll every `WB_POLL` s. Three polls in a row with a failed
+bucket read (an existence check or a request's download) end the work, exit 70; a failed upload, exit 4; a failed step
+on the pod's disk, exit 5. A request tarball holds `cmd` (bash text, required), `files/<path>` (the whole content of
+each file that differs from the base commit), `deleted` and `outputs` (optional, one repository path a line). It is
+extracted to `/scratch/wb/<n>/`, synced (below), and its `cmd` runs in the tree under `timeout <L>`, L = 10,800 s, or
+the seconds left before `WB_SECONDS` when fewer. Then, each create-only: `<n>/log.txt` (the sync's and the command's
+output), `<n>/outputs.tar.gz` when the request lists outputs and its command ran (each listed path there, a directory
+with its tree, and a member `missing` naming the others), and `<n>/exit.json` last
+(`{n, exit, seconds, tarball_sha256, cmd}`); then the line `workbench <n> exit <rc> seconds <s>`. `exit` is the
+command's (124: its time ran out) or, when it did not run, tar's or the sync's (1: refused, the reason in the log).
+
+The sync (`/scratch/wb-helper.py`, which workbench.sh writes from its heredoc): for each path of the previous request,
+or given or deleted by this one, the tree gets the request's file, else nothing when the request deletes it, else the
+pristine tree's file, else nothing. A file is written only where its bytes differ, so an unchanged file keeps its mtime
+and make rebuilds only what changed; a file created takes the mode of the file it copies; each written or removed path
+is printed; `/scratch/wb/state.json` keeps the request's paths for the next one. It refuses (exit 1, writing nothing) a
+path that is empty, absolute, holds a `..`, `.` or empty segment or is below `.git/`, a path both given and deleted, an
+outputs line `missing`, a member other than the four, a `cmd` absent or empty, a list that is empty, not UTF-8 or
+without its last newline, a symbolic link or other non-regular file on the way, and a file to write whose parent is a
+file in the tree.
+
+**`workbench.py`** (host side, standard library; `jj`, `gcloud` and `kubectl` as subprocesses, each with a timeout).
+`send` takes the paths of `jj -R <repo> diff --from <base> --name-only` (run in the workspace root), but those below
+`bench/` and below any `__pycache__`: a regular file on disk goes to `files/`, an absent path to `deleted`, and
+`jj diff --summary` of the same snapshot must agree line by line (`M`, `A`, `C` on disk, `D` absent). It refuses a
+rename (`--name-only` lists only its new path, so the old one would stay in the tree), a symbolic link or directory, a
+path or `--output` that the helper's own `path_refusal` refuses, an empty `--cmd`, a `--base` that is not 40 hex and an
+intent of another form. n is one more than the largest `<n>.tar.gz` of the intent's folder (1 when there is none); a
+listing that fails, holds `stop` or another name, or lacks a number below its largest is refused. The tarball is built
+below `$TMPDIR` and uploaded with `gcloud storage cp --if-generation-match=0`: an object there already is refused as a
+race with another send. `wait` finds the one pod of the intent in builds-bet of the worker (`$TMPDIR/central-kubeconfig`,
+context `gke_theorem-agent-infra_us-central1_theorem-us-central1`), reads its log with
+`timeout --foreground <s> kubectl logs -f --tail=-1 <pod>` up to the line `workbench <n> exit <rc> seconds <s>`, closes
+the pipe (no signal: kubectl ends at its next write, the workbench prints a line at least once a minute and a poll),
+reads `<n>/exit.json` (which must agree with the line) and `<n>/log.txt` with `gcloud storage cat`, writes the log to
+`$TMPDIR/bet2428-impl/wb-logs/<id>-<n>.log` (never over a file), prints its last 150 lines, and exits with the
+request's exit code. Not one pod of the intent, or a log that ends without the line, is a refusal (exit 1) that still
+prints `exit.json` as read once. `stop` writes `stop` create-only.
+
+Tests (the helper written out from the heredoc and run with `python3` on temporary trees; the requests made by send's
+writer and extracted by tar; workbench.sh's `request` and `loop` run in bash over a local folder as the bucket; fakes of
+jj, gcloud and kubectl in the shapes they print, and `fixtures/nodes/pods-builds-bet.json`):
+
+```sh
+cd "$LEGION_WORKSPACE" && BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/gt-e68f \
+  uv run --with pytest --no-project pytest -p no:cacheprovider bench/test_workbench.py -q
 ```
 
 ## The check Jobs: `render_job.py`, `check_run.py`, `make_f_rows.py`

@@ -341,6 +341,121 @@ def test_gcs_block_is_build_sh_client():
         rb.gcs_block(block[: -len("PY\n")])
 
 
+# --- the workbench ---------------------------------------------------------------------------------------------------
+
+WB_ENV = {
+    "WB_IN": "gs://theorem-build-io/in/bet/bet2428/workbench",
+    "WB_OUT": "gs://theorem-build-io/results/BET-2428/bench/workbench",
+    "WB_SECONDS": "13500",
+    "WB_POLL": "15",
+}
+MARKER = "# BET2428-GCS-BLOCK"
+
+
+def test_workbench_job_is_the_build_job_with_the_listed_changes(tmp_path):
+    code, _, build, _ = render(tmp_path, "--commit", F, "--reports", "pre-drivers", name="build.json")
+    assert code == 0
+    code, lines, job, path = render(tmp_path, "--workbench", "--commit", F, "--reports", "pre-drivers")
+    assert code == 0, lines
+    rule = ".spec.podFailurePolicy.rules[1]"
+    removed = {f"{C}.env[{name}]" for name in ("PATCH", "WITH_TEST_SUITE", "DEST")}
+    added = {f"{C}.env[{name}]" for name in WB_ENV}
+    assert {p for p in changes(job, build) if p.startswith(rule)} == {p for p in flat(build) if p.startswith(rule)}
+    assert {p for p in changes(job, build) if not p.startswith(rule)} == {
+        ".metadata.generateName", ".spec.backoffLimit", f"{C}.args[0]"} | removed | added
+    assert job["metadata"]["generateName"] == "bet2428-bench-workbench-66799c56d6f7-"
+    assert job["metadata"]["labels"] == {**ISSUE_LABELS, "theorem.dev/kind": "bet2428-bench-build"}
+    assert job["spec"]["template"]["metadata"]["labels"] == {
+        **ISSUE_LABELS,
+        "theorem.dev/kind": "bet2428-bench-build",
+        "theorem.dev/cpu-qos": "guaranteed",
+    }
+    assert (job["spec"]["activeDeadlineSeconds"], job["spec"]["template"]["spec"]["activeDeadlineSeconds"]) == (14_400,
+                                                                                                              14_400)
+    assert job["spec"]["backoffLimit"] == 0
+    assert job["spec"]["podFailurePolicy"]["rules"] == [{"action": "Count", "onPodConditions": [{"type": "DisruptionTarget"}]}]
+    e = env(job)
+    assert list(e) == ["BASH_ENV", "HOST", "CHECKER", "COMMIT", "IMAGE_DIGEST", "INPUTS", "JOBS", "NODE_NAME", "IN",
+                       *WB_ENV, "PODREPORT", "PODREPORT_SHA256", *STAMP_ENV]
+    assert {name: e[name] for name in WB_ENV} == {name: {"name": name, "value": value} for name, value in WB_ENV.items()}
+    assert e["COMMIT"] == {"name": "COMMIT", "value": F}
+    assert e["INPUTS"]["value"].splitlines()[0] == f"{F_SOURCE_SHA256} metarocq-{F}.tar.gz"
+    # The script: reports.sh, then workbench.sh with its marker line replaced by build.sh's GCS block, once.
+    text = job["spec"]["template"]["spec"]["containers"][0]["args"][0]
+    block = rb.gcs_block(script("build.sh"))
+    assert text.startswith(script("reports.sh") + "\n")
+    assert text == script("reports.sh") + "\n" + script("workbench.sh").replace(MARKER + "\n", block)
+    assert text.count(block) == 1 and text.count("cat > /scratch/gcs.py <<'PY'\n") == 1
+    assert "set -uo pipefail\numask 022\n" + block in text
+    assert MARKER not in text and "BET2428-GCS-BLOCK" not in text
+    parsed = subprocess.run(["bash", "-n", "-c", text], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    assert (parsed.returncode, parsed.stderr) == (0, "")
+    assert lines[0] == (f"bet2428-bench-build Job (workbench), intent {INTENT}, generateName "
+                        "bet2428-bench-workbench-66799c56d6f7-, namespace builds-bet, activeDeadlineSeconds 14400, "
+                        "reports results/BET-2428/pre-drivers/")
+    assert lines[1] == (f"reads requests gs://theorem-build-io/in/bet/bet2428/workbench/{INTENT}/<n>.tar.gz and stop, "
+                        f"writes gs://theorem-build-io/results/BET-2428/bench/workbench/{INTENT}/")
+    assert lines[-2:] == [wrote_line(path), submit_line(path, 14_400)]
+
+
+@pytest.mark.parametrize(
+    "argv, reason",
+    [
+        (["--commit", F, "--with-test-suite"], "--workbench takes no --with-test-suite"),
+        (["--commit", F, "--planted", "no-end"], "--workbench takes no --planted"),
+        (["--commit", F, "--with-test-suite", "--planted", "no-end"], "--workbench takes no --with-test-suite, --planted"),
+    ],
+)
+def test_workbench_refuses_a_test_suite_and_a_planted_mode(tmp_path, argv, reason):
+    code, lines, job, path = render(tmp_path, "--workbench", *argv, "--reports", "pre-drivers")
+    assert (code, lines, job) == (1, [f"refused: {reason}: it builds --commit once with make all, then compiles the "
+                                      "requests it is sent"], None)
+    assert not path.exists()
+
+
+def test_workbench_needs_a_commit(tmp_path):
+    code, lines, job, _ = render(tmp_path, "--workbench", "--reports", "pre-drivers")
+    assert (code, lines, job) == (1, ["refused: --commit None is not 40 lower-case hex"], None)
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        (lambda t: t.replace(MARKER + "\n", ""), f"workbench.sh holds {MARKER!r} 0 times, not once"),
+        (lambda t: t + MARKER + "\n", f"workbench.sh holds {MARKER!r} 2 times, not once"),
+        (lambda t: t.replace(MARKER + "\n", "true " + MARKER + "\n"),
+         f"workbench.sh holds {MARKER!r} other than as a line of its own"),
+    ],
+)
+def test_workbench_script_needs_its_marker_line_once(change, reason):
+    assert script("workbench.sh").count(MARKER) == 1
+    with pytest.raises(rb.Refused) as refusal:
+        rb.workbench_script(change(script("workbench.sh")), script("build.sh"))
+    assert str(refusal.value) == reason
+
+
+def test_stage_of_the_workbench_writes_the_build_s_inputs(tmp_path, store, bucket):
+    code, lines, job, _ = render(tmp_path, "--workbench", "--commit", F, "--reports", "pre-drivers", "--stage",
+                                 bucket=bucket)
+    assert code == 0, lines
+    assert bucket.writes() == [("create", TARBALL_OBJECT), ("create", PODREPORT_OBJECT)]
+    assert hashlib.sha256(store[TARBALL_OBJECT]).hexdigest() == F_SOURCE_SHA256
+    assert store[PODREPORT_OBJECT] == PODREPORT
+
+
+def test_rendered_workbench_goes_through_ledger_create(tmp_path, store, bucket, manager, bet):
+    code, lines, job, path = render(tmp_path, "--workbench", "--commit", F, "--reports", "pre-drivers")
+    assert code == 0, lines
+    out = io.StringIO()
+    argv = ["create", "--manifest", str(path), "--namespace", "builds-bet", "--deadline-seconds", "14400"]
+    created = ledger.main(argv, bucket=bucket, manager=manager, environ={"DISPATCH_SESSION_ID": SESSION, "TMPDIR": str(tmp_path)},
+                          clock=lambda: "2026-12-06T10:00:00Z", out=out)
+    assert created == 0, out.getvalue()
+    intent = json.loads(store[f"results/BET-2428/pre-drivers/intent/{INTENT}.json"])
+    assert (intent["generate_name"], intent["active_deadline_seconds"]) == ("bet2428-bench-workbench-66799c56d6f7-", 14_400)
+
+
+
 # --- planted modes (D11's rule) -------------------------------------------------------------------------------------
 
 
@@ -610,7 +725,7 @@ def _all_jobs(tmp_path, store, bucket):
     put_f_build(store)
     jobs = []
     for i, argv in enumerate((["--commit", F], ["--commit", F, "--with-test-suite"], ["--guard", "--commit", F],
-                              ["--test-build-end"])):
+                              ["--test-build-end"], ["--workbench", "--commit", F])):
         code, lines, job, _ = render(tmp_path, *argv, "--reports", "pre-drivers", bucket=bucket, name=f"{i}.json")
         assert code == 0, lines
         jobs.append(job)
@@ -636,7 +751,7 @@ def test_scripts_end_with_the_reports_wrapper():
     assert sorted(defined) == sorted(["reports_say", "reports_begin", "reports_run", "reports_stop_work",
                                       "reports_stop_beat", "reports_end", "reports_finish", "reports_on_term",
                                       "reports_on_exit"])
-    for name in ("build.sh", "guard.sh"):
+    for name in ("build.sh", "guard.sh", "workbench.sh"):
         text = script(name)
         assert [line for line in text.splitlines() if line.startswith("reports_")] == ["reports_begin", "reports_run work"]
         assert [line for line in text.splitlines() if line.strip()][-2:] == ["reports_begin", "reports_run work"]

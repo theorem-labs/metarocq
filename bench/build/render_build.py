@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Render one BET-2428 bench Job for namespace builds-bet (plan.md v20, T2 and 5.11), and never submit it.
+"""Render one BET-2428 bench Job for namespace builds-bet (plan.md v20, T2 and 5.11; v23, G1), and never submit it.
 
-Three Jobs: the build of one commit (``build.sh``), the guard-axiom read of a build (``guard.sh``, ``--guard``), and
-the TERM test of the pods' time reports (``test_build_end.sh``, ``--test-build-end``). Each has the shape of
-BET-1402's Jobs (``w4-builds/jobs/H1-F.yaml`` for a build and the test, ``guard-F-H1-r2.yaml`` for a guard read;
-``fixtures/`` holds both as JSON, and ``test_render_build.py`` pins every difference): ``generateName``
-``bet2428-bench-build-<first 12 hex of the commit>-`` (``bet2428-bench-guard-...``, ``bet2428-bench-build-end-test-``);
+Four Jobs: the build of one commit (``build.sh``), the guard-axiom read of a build (``guard.sh``, ``--guard``), the
+TERM test of the pods' time reports (``test_build_end.sh``, ``--test-build-end``), and the workbench (``workbench.sh``,
+``--workbench``: one build of the commit, then the requests ``bench/workbench.py`` sends it). Each has the shape of
+BET-1402's Jobs (``w4-builds/jobs/H1-F.yaml`` for a build, the test and the workbench, ``guard-F-H1-r2.yaml`` for a
+guard read; ``fixtures/`` holds both as JSON, and ``test_render_build.py`` pins every difference): ``generateName``
+``bet2428-bench-build-<first 12 hex of the commit>-`` (``bet2428-bench-guard-...``, ``bet2428-bench-build-end-test-``,
+``bet2428-bench-workbench-...``);
 the labels ``theorem.dev/issue: BET-2428``, ``theorem.dev/kind`` (``KINDS``), ``theorem.dev/omp-session`` and
 ``theorem.dev/bench-intent`` on the Job and its pod template, ``theorem.dev/cpu-qos: guaranteed`` on the pod template;
 the annotation ``theorem.dev/omp-session-title`` on both; no queue label (the build queue policy writes it);
 ``ttlSecondsAfterFinished`` 86,400; ``podReplacementPolicy: Failed``; ``activeDeadlineSeconds`` on the Job and the pod;
-the container's script is ``reports.sh`` followed by ``build.sh`` or ``guard.sh`` (the test: build.sh's GCS client
-block followed by ``test_build_end.sh``, with ``reports.sh`` in ``BET2428_REPORTS_SH``).
+the container's script is ``reports.sh`` followed by ``build.sh``, ``guard.sh`` or ``workbench.sh`` (whose marker line
+``WORKBENCH_MARKER`` becomes build.sh's GCS client block); the test's is build.sh's GCS client block followed by
+``test_build_end.sh``, with ``reports.sh`` in ``BET2428_REPORTS_SH``.
 
 The manifest is stamped with a fresh intent id (``ledger.new_intent_id``, ``ledger.stamp_intent``: the intent label,
 ``BET2428_INTENT`` and ``BET2428_JOB_NAME`` from the downward API, ``BET2428_REPORTS``) and written as JSON to
@@ -43,10 +46,13 @@ import bet1402  # noqa: E402
 import h1  # noqa: E402
 import ledger  # noqa: E402
 import podreport  # noqa: E402
+import workbench  # noqa: E402
 
 NAMESPACE = "builds-bet"
-BUILD, GUARD, TEST = "build", "guard", "test-build-end"
-KINDS = {BUILD: "bet2428-bench-build", GUARD: "bet2428-bench-guard", TEST: "bet2428-bench-build"}
+BUILD, GUARD, TEST, WORKBENCH = "build", "guard", "test-build-end", "workbench"
+#: The workbench is sized by the cluster as a build: its kind is the build's.
+KINDS = {BUILD: "bet2428-bench-build", GUARD: "bet2428-bench-guard", TEST: "bet2428-bench-build",
+         WORKBENCH: "bet2428-bench-build"}
 NAME_PREFIX = "bet2428-bench-"
 SESSION_LABEL = "theorem.dev/omp-session"
 SESSION_TITLE_ANNOTATION = "theorem.dev/omp-session-title"
@@ -75,7 +81,16 @@ FIXED_INPUTS = (
     ("81fc1bef6e1684d42388dc1f473bbc4d312d252e42e805cbe361ba6341d69b83", "build_record.py"),
 )
 TTL_SECONDS = 86_400
-DEADLINES = {BUILD: 14_400, GUARD: 7_200, TEST: 900}
+DEADLINES = {BUILD: 14_400, GUARD: 7_200, TEST: 900, WORKBENCH: 14_400}
+#: The workbench loop's own stop (``WB_SECONDS``), this many seconds before its deadline, so that the request it ends
+#: on still uploads its log; and the seconds between two polls of its request folder (``WB_POLL``).
+WORKBENCH_MARGIN_SECONDS = 900
+WORKBENCH_POLL_SECONDS = 15
+#: The line of workbench.sh that the container's script replaces by build.sh's GCS client block.
+WORKBENCH_MARKER = "# BET2428-GCS-BLOCK"
+#: The build's variables that the workbench has not: it applies no patch, builds no test-suite and writes no build
+#: outputs.
+BUILD_ONLY_ENV = ("PATCH", "WITH_TEST_SUITE", "DEST")
 GIT_SECONDS = 120
 #: ``--reports``: the report folders of ``ledger.FOLDERS`` by their last segment.
 REPORTS = {folder.rstrip("/").rsplit("/", 1)[-1]: folder for folder in ledger.FOLDERS}
@@ -165,10 +180,24 @@ def gcs_block(script: str) -> str:
     return script[start : end + len(GCS_BLOCK_END)]
 
 
+def workbench_script(script: str, build_script: str) -> str:
+    """``script`` (workbench.sh) with its one line ``WORKBENCH_MARKER`` replaced by ``build_script``'s (build.sh's)
+    GCS client block."""
+    count = script.count(WORKBENCH_MARKER)
+    if count != 1:
+        raise Refused(f"workbench.sh holds {WORKBENCH_MARKER!r} {count} times, not once")
+    if f"\n{WORKBENCH_MARKER}\n" not in f"\n{script}":
+        raise Refused(f"workbench.sh holds {WORKBENCH_MARKER!r} other than as a line of its own")
+    return script.replace(WORKBENCH_MARKER + "\n", gcs_block(build_script), 1)
+
+
 def container_script(kind: str) -> str:
-    """The container's script: reports.sh then build.sh or guard.sh; the test: build.sh's GCS block then its file."""
+    """The container's script: reports.sh then build.sh, guard.sh or workbench.sh (its marker line replaced by
+    build.sh's GCS block); the test: build.sh's GCS block then its file."""
     if kind == TEST:
         return gcs_block(_script("build.sh")) + "\n" + _script("test_build_end.sh")
+    if kind == WORKBENCH:
+        return _script("reports.sh") + "\n" + workbench_script(_script("workbench.sh"), _script("build.sh"))
     return _script("reports.sh") + "\n" + _script("build.sh" if kind == BUILD else "guard.sh")
 
 
@@ -267,6 +296,27 @@ _FAIL_BUILD = {
     "action": "FailJob",
     "onExitCodes": {"containerName": "build", "operator": "In", "values": BUILD_DETERMINISTIC_EXITS},
 }
+#: A build's container (H1-F.yaml's): CPU, memory and ephemeral storage, and its scratch volume; the workbench's too.
+BUILD_RESOURCES = ("16", "64Gi", "64Gi")
+BUILD_SCRATCH = "48Gi"
+
+
+def _build_env(commit: str, *, with_test_suite: bool, source_sha256: str) -> list:
+    """The build's variables before the pod reports' (H1-F.yaml's, with ``WITH_TEST_SUITE``, ``IN`` and ``DEST``)."""
+    return [
+        _value("BASH_ENV", ""),
+        _value("HOST", HOST),
+        _value("CHECKER", CHECKER),
+        _value("COMMIT", commit),
+        _value("IMAGE_DIGEST", IMAGE_DIGEST),
+        _value("PATCH", "none"),
+        _value("INPUTS", inputs_text(commit, source_sha256)),
+        {"name": "JOBS", "valueFrom": {"resourceFieldRef": {"resource": "limits.cpu"}}},
+        _field("NODE_NAME", "spec.nodeName"),
+        _value("WITH_TEST_SUITE", "1" if with_test_suite else "0"),
+        _value("IN", gs(BUILD_INPUTS.rstrip("/"))),
+        _value("DEST", gs(build_output(commit, with_test_suite))),
+    ]
 
 
 def build_manifest(
@@ -281,18 +331,7 @@ def build_manifest(
 ) -> dict:
     """The build Job of ``commit`` (H1-F.yaml's shape), before its intent stamp."""
     env = [
-        _value("BASH_ENV", ""),
-        _value("HOST", HOST),
-        _value("CHECKER", CHECKER),
-        _value("COMMIT", commit),
-        _value("IMAGE_DIGEST", IMAGE_DIGEST),
-        _value("PATCH", "none"),
-        _value("INPUTS", inputs_text(commit, source_sha256)),
-        {"name": "JOBS", "valueFrom": {"resourceFieldRef": {"resource": "limits.cpu"}}},
-        _field("NODE_NAME", "spec.nodeName"),
-        _value("WITH_TEST_SUITE", "1" if with_test_suite else "0"),
-        _value("IN", gs(BUILD_INPUTS.rstrip("/"))),
-        _value("DEST", gs(build_output(commit, with_test_suite))),
+        *_build_env(commit, with_test_suite=with_test_suite, source_sha256=source_sha256),
         *_reports_env(podreport_sha256, planted),
     ]
     return _job(
@@ -303,8 +342,34 @@ def build_manifest(
         suspend=suspend,
         backoff=3,
         failure_rules=[_COUNT_DISRUPTION, _FAIL_BUILD],
-        container=_container("build", container_script(BUILD), env, "16", "64Gi", "64Gi"),
-        scratch="48Gi",
+        container=_container("build", container_script(BUILD), env, *BUILD_RESOURCES),
+        scratch=BUILD_SCRATCH,
+    )
+
+
+def workbench_manifest(commit: str, *, source_sha256: str, podreport_sha256: str, session: str, suspend: bool) -> dict:
+    """The workbench Job of ``commit``, before its intent stamp: the build Job's shape without the build's patch,
+    test-suite and outputs (``BUILD_ONLY_ENV``), with the workbench's folders (``WB_IN``, ``WB_OUT``), its loop's stop
+    and poll (``WB_SECONDS``, ``WB_POLL``), its own name and deadline, no retry, and the disruption rule alone."""
+    shared = _build_env(commit, with_test_suite=False, source_sha256=source_sha256)
+    env = [
+        *(entry for entry in shared if entry["name"] not in BUILD_ONLY_ENV),
+        _value("WB_IN", gs(workbench.IN_PREFIX.rstrip("/"))),
+        _value("WB_OUT", gs(workbench.OUT_PREFIX.rstrip("/"))),
+        _value("WB_SECONDS", str(DEADLINES[WORKBENCH] - WORKBENCH_MARGIN_SECONDS)),
+        _value("WB_POLL", str(WORKBENCH_POLL_SECONDS)),
+        *_reports_env(podreport_sha256, None),
+    ]
+    return _job(
+        WORKBENCH,
+        generate_name=f"{NAME_PREFIX}workbench-{commit[:12]}-",
+        session=session,
+        planted=None,
+        suspend=suspend,
+        backoff=0,
+        failure_rules=[_COUNT_DISRUPTION],
+        container=_container("build", container_script(WORKBENCH), env, *BUILD_RESOURCES),
+        scratch=BUILD_SCRATCH,
     )
 
 
@@ -473,6 +538,8 @@ def _parser() -> argparse.ArgumentParser:
     which = parser.add_mutually_exclusive_group()
     which.add_argument("--guard", action="store_true", help="the guard.sh read of the build of --commit")
     which.add_argument("--test-build-end", action="store_true", help="the Job of test_build_end.sh (no commit)")
+    which.add_argument("--workbench", action="store_true",
+                       help="the workbench: --commit built once, then the requests of bench/workbench.py compiled")
     parser.add_argument("--commit", help="the commit to build (40 hex), or whose build the guard reads")
     parser.add_argument("--with-test-suite", action="store_true", help="the build with the test-suite (its own folder)")
     parser.add_argument("--reports", choices=sorted(REPORTS), required=True, help="the pods' report folder")
@@ -498,7 +565,7 @@ def main(
         print(line, file=out, flush=True)
 
     try:
-        kind = GUARD if args.guard else TEST if args.test_build_end else BUILD
+        kind = GUARD if args.guard else TEST if args.test_build_end else WORKBENCH if args.workbench else BUILD
         folder = REPORTS[args.reports]
         if not _SESSION.fullmatch(args.session):
             raise Refused(f"--session {args.session!r} is not an omp session id")
@@ -518,6 +585,12 @@ def main(
             manifest = end_test_manifest(podreport_sha256=podreport_sha256, session=args.session, suspend=suspend)
             line = "the TERM test of the pod reports"
         else:
+            if kind == WORKBENCH:
+                given = [flag for flag, on in (("--with-test-suite", args.with_test_suite),
+                                               ("--planted", args.planted is not None)) if on]
+                if given:
+                    raise Refused(f"--workbench takes no {', '.join(given)}: it builds --commit once with make all, "
+                                  "then compiles the requests it is sent")
             if args.commit is None or not _COMMIT.fullmatch(args.commit):
                 raise Refused(f"--commit {args.commit!r} is not 40 lower-case hex")
             source = git_archive(args.commit, repo)
@@ -528,6 +601,9 @@ def main(
             if kind == BUILD:
                 manifest = build_manifest(args.commit, **common)
                 line = f"outputs {gs(build_output(args.commit, args.with_test_suite))}/"
+            elif kind == WORKBENCH:
+                manifest = workbench_manifest(args.commit, source_sha256=source_sha256,
+                                              podreport_sha256=podreport_sha256, session=args.session, suspend=suspend)
             else:
                 bucket = bucket or ledger.GcloudBucket()
                 tarball_sha256 = built_tarball_sha256(bucket, args.commit, args.with_test_suite)
@@ -535,6 +611,9 @@ def main(
                 line = (f"reads {gs(build_output(args.commit, args.with_test_suite))}/ (metarocq.tar.gz sha256 "
                         f"{tarball_sha256}), outputs {gs(guard_output(args.commit, args.with_test_suite))}/")
         intent = new_intent()
+        if kind == WORKBENCH:
+            line = (f"reads requests {gs(workbench.request_folder(intent))}<n>.tar.gz and {workbench.STOP}, "
+                    f"writes {gs(workbench.output_folder(intent))}")
         manifest = ledger.stamp_intent(manifest, intent, folder)
         if check_planted(manifest) != planted:
             raise Refused(f"the rendered Job's planted mode is not --planted {planted!r}")
