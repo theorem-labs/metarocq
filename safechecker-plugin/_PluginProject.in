@@ -119,6 +119,8 @@ src/safeTemplateCheckerEtaConv.ml
 src/extraction.mli
 src/extraction.ml
 
+# The listing and program file of SafeCheck's program (not extracted)
+src/program_record.ml
 src/g_metarocq_safechecker.mlg
 src/metarocq_safechecker_plugin.mlpack
 

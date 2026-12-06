@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
-# SafeCheck's opacity pin (see [quote_safecheck_program] in
+# SafeCheck's opacity and implementation pin (see [quote_safecheck_program] in
 # src/g_metarocq_safechecker.mlg).  [Ast_quoter.quote_term_rec ~bypass:false]
 # drops the body of every opaque constant, and SafeCheck would then check the
-# statement without the proof: a wrong accept.  This check fails the build of
-# the plugin when the pin is broken.  In the OCaml sources of src/ (every .mlg,
-# and every .ml/.mli that is not generated from a .mlg), outside comments and
-# string literals:
+# statement without the proof: a wrong accept.  Without
+# [~implementation_view:true] the quoter gives each constant of a sealed module
+# as its signature states it, and SafeCheck would never check the
+# implementation: a wrong accept too (the Rocq #22387 proof of False).  This
+# check fails the build of the plugin when the pin is broken.  In the OCaml
+# sources of src/ (every .mlg, and every .ml/.mli that is not generated from a
+# .mlg), outside comments and string literals:
 #   1. [quote_term_rec] occurs exactly once, in the body of
 #      [quote_safecheck_program], so every quotation goes through that function;
 #   2. [bypass] occurs exactly once, as [~bypass:true] after that
 #      [quote_term_rec];
-#   3. [quote_safecheck_program] is defined exactly once, at the top level;
-#   4. none of the other quoting entry points that take an opacity switch
+#   3. [implementation_view] occurs exactly once, as
+#      [~implementation_view:true] after that [quote_term_rec];
+#   4. [quote_safecheck_program] is defined exactly once, at the top level;
+#   5. none of the other quoting entry points that take an opacity switch
 #      occurs: quote_constant_body, quote_constant_body_aux and
 #      quote_constant_entry (template-rocq/src/quoter.ml), tmQuoteConstant
 #      (plugin_core.ml), TmQuoteRecTransp and TmQuoteConst (template_monad.ml).
@@ -23,7 +28,7 @@
 # Exit 0 when the pin holds; 1 otherwise, naming each broken rule.
 set -u
 src=${1:-src}
-words='quote_term_rec|bypass|quote_safecheck_program|quote_constant_(body|entry)|tmQuoteConstant|TmQuoteRecTransp|TmQuoteConst'
+words='quote_term_rec|bypass|implementation_view|quote_safecheck_program|quote_constant_(body|entry)|tmQuoteConstant|TmQuoteRecTransp|TmQuoteConst'
 cands=()
 for f in "$src"/*.mlg "$src"/*.ml "$src"/*.mli; do
   [ -f "$f" ] || continue
@@ -84,6 +89,9 @@ BEGIN {
   truere = "^:[ \t]*true" notid
   split("quote_constant_body quote_constant_body_aux quote_constant_entry tmQuoteConstant TmQuoteRecTransp TmQuoteConst", b, " ")
   for (k in b) banned[b[k]] = 1
+  # The arguments pinned to true, each checked once in this order.
+  npins = split("bypass implementation_view", pins, " ")
+  for (k = 1; k <= npins; k++) pinned[pins[k]] = 1
 }
 FNR == 1 {
   if (NR > 1) endfile()
@@ -104,14 +112,14 @@ FNR == 1 {
       nqtr++
       if (inwrap) { qtr_in_wrap = 1; qtrat = where }
       else fail(where ": quote_term_rec outside quote_safecheck_program (the wrapper is bypassed)")
-    } else if (tok == "bypass") {
-      nbyp++
+    } else if (tok in pinned) {
+      npinned[tok]++
       if (prevc != "~" || after !~ truere)
-        fail(where ": bypass is not passed as ~bypass:true")
+        fail(where ": " tok " is not passed as ~" tok ":true")
       else if (!inwrap)
-        fail(where ": ~bypass:true outside quote_safecheck_program")
+        fail(where ": ~" tok ":true outside quote_safecheck_program")
       else if (!qtr_in_wrap)
-        fail(where ": ~bypass:true is not an argument of the quote_term_rec in quote_safecheck_program")
+        fail(where ": ~" tok ":true is not an argument of the quote_term_rec in quote_safecheck_program")
     } else if (tok == "quote_safecheck_program" && (prevtok == "let" || prevtok == "rec" || prevtok == "and")) {
       ndefs++
     } else if (tok in banned) {
@@ -126,15 +134,16 @@ END {
   endfile()
   if (nqtr != 1)
     fail("quote_term_rec occurs " (nqtr + 0) " times outside comments and strings (expected 1, in quote_safecheck_program)")
-  if (nbyp != 1)
-    fail("bypass occurs " (nbyp + 0) " times outside comments and strings (expected 1, as ~bypass:true in quote_safecheck_program)")
+  for (k = 1; k <= npins; k++)
+    if (npinned[pins[k]] != 1)
+      fail(pins[k] " occurs " (npinned[pins[k]] + 0) " times outside comments and strings (expected 1, as ~" pins[k] ":true in quote_safecheck_program)")
   if (ndefs != 1 || nregions != 1)
     fail("quote_safecheck_program is defined " (ndefs + 0) " times, " (nregions + 0) " of them at the top level (expected 1, at the top level)")
   if (bad) {
-    print "check_bypass_pin: FAILED: SafeCheck must quote only through quote_safecheck_program, which calls quote_term_rec with ~bypass:true (see the comment there)"
+    print "check_bypass_pin: FAILED: SafeCheck must quote only through quote_safecheck_program, which calls quote_term_rec with ~bypass:true and ~implementation_view:true (see the comment there)"
     exit 1
   }
-  print "check_bypass_pin: ok: quote_term_rec once, with ~bypass:true, in quote_safecheck_program (" wrapat ")"
+  print "check_bypass_pin: ok: quote_term_rec once, with ~bypass:true and ~implementation_view:true, in quote_safecheck_program (" wrapat ")"
 }
 AWK
 )

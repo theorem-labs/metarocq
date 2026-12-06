@@ -15,6 +15,10 @@ let pr_string l =
   (* We allow utf8 encoding *)
   str (caml_string_of_bytestring l)
 
+(* Structural equality of extracted values, which have no equality function
+   of their own. *)
+let same a b = Stdlib.compare a b = 0
+
 (* The production SafeCheck path: quote the term with the template
    translation, then run the extracted checker on the quoted program.  The
    negative fixtures below go through this same function, so what they test is
@@ -26,8 +30,9 @@ let safecheck_env env evm poly =
     Environ.push_qualities ~rigid:true (qs, qcst) env
 
 (* SafeCheck's only call of the quoter.  Every command of this plugin that
-   quotes a program goes through it, and it has no [bypass] parameter, so no
-   caller can choose the opacity mode.
+   quotes a program goes through it, and it has no [bypass] or
+   [implementation_view] parameter, so no caller can choose the opacity mode
+   or the view.
 
    [~bypass:true] makes the quoter read the body of every opaque constant the
    term depends on, and fail with the quoter's error ("Cannot access opaque
@@ -36,13 +41,23 @@ let safecheck_env env evm poly =
    checks the statement and never the proof, and accepts a constant whose proof
    it was not given.  That is a wrong accept.
 
+   [~implementation_view:true] makes the quoter give each constant of a sealed
+   module with its implementation's body and type, after each functor
+   application, and a check declaration that shows that the implementation
+   meets the signature ([Quoter.Implementation]).  Without it the quoter gives
+   the signature's declaration, often with no body: SafeCheck then never
+   checks the implementation, and accepts the Rocq #22387 proof of [False]
+   (dispatch://BET-2429).  That is a wrong accept too.
+
    [check_bypass_pin.sh] (run by the [plugin] target of this directory's
    Makefile) fails the build if [quote_term_rec] is called anywhere else in
-   src/, or with anything other than [~bypass:true].  The test-suite's
-   [check_opaque_unreadable.sh] checks the behaviour: SafeCheck on a constant
-   whose opaque body is unreadable aborts with the quoter's error. *)
+   src/, or with anything other than [~bypass:true] and
+   [~implementation_view:true].  The test-suite's
+   [check_opaque_unreadable.sh] checks the opacity behaviour: SafeCheck on a
+   constant whose opaque body is unreadable aborts with the quoter's error;
+   [safechecker_implementation.v] checks the view. *)
 let quote_safecheck_program ~opaque_access env evm term =
-  Ast_quoter.quote_term_rec ~translate_template:true ~bypass:true ~opaque_access ~with_universes:true env evm term
+  Ast_quoter.quote_term_rec ~translate_template:true ~implementation_view:true ~bypass:true ~opaque_access ~with_universes:true env evm term
 
 (* The translation memo ([trans_memo.ml]) is emptied when the translation
    ends.  Every command that runs the checker or the translation also empties
@@ -172,7 +187,6 @@ let find_case_in_program ((genv, body) : Ast0.Env.program) =
    it fails when the quoted program has no match, so the control cannot become
    vacuous unnoticed on the terms expected to have one. *)
 let trans_environment_control prog t =
-  let same a b = Stdlib.compare a b = 0 in
   let genv, _ = prog in
   let sigma1 =
     TemplateToPCUIC.empty_trans_env genv.Ast0.Env.universes genv.Ast0.Env.retroknowledge
@@ -303,6 +317,156 @@ let test_safecheck_aborts ~opaque_access env evm poly reason c =
         (str "SafeCheck aborted, but not for the expected reason."
          ++ fnl () ++ str "expected a message containing: " ++ str reason
          ++ fnl () ++ str "got: " ++ str message)
+
+(* The program that [MetaRocq SafeCheck] checks for [c], without checking it:
+   [MetaRocq SafeCheck Bodyless], [MetaRocq SafeCheck Program] and the test
+   commands below read it. *)
+let safecheck_quotation ~opaque_access env evm poly c =
+  let env = safecheck_env env evm poly in
+  quote_safecheck_program ~opaque_access env evm (EConstr.to_constr evm c)
+
+(* [MetaRocq SafeCheck Bodyless c]: the constants with no body of the program
+   that SafeCheck checks for [c], printed as Rocq prints the value of an
+   [Eval] of a [list ident] ([     = [...]%list] then [     : list ident]),
+   the form that grading-tools' [axioms.closure_reading] reads.  It runs no
+   checker.  A quotation that fails raises its error, so the command fails
+   and prints no list. *)
+let print_bodyless ~opaque_access env evm poly c =
+  let names = Program_record.bodyless_constants (safecheck_quotation ~opaque_access env evm poly c) in
+  Feedback.msg_notice
+    (str "     = ["
+     ++ prlist_with_sep (fun () -> str "; ") (fun name -> str "\"" ++ str name ++ str "\"%bs") names
+     ++ str "]%list" ++ fnl () ++ str "     : list ident")
+
+(* [MetaRocq SafeCheck Program "<path>" c]: writes the program file of the
+   program that SafeCheck checks for [c] to [path]
+   ([Program_record.write_program]).  It runs no checker.  A failed write
+   raises the command's error, and removes the file only where this command
+   opened it: a failed open deletes nothing. *)
+let write_program_file ~opaque_access env evm poly path c =
+  let prog = safecheck_quotation ~opaque_access env evm poly c in
+  let failed message =
+    CErrors.user_err (str "SafeCheck could not write the program file: " ++ str message)
+  in
+  match open_out_bin path with
+  | exception Sys_error message -> failed message
+  | channel ->
+    match
+      Fun.protect ~finally:(fun () -> close_out_noerr channel) (fun () ->
+        Program_record.write_program (output_string channel) prog;
+        flush channel)
+    with
+    | () -> Feedback.msg_info (str "Program file written: " ++ str path ++ str ".")
+    | exception Sys_error message ->
+      (try Sys.remove path with Sys_error _ -> ());
+      failed message
+
+(* [MetaRocq Test SafeCheck Renamings "<lines>" c]: assert each expected
+   [|]-separated line of the implementation view's trace.  The current
+   library prefix is stripped from the printed names, including copy suffixes,
+   so the same assertions apply in a compiled file and in [rocq repl].
+   A stopped quotation's error is included in the trace. *)
+let test_renamings ~opaque_access env evm poly expected c =
+  let lines = ref [] in
+  let stop =
+    Fun.protect ~finally:(fun () -> Quoter.View.trace := None) (fun () ->
+      Quoter.View.trace := Some (fun line -> lines := line :: !lines);
+      match safecheck_quotation ~opaque_access env evm poly c with
+      | _ -> []
+      | exception e when CErrors.noncritical e -> [str "the quotation stops: " ++ CErrors.print e])
+  in
+  Program_record.test_renamings (Names.DirPath.to_string (Lib.library_dp ()) ^ ".") expected
+    (List.rev_append !lines stop)
+
+(* A quoted universe level and a quoted universe constraint, as text. *)
+let pr_quoted_level = function
+  | Universes0.Level.Coq_lzero -> str "Set"
+  | Universes0.Level.Coq_level s -> pr_string s
+  | Universes0.Level.Coq_lvar _ -> str "<bound level>"
+
+(* Every constraint of a quoted program comes from [Ast_quoter]'s
+   [quote_univ_constraint], which gives [Eq], [Le Z0] (from [Le]) and
+   [Le (Zpos xH)] (from [Lt]). *)
+let pr_quoted_constraint ((l1, kind), l2) =
+  let relation =
+    match kind with
+    | Universes0.ConstraintType.Eq -> str " = "
+    | Universes0.ConstraintType.Le BinNums.Z0 -> str " <= "
+    | Universes0.ConstraintType.Le (BinNums.Zpos BinNums.Coq_xH) -> str " < "
+    | Universes0.ConstraintType.Le _ -> str " <= (with an offset) "
+  in
+  pr_quoted_level l1 ++ relation ++ pr_quoted_level l2
+
+(* [MetaRocq Test SafeCheck Universe Equal "<u>" "<v>" c]: the universe
+   constraints of the program that SafeCheck checks for [c] hold [u = v], for
+   the global universes named [u] and [v]: a constraint [u = v] (or [v = u]),
+   or [u <= v] and [v <= u].  It prints the constraints it found; otherwise it
+   fails and prints the program's constraints on either level. *)
+let test_universe_equal ~opaque_access env evm poly u v c =
+  let level name =
+    Ast_quoter.quote_univ_level
+      (Univ.Level.make (Nametab.locate_universe (Libnames.qualid_of_string name)))
+  in
+  let qu = level u and qv = level v in
+  let (genv, _) = safecheck_quotation ~opaque_access env evm poly c in
+  let _, constraints = genv.Ast0.Env.universes in
+  let constraints = Universes0.ConstraintSet.elements constraints in
+  let between ((l1, _), l2) = (same l1 qu && same l2 qv) || (same l1 qv && same l2 qu) in
+  let on_either ((l1, _), l2) = same l1 qu || same l2 qu || same l1 qv || same l2 qv in
+  let found = List.filter between constraints in
+  let holds kind from target =
+    List.exists
+      (fun ((l1, k), l2) -> same l1 from && same l2 target && same k kind) found
+  in
+  let le = Universes0.ConstraintType.Le BinNums.Z0 in
+  let equal =
+    holds Universes0.ConstraintType.Eq qu qv || holds Universes0.ConstraintType.Eq qv qu
+    || (holds le qu qv && holds le qv qu)
+  in
+  let lines cs = prlist_with_sep fnl pr_quoted_constraint cs in
+  let names =
+    str u ++ str " is " ++ pr_quoted_level qu ++ str ", " ++ str v ++ str " is " ++ pr_quoted_level qv
+  in
+  if equal then
+    Feedback.msg_info
+      (str "Universe equality test passed (" ++ names ++ str "): the program's constraints hold"
+       ++ fnl () ++ lines found)
+  else
+    CErrors.user_err
+      (str "The program's universe constraints do not hold the equality of " ++ names
+       ++ str "; its constraints on them:" ++ fnl () ++ lines (List.filter on_either constraints))
+
+(* [MetaRocq Test Quoter Implementation Error "<module>" c]: the reader of the
+   implementation of [module] finds no field, once, then SafeCheck's quotation
+   of [c] runs.  It passes when the quotation fails with the quoter's row-14
+   error (the implementation does not give a field that the signature states)
+   or its row-E14 error (a declaration in neither the environment nor an
+   implementation), naming a field of [module]. *)
+let test_implementation_error ~opaque_access env evm poly module_name c =
+  Quoter.Implementation.reader_failure := Some module_name;
+  let failure =
+    Fun.protect ~finally:(fun () -> Quoter.Implementation.reader_failure := None)
+      (fun () ->
+         match safecheck_quotation ~opaque_access env evm poly c with
+         | _ -> None
+         | exception e when CErrors.noncritical e -> Some (Pp.string_of_ppcmds (CErrors.print e)))
+  in
+  let names_field prefix message =
+    string_contains ~where:message ~what:(prefix ^ module_name ^ ".")
+  in
+  match failure with
+  | None ->
+    CErrors.user_err
+      (str "The quotation succeeded; expected the quoter's implementation error naming a field of "
+       ++ str module_name ++ str ".")
+  | Some message
+    when names_field Quoter.Implementation.unreadable_prefix message
+      || names_field Quoter.Implementation.absent_prefix message ->
+    Feedback.msg_info (str "Quoter implementation error test passed: " ++ str message)
+  | Some message ->
+    CErrors.user_err
+      (str "The quotation failed, but not with the quoter's implementation error naming a field of "
+       ++ str module_name ++ str ":" ++ fnl () ++ str message)
 
 (* A polymorphic declaration whose body is
    [fun (X : Type@{max(Set+1, u)}) => (X : Type@{u})], with a real kernel
@@ -597,6 +761,63 @@ VERNAC COMMAND EXTEND MetaRocqSafeCheck CLASSIFIED AS QUERY STATE opaque_access
     let evm = Evd.from_env env in
     let c = Constrintern.interp_constr env evm c in
     check env evm poly c
+  }
+END
+
+VERNAC COMMAND EXTEND MetaRocqSafeCheckBodyless CLASSIFIED AS QUERY STATE opaque_access
+| #[ poly = polymorphic ] [ "MetaRocq" "SafeCheck" "Bodyless" constr(c) ] -> {
+    let env = Global.env () in
+    let evm = Evd.from_env env in
+    let c, _ = Constrintern.interp_constr env evm c in
+    print_bodyless env evm poly c
+  }
+| #[ poly = polymorphic ] [ "MetaRocq" "SafeCheck" "Program" string(path) constr(c) ] -> {
+    let env = Global.env () in
+    let evm = Evd.from_env env in
+    let c, _ = Constrintern.interp_constr env evm c in
+    write_program_file env evm poly path c
+  }
+END
+
+VERNAC COMMAND EXTEND MetaRocqTestSafeCheckProgram CLASSIFIED AS QUERY STATE opaque_access
+| #[ poly = polymorphic ] [ "MetaRocq" "Test" "SafeCheck" "Program" constr(c) ] -> {
+    let env = Global.env () in
+    let evm = Evd.from_env env in
+    let c, _ = Constrintern.interp_constr env evm c in
+    fun ~opaque_access -> Program_record.test_program (safecheck_quotation ~opaque_access env evm poly c)
+  }
+| #[ poly = polymorphic ] [ "MetaRocq" "Test" "SafeCheck" "Bodyless" string(names) constr(c) ] -> {
+    let env = Global.env () in
+    let evm = Evd.from_env env in
+    let c, _ = Constrintern.interp_constr env evm c in
+    fun ~opaque_access -> Program_record.test_bodyless (safecheck_quotation ~opaque_access env evm poly c) names
+  }
+| #[ poly = polymorphic ] [ "MetaRocq" "Test" "SafeCheck" "Declares" string(present) string(absent) constr(c) ] -> {
+    let env = Global.env () in
+    let evm = Evd.from_env env in
+    let c, _ = Constrintern.interp_constr env evm c in
+    fun ~opaque_access -> Program_record.test_declares (safecheck_quotation ~opaque_access env evm poly c) present absent
+  }
+| #[ poly = polymorphic ] [ "MetaRocq" "Test" "SafeCheck" "Renamings" string(expected) constr(c) ] -> {
+    let env = Global.env () in
+    let evm = Evd.from_env env in
+    let c, _ = Constrintern.interp_constr env evm c in
+    test_renamings env evm poly expected c
+  }
+| #[ poly = polymorphic ] [ "MetaRocq" "Test" "SafeCheck" "Universe" "Equal" string(u) string(v) constr(c) ] -> {
+    let env = Global.env () in
+    let evm = Evd.from_env env in
+    let c, _ = Constrintern.interp_constr env evm c in
+    test_universe_equal env evm poly u v c
+  }
+END
+
+VERNAC COMMAND EXTEND MetaRocqTestQuoterImplementationError CLASSIFIED AS QUERY STATE opaque_access
+| #[ poly = polymorphic ] [ "MetaRocq" "Test" "Quoter" "Implementation" "Error" string(module_name) constr(c) ] -> {
+    let env = Global.env () in
+    let evm = Evd.from_env env in
+    let c, _ = Constrintern.interp_constr env evm c in
+    test_implementation_error env evm poly module_name c
   }
 END
 
