@@ -1,0 +1,11 @@
+bet2430-program 1
+root	MetaRocq.TestSuite.safechecker_program_print_sealed.Row17ProgramPrint.client	F:MetaRocq.TestSuite.safechecker_program_print_sealed/D:Row17ProgramPrint#client
+decl	F:MetaRocq.TestSuite.safechecker_program_print_sealed/D:Row17ProgramPrint#client	MetaRocq.TestSuite.safechecker_program_print_sealed.Row17ProgramPrint.client	body	MetaRocq.TestSuite.safechecker_program_print_sealed
+decl	F:MetaRocq.TestSuite.safechecker_program_print_sealed/D:Row17ProgramPrint/D:M#ax	MetaRocq.TestSuite.safechecker_program_print_sealed.Row17ProgramPrint.M.ax	body	MetaRocq.TestSuite.safechecker_program_print_sealed
+decl	F:MetaRocq.TestSuite.safechecker_program_print_sealed/D:Row17ProgramPrint/D:M#g	MetaRocq.TestSuite.safechecker_program_print_sealed.Row17ProgramPrint.M.g	body	MetaRocq.TestSuite.safechecker_program_print_sealed
+decl	F:MetaRocq.TestSuite.safechecker_program_print_sealed/D:Row17ProgramPrint/D:N#ax	MetaRocq.TestSuite.safechecker_program_print_sealed.Row17ProgramPrint.N.ax	nobody	MetaRocq.TestSuite.safechecker_program_print_sealed
+decl	F:MetaRocq.TestSuite.safechecker_program_print_sealed/D:Row17ProgramPrint/D:N#h	MetaRocq.TestSuite.safechecker_program_print_sealed.Row17ProgramPrint.N.h	body	MetaRocq.TestSuite.safechecker_program_print_sealed
+decl	F:MetaRocq.TestSuite.safechecker_program_print_sealed/D:Row17ProgramPrint/D:M#t	MetaRocq.TestSuite.safechecker_program_print_sealed.Row17ProgramPrint.M.t	body	MetaRocq.TestSuite.safechecker_program_print_sealed
+decl	F:Corelib.Init.Nat#add	Corelib.Init.Nat.add	body	Corelib.Init.Nat
+decl	F:Corelib.Init.Datatypes#nat	Corelib.Init.Datatypes.nat	body	Corelib.Init.Datatypes
+end	8

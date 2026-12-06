@@ -3,10 +3,11 @@
    against their signatures via [<label>@sig] check declarations, and keeps the
    signature's inductive where a signature states one.
 
-   Covers rows 1-23 of the rule table of dispatch://BET-2429's spec, except
+   Covers rows 1-26 of the rule table of dispatch://BET-2429's spec, except
    rows 6, 16 and 21, whose modules only Rocq 9.2+rc2's subtyping bug accepts
-   (they live in [test-suite/rocq22387/]); and rows E1-E24.  The [rowShapes:]
-   markers name the plan's cases.
+   (they live in [test-suite/rocq22387/]), and row 24, which loads Stdlib's
+   Reals ([safechecker_row24.v]); and rows E1-E24.  A [rowShapes:] marker
+   names a case by its row of that table.
 
    Ordering rule:
    - The three row-15 cases ([row15-guard], [row15-positivity], [row15-universes])
@@ -850,6 +851,26 @@ End Row10Twin.
 (* expect: Unguarded fixpoint *)
 Fail MetaRocq SafeCheck Row10Twin.M.bad.
 
+(* row10-functor-alias: an alias of a sealed functor, [Module G := F], is a
+   sealed functor too; [G A]'s fields are [F]'s implementation *)
+Module Row10FunctorAliasTwin.
+  Module Type S. Parameter a : nat. End S.
+  Module Type T. Parameter bad : False. End T.
+
+  Module F (X : S) : T.
+    #[bypass_check(guard)]
+    Fixpoint loop (n : nat) : False := loop n.
+    Definition bad : False := loop X.a.
+  End F.
+
+  Module G := F.
+  Module A. Definition a : nat := 0. End A.
+  Module M := G A.
+End Row10FunctorAliasTwin.
+
+(* expect: Unguarded fixpoint *)
+Fail MetaRocq SafeCheck Row10FunctorAliasTwin.M.bad.
+
 (** * Row 11 — [Qed] inside a sealed implementation (local and from library) *)
 
 Module Row11.
@@ -1242,6 +1263,283 @@ MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row17InnerInclude.P.Inner.t,MetaRocq.TestSuite.safechecker_implementation.Row17InnerInclude.P.f,MetaRocq.TestSuite.safechecker_implementation.Row17InnerInclude.P.f@sig"
   "MetaRocq.TestSuite.safechecker_implementation.Row17Src.t"
   Row17InnerInclude.client.
+
+(** * Row 17 by the user name a reference carries — a reference whose user
+      name is a block that a sealed module's signature states, and whose
+      canonical name is another block, stands for the stated block wherever
+      it is; a sealed module nested in another, or reached through an alias,
+      gives its own block *)
+
+(* row17-sealed-alias: [Module Inner := S] inside [Module P : PT], with [S]
+   sealed; an alias is no sealing point, and [P.f]'s type names [S.t] under
+   the user name [P.Inner.t] *)
+Module Row17SealedAlias.
+  Module Type IT.
+    Inductive t : Set := c : nat -> t.
+  End IT.
+  Module S : IT := Row17Src.
+  Module Type PT.
+    Declare Module Inner : IT.
+    Parameter f : Inner.t -> nat.
+  End PT.
+  Module P : PT.
+    Module Inner := S.
+    Definition f (x : Inner.t) : nat := match x with Inner.c n => n end.
+  End P.
+  Definition client : nat := P.f (P.Inner.c 9).
+End Row17SealedAlias.
+
+MetaRocq SafeCheck Row17SealedAlias.client.
+MetaRocq Test SafeCheck Bodyless "" Row17SealedAlias.client.
+MetaRocq Test SafeCheck Program Row17SealedAlias.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17SealedAlias.P.Inner.t,MetaRocq.TestSuite.safechecker_implementation.Row17SealedAlias.P.f,MetaRocq.TestSuite.safechecker_implementation.Row17SealedAlias.P.f@sig"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17SealedAlias.S.t,MetaRocq.TestSuite.safechecker_implementation.Row17Src.t"
+  Row17SealedAlias.client.
+
+(* row17-sealed-alias-functor: the same with [Module Inner := Q], where
+   [Q := F Row17Src] applies a sealed functor *)
+Module Row17SealedAliasFunctor.
+  Module Type IT.
+    Inductive t : Set := c : nat -> t.
+  End IT.
+  Module F (X : IT) : IT.
+    Include X.
+  End F.
+  Module Q := F Row17Src.
+  Module Type PT.
+    Declare Module Inner : IT.
+    Parameter f : Inner.t -> nat.
+  End PT.
+  Module P : PT.
+    Module Inner := Q.
+    Definition f (x : Inner.t) : nat := match x with Inner.c n => n end.
+  End P.
+  Definition client : nat := P.f (P.Inner.c 13).
+End Row17SealedAliasFunctor.
+
+MetaRocq SafeCheck Row17SealedAliasFunctor.client.
+MetaRocq Test SafeCheck Bodyless "" Row17SealedAliasFunctor.client.
+MetaRocq Test SafeCheck Program Row17SealedAliasFunctor.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17SealedAliasFunctor.P.Inner.t,MetaRocq.TestSuite.safechecker_implementation.Row17SealedAliasFunctor.P.f,MetaRocq.TestSuite.safechecker_implementation.Row17SealedAliasFunctor.P.f@sig"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17SealedAliasFunctor.Q.t,MetaRocq.TestSuite.safechecker_implementation.Row17Src.t"
+  Row17SealedAliasFunctor.client.
+
+(* row17-nested: a sealed module inside the sealed module that includes it.
+   [M.f := M.Q.f] names the hidden block [M.Q.t] under the user name [M.t],
+   and [M.Q.f] names [Row17Src.t] under the user name [M.Q.t]; region [M]
+   copies [M.Q.f] from its form in region [M.Q] *)
+Module Row17Nested.
+  Module M : Row17Sig.
+    Module Q : Row17Sig := Row17Src.
+    Include Q.
+  End M.
+  Definition client : nat := M.f (M.c 11).
+End Row17Nested.
+
+MetaRocq SafeCheck Row17Nested.client.
+MetaRocq Test SafeCheck Bodyless "" Row17Nested.client.
+MetaRocq Test SafeCheck Program Row17Nested.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Nested.M.t,MetaRocq.TestSuite.safechecker_implementation.Row17Nested.M.f,MetaRocq.TestSuite.safechecker_implementation.Row17Nested.M.f@sig,MetaRocq.TestSuite.safechecker_implementation.Row17Nested.M.Q.f@MetaRocq.TestSuite.safechecker_implementation.Row17Nested.M"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Nested.M.Q.t,MetaRocq.TestSuite.safechecker_implementation.Row17Src.t"
+  Row17Nested.client.
+
+(* row17-nested-functor: the same inside a sealed functor's body, with
+   [Module Q := G X] for a sealed [G] *)
+Module Row17NestedFunctor.
+  Module G (Y : Row17Sig) : Row17Sig.
+    Include Y.
+  End G.
+  Module F (X : Row17Sig) : Row17Sig.
+    Module Q := G X.
+    Include Q.
+  End F.
+  Module M := F Row17Src.
+  Definition client : nat := M.f (M.c 12).
+End Row17NestedFunctor.
+
+MetaRocq SafeCheck Row17NestedFunctor.client.
+MetaRocq Test SafeCheck Bodyless "" Row17NestedFunctor.client.
+MetaRocq Test SafeCheck Program Row17NestedFunctor.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17NestedFunctor.M.t,MetaRocq.TestSuite.safechecker_implementation.Row17NestedFunctor.M.f,MetaRocq.TestSuite.safechecker_implementation.Row17NestedFunctor.M.f@sig,MetaRocq.TestSuite.safechecker_implementation.Row17NestedFunctor.M.Q.f@MetaRocq.TestSuite.safechecker_implementation.Row17NestedFunctor.M"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17NestedFunctor.M.Q.t,MetaRocq.TestSuite.safechecker_implementation.Row17Src.t"
+  Row17NestedFunctor.client.
+
+(* row17-two-targets: [M] and its submodule [M.Inner] both include
+   [Row17Src]; each reference carries the user name of its own target, [M.t]
+   or [M.Inner.t] *)
+Module Row17TwoTargets.
+  Module Type IT.
+    Inductive t : Set := c : nat -> t.
+    Parameter h : t -> nat.
+  End IT.
+  Module Type PT.
+    Inductive t : Set := c : nat -> t.
+    Parameter f : t -> nat.
+    Declare Module Inner : IT.
+  End PT.
+  Module M : PT.
+    Include Row17Src.
+    Module Inner.
+      Include Row17Src.
+      Definition h (x : t) : nat := 0.
+    End Inner.
+  End M.
+  Definition client : nat := M.f (M.c 1) + M.Inner.h (M.Inner.c 2).
+End Row17TwoTargets.
+
+MetaRocq SafeCheck Row17TwoTargets.client.
+MetaRocq Test SafeCheck Bodyless "" Row17TwoTargets.client.
+MetaRocq Test SafeCheck Program Row17TwoTargets.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17TwoTargets.M.t,MetaRocq.TestSuite.safechecker_implementation.Row17TwoTargets.M.f,MetaRocq.TestSuite.safechecker_implementation.Row17TwoTargets.M.f@sig,MetaRocq.TestSuite.safechecker_implementation.Row17TwoTargets.M.Inner.t,MetaRocq.TestSuite.safechecker_implementation.Row17TwoTargets.M.Inner.h,MetaRocq.TestSuite.safechecker_implementation.Row17TwoTargets.M.Inner.h@sig"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Src.t"
+  Row17TwoTargets.client.
+
+(* row17-own-path: [P]'s signature names [Row17Src.t] by its own path, and
+   [P.Inner] includes [Row17Src]; [client] reaches [P.g] only, so no
+   renaming is recorded *)
+Module Row17OwnPath.
+  Module Type IT.
+    Inductive t : Set := c : nat -> t.
+    Parameter h : t -> nat.
+  End IT.
+  Module Type PT.
+    Declare Module Inner : IT.
+    Parameter g : Row17Src.t -> nat.
+  End PT.
+  Module P : PT.
+    Module Inner.
+      Include Row17Src.
+      Definition h (x : t) : nat := 0.
+    End Inner.
+    Definition g (x : Row17Src.t) : nat := 0.
+  End P.
+  Definition client : nat := P.g (Row17Src.c 2).
+  Definition client_both : nat := P.g (Row17Src.c 2) + P.Inner.h (P.Inner.c 3).
+End Row17OwnPath.
+
+MetaRocq SafeCheck Row17OwnPath.client.
+MetaRocq Test SafeCheck Bodyless "" Row17OwnPath.client.
+MetaRocq Test SafeCheck Program Row17OwnPath.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Src.t,MetaRocq.TestSuite.safechecker_implementation.Row17OwnPath.P.g,MetaRocq.TestSuite.safechecker_implementation.Row17OwnPath.P.g@sig"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17OwnPath.P.Inner.t"
+  Row17OwnPath.client.
+
+(** * Row 25 — a region renames every reference by [N.t]'s own path in its
+      constants: a constant of the region whose signature names [N.t] by its
+      own path gets the region's target, and its check declaration refuses
+      (a recorded limit, like row 18) *)
+
+(* row25-own-path: [client_both] also reaches [P.Inner.h], so region [P]
+   renames [Row17Src.t] to [P.Inner.t], [P.g]'s type included; the check
+   declaration [P.g@sig] then refuses, since [P.g]'s signature names
+   [Row17Src.t]. *)
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17OwnPath.P.Inner.t,MetaRocq.TestSuite.safechecker_implementation.Row17OwnPath.P.g,MetaRocq.TestSuite.safechecker_implementation.Row17OwnPath.P.g@sig"
+  ""
+  Row17OwnPath.client_both.
+(* expect: not convertible *)
+(* expect: while checking Top.Row17OwnPath.P.g@sig *)
+Fail MetaRocq SafeCheck Row17OwnPath.client_both.
+
+(** * Row 26 — two submodules of one region that each include [N]: the
+      region renames [N.t] to its first target, and its copy of a constant
+      outside it that names [N.t] is made for that target; where the copy
+      reaches a declaration of the other submodule, the quoter stops (a
+      recorded limit; SafeCheck fails closed by that rule) *)
+
+(* row26-two-includes-copy: [P.Inner1] and [P.Inner2] each include [N] and
+   reach [use] (outside [P], naming [N.t]) through region [P]'s one copy of
+   it.  [MetaRocq Test SafeCheck Renamings] shows region [P]'s two targets
+   for [N.t], the copy, and both submodules' [h] reaching it; the quoter
+   then refuses to give the copy made for one target to the other. *)
+Module Row26.
+  Module N.
+    Inductive t : Set := c : nat -> t.
+    Definition f (x : t) : nat := match x with c n => n end.
+  End N.
+  Definition use (x : N.t) : nat := N.f x.
+  Module Type IT.
+    Inductive t : Set := c : nat -> t.
+    Parameter h : t -> nat.
+  End IT.
+  Module Type PT.
+    Declare Module Inner1 : IT.
+    Declare Module Inner2 : IT.
+  End PT.
+  Module P : PT.
+    Module Inner1.
+      Include N.
+      Definition h (x : t) : nat := use x.
+    End Inner1.
+    Module Inner2.
+      Include N.
+      Definition h (x : t) : nat := use x.
+    End Inner2.
+  End P.
+  Definition client : nat := P.Inner1.h (P.Inner1.c 1) + P.Inner2.h (P.Inner2.c 2).
+End Row26.
+
+MetaRocq Test SafeCheck Renamings Row26.client.
+(* expect: SafeCheck's quoter would reuse the copy of Top.Row26.use *)
+(* expect: made for Top.Row26.P.Inner2.t *)
+(* expect: for Top.Row26.P.Inner1.t. *)
+Fail MetaRocq SafeCheck Row26.client.
+
+(* row17-alias-unsealed: [Module Alias := Row17Src] outside any sealing
+   keeps [Row17Src.t] for its clients ([Alias.c] is user [Alias.t],
+   canonical [Row17Src.t]); only [M]'s implementation names [M.t] *)
+Module Row17AliasUnsealed.
+  Module Alias := Row17Src.
+  Module M : Row17Sig.
+    Include Row17Src.
+  End M.
+  Definition client : nat := Alias.f (Alias.c 3) + M.f (M.c 3).
+End Row17AliasUnsealed.
+
+MetaRocq SafeCheck Row17AliasUnsealed.client.
+MetaRocq Test SafeCheck Bodyless "" Row17AliasUnsealed.client.
+MetaRocq Test SafeCheck Program Row17AliasUnsealed.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Src.t,MetaRocq.TestSuite.safechecker_implementation.Row17Src.f,MetaRocq.TestSuite.safechecker_implementation.Row17AliasUnsealed.M.t,MetaRocq.TestSuite.safechecker_implementation.Row17AliasUnsealed.M.f,MetaRocq.TestSuite.safechecker_implementation.Row17AliasUnsealed.M.f@sig"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Src.f@MetaRocq.TestSuite.safechecker_implementation.Row17AliasUnsealed.M"
+  Row17AliasUnsealed.client.
+
+(* row17-with-module: [Module M : T with Module X := N] states [M.X] as
+   [N], so a client outside [M] names [M.X.t] with the canonical name [N.t]
+   ([M.X.c] is user [M.X.t], canonical [N.t]): that reference keeps [N.t]
+   ([Implementation.stated_block]), and no block [M.X.t] is in the program *)
+Module Row17WithModule.
+  Module Type XT.
+    Inductive t : Set := c : nat -> t.
+    Parameter f : t -> nat.
+  End XT.
+  Module N.
+    Inductive t : Set := c : nat -> t.
+    Definition f (x : t) : nat := match x with c n => n end.
+  End N.
+  Module Type T.
+    Declare Module X : XT.
+  End T.
+  Module M : T with Module X := N.
+    Module X := N.
+  End M.
+  Definition client : nat := M.X.f (M.X.c 4).
+End Row17WithModule.
+
+MetaRocq SafeCheck Row17WithModule.client.
+MetaRocq Test SafeCheck Bodyless "" Row17WithModule.client.
+MetaRocq Test SafeCheck Program Row17WithModule.client.
+MetaRocq Test SafeCheck Renamings Row17WithModule.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17WithModule.N.t"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17WithModule.M.X.t"
+  Row17WithModule.client.
 
 (* row17-axiom: a renamed copy of an axiom has no body; [MetaRocq SafeCheck
    Bodyless] lists it under the axiom's own name *)

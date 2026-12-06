@@ -325,57 +325,6 @@ let safecheck_quotation ~opaque_access env evm poly c =
   let env = safecheck_env env evm poly in
   quote_safecheck_program ~opaque_access env evm (EConstr.to_constr evm c)
 
-let kername_string kn = caml_string_of_bytestring (Kernames.string_of_kername kn)
-
-(* The name a declaration of the program is listed under, by
-   [MetaRocq SafeCheck Bodyless] and [MetaRocq SafeCheck Program]: its own,
-   except for the two kinds of declaration that the quoter's implementation
-   view adds under a reserved name [<label>@<suffix>]
-   ([Quoter.Implementation.reserved_name]).  [@] is no character of a Rocq
-   identifier, so no user label holds one.  A check declaration
-   ([<label>@sig]) is listed under no name: it is no declaration of the
-   user's program.  A renamed copy of [<label>] ([<label>@<region>], whose
-   region is a module path, which holds a [.], so never [sig]; a copy of a
-   copy adds [@<region>] again) is listed under its original's name, the
-   label cut at its first [@]. *)
-let listed_name ((mp, label) as kn : Kernames.kername) =
-  let text = caml_string_of_bytestring label in
-  match String.index_opt text '@' with
-  | None -> Some kn
-  | Some _ when CString.is_suffix "@sig" text -> None
-  | Some cut -> Some (mp, bytestring_of_caml_string (String.sub text 0 cut))
-
-(* Each declaration of the program under its listed name ([listed_name]) and
-   that name printed, once, at its first appearance in the program's order. *)
-let listed_declarations ((genv, _) : Ast0.Env.program) =
-  let _, listed =
-    List.fold_left
-      (fun (seen, listed) (kn, decl) ->
-         match listed_name kn with
-         | None -> seen, listed
-         | Some kn ->
-           let name = kername_string kn in
-           if CString.Set.mem name seen then seen, listed
-           else CString.Set.add name seen, (kn, name, decl) :: listed)
-      (CString.Set.empty, []) genv.Ast0.Env.declarations
-  in
-  List.rev listed
-
-let has_body = function
-  | Ast0.Env.ConstantDecl { Ast0.Env.cst_body = None; _ } -> false
-  | Ast0.Env.ConstantDecl { Ast0.Env.cst_body = Some _; _ } | Ast0.Env.InductiveDecl _ -> true
-
-(* The listed name of each constant of the program with no body, in the
-   program's order. *)
-let bodyless_constants prog =
-  List.filter_map (fun (_, name, decl) -> if has_body decl then None else Some name)
-    (listed_declarations prog)
-
-(* The [string_of_kername] of each declaration of the program, reserved names
-   included, in the program's order. *)
-let declared_names ((genv, _) : Ast0.Env.program) =
-  List.map (fun (kn, _) -> kername_string kn) genv.Ast0.Env.declarations
-
 (* [MetaRocq SafeCheck Bodyless c]: the constants with no body of the program
    that SafeCheck checks for [c], printed as Rocq prints the value of an
    [Eval] of a [list ident] ([     = [...]%list] then [     : list ident]),
@@ -383,98 +332,34 @@ let declared_names ((genv, _) : Ast0.Env.program) =
    checker.  A quotation that fails raises its error, so the command fails
    and prints no list. *)
 let print_bodyless ~opaque_access env evm poly c =
-  let names = bodyless_constants (safecheck_quotation ~opaque_access env evm poly c) in
+  let names = Program_record.bodyless_constants (safecheck_quotation ~opaque_access env evm poly c) in
   Feedback.msg_notice
     (str "     = ["
      ++ prlist_with_sep (fun () -> str "; ") (fun name -> str "\"" ++ str name ++ str "\"%bs") names
      ++ str "]%list" ++ fnl () ++ str "     : list ident")
 
-(* The program file of SafeCheck's program, written by [out] in the format of
-   BET-2430's program record, byte for byte as its patch of this file writes
-   it (theorem-labs/grading-tools,
-   scripts/safecheck_join/patches/metarocq-66799c56-program-record.patch,
-   sha256 d902f1a816a3fb2d11df34688a14debcd4388fb114f34945b6de1ca0b9ac0d54),
-   whose code this is: the header line, the root, one [decl] line per
-   declaration in the program's order (structured name, printed name, body
-   flag, library), then [end] and the number of [decl] lines.  It differs from
-   the patch in one way: each declaration is listed as [listed_declarations]
-   lists it, so no check declaration is written, a renamed copy is written
-   under its original's name, and no name holds an [@] or comes twice. *)
-let program_dirpath dp =
-  String.concat "." (List.rev_map caml_string_of_bytestring dp)
-
-let rec write_program_modpath out = function
-  | Kernames.MPfile dp ->
-    let library = program_dirpath dp in
-    out "F:";
-    out library;
-    library
-  | Kernames.MPbound (dp, id, n) ->
-    let library = program_dirpath dp in
-    out "B:";
-    out library;
-    out ":";
-    out (caml_string_of_bytestring id);
-    out ":";
-    out (string_of_int (Caml_nat.caml_int_of_nat n));
-    library
-  | Kernames.MPdot (mp, id) ->
-    let library = write_program_modpath out mp in
-    out "/D:";
-    out (caml_string_of_bytestring id);
-    library
-
-let write_program_kername out (mp, label) =
-  let library = write_program_modpath out mp in
-  out "#";
-  out (caml_string_of_bytestring label);
-  library
-
-let write_program out ((_, term) as prog : Ast0.Env.program) =
-  out "bet2430-program 1\n";
-  (match term with
-   | Ast0.Coq_tConst (kn, _) ->
-     out "root\t";
-     out (kername_string kn);
-     out "\t";
-     ignore (write_program_kername out kn);
-     out "\n"
-   | _ -> out "root\t-\n");
-  let count =
-    List.fold_left
-      (fun count (kn, name, decl) ->
-         out "decl\t";
-         let library = write_program_kername out kn in
-         out "\t";
-         out name;
-         out "\t";
-         out (if has_body decl then "body" else "nobody");
-         out "\t";
-         out library;
-         out "\n";
-         count + 1)
-      0 (listed_declarations prog)
-  in
-  out "end\t";
-  out (string_of_int count);
-  out "\n"
-
 (* [MetaRocq SafeCheck Program "<path>" c]: writes the program file of the
-   program that SafeCheck checks for [c] to [path] ([write_program]).  It runs
-   no checker.  A failed write removes the file and raises the command's
-   error. *)
+   program that SafeCheck checks for [c] to [path]
+   ([Program_record.write_program]).  It runs no checker.  A failed write
+   raises the command's error, and removes the file only where this command
+   opened it: a failed open deletes nothing. *)
 let write_program_file ~opaque_access env evm poly path c =
   let prog = safecheck_quotation ~opaque_access env evm poly c in
-  match
-    let channel = open_out_bin path in
-    Fun.protect ~finally:(fun () -> close_out_noerr channel) (fun () ->
-      write_program (output_string channel) prog;
-      flush channel)
-  with
-  | () -> Feedback.msg_info (str "Program file written: " ++ str path ++ str ".")
-  | exception Sys_error message ->
-    (try Sys.remove path with Sys_error _ -> ());
+  let failed message =
     CErrors.user_err (str "SafeCheck could not write the program file: " ++ str message)
+  in
+  match open_out_bin path with
+  | exception Sys_error message -> failed message
+  | channel ->
+    match
+      Fun.protect ~finally:(fun () -> close_out_noerr channel) (fun () ->
+        Program_record.write_program (output_string channel) prog;
+        flush channel)
+    with
+    | () -> Feedback.msg_info (str "Program file written: " ++ str path ++ str ".")
+    | exception Sys_error message ->
+      (try Sys.remove path with Sys_error _ -> ());
+      failed message
 
 (* The names of a comma-separated list; the empty string is the empty list. *)
 let split_names names =
@@ -490,13 +375,13 @@ let pr_names names = str "[" ++ prlist_with_sep (fun () -> str ", ") str names +
 let test_program ~opaque_access env evm poly c =
   let prog = safecheck_quotation ~opaque_access env evm poly c in
   let buffer = Buffer.create 4096 in
-  write_program (Buffer.add_string buffer) prog;
+  Program_record.write_program (Buffer.add_string buffer) prog;
   let fields = List.map (String.split_on_char '\t') (String.split_on_char '\n' (Buffer.contents buffer)) in
   let root = List.concat_map (function "root" :: name :: _ :: _ -> [name] | _ -> []) fields in
   let decls = List.concat_map (function ["decl"; _; name; flag; _] -> [name, flag] | _ -> []) fields in
   let names = root @ List.map fst decls in
   let nobody = List.filter_map (fun (name, flag) -> if String.equal flag "nobody" then Some name else None) decls in
-  let bodyless = bodyless_constants prog in
+  let bodyless = Program_record.bodyless_constants prog in
   let with_at = List.filter (fun name -> String.contains name '@') names in
   let _, twice =
     List.fold_left
@@ -520,7 +405,7 @@ let test_program ~opaque_access env evm poly c =
 (* [MetaRocq Test SafeCheck Bodyless "<names>" c]: the program's constants
    with no body are exactly [names]. *)
 let test_bodyless ~opaque_access env evm poly expected c =
-  let actual = bodyless_constants (safecheck_quotation ~opaque_access env evm poly c) in
+  let actual = Program_record.bodyless_constants (safecheck_quotation ~opaque_access env evm poly c) in
   let expected = split_names expected in
   let missing = CList.subtract String.equal expected actual in
   let unexpected = CList.subtract String.equal actual expected in
@@ -535,7 +420,7 @@ let test_bodyless ~opaque_access env evm poly expected c =
 (* [MetaRocq Test SafeCheck Declares "<present>" "<absent>" c]: the program
    declares each name of [present] and none of [absent]. *)
 let test_declares ~opaque_access env evm poly present absent c =
-  let declared = declared_names (safecheck_quotation ~opaque_access env evm poly c) in
+  let declared = Program_record.declared_names (safecheck_quotation ~opaque_access env evm poly c) in
   let missing = CList.subtract String.equal (split_names present) declared in
   let forbidden = CList.intersect String.equal (split_names absent) declared in
   if CList.is_empty missing && CList.is_empty forbidden then
@@ -545,6 +430,24 @@ let test_declares ~opaque_access env evm poly present absent c =
       (str "The program's declarations are not the expected ones."
        ++ fnl () ++ str "required but not declared: " ++ pr_names missing
        ++ fnl () ++ str "declared but forbidden: " ++ pr_names forbidden)
+
+(* [MetaRocq Test SafeCheck Renamings c]: what the implementation view's
+   preparation decides for row 17 on the program of [c]
+   ([Quoter.View.trace]): the block that each reference carrying a user name
+   stands for, each region's renamings, each copy, and each declaration of a
+   region that reaches a copy.  Where the quotation stops, its error comes
+   after them; the command itself succeeds. *)
+let test_renamings ~opaque_access env evm poly c =
+  let lines = ref [] in
+  let stop =
+    Fun.protect ~finally:(fun () -> Quoter.View.trace := None) (fun () ->
+      Quoter.View.trace := Some (fun line -> lines := line :: !lines);
+      match safecheck_quotation ~opaque_access env evm poly c with
+      | _ -> []
+      | exception e when CErrors.noncritical e -> [str "the quotation stops: " ++ CErrors.print e])
+  in
+  Feedback.msg_info
+    (str "Renamings:" ++ fnl () ++ prlist_with_sep fnl (fun line -> line) (List.rev_append !lines stop))
 
 (* A quoted universe level and a quoted universe constraint, as text. *)
 let pr_quoted_level = function
@@ -965,6 +868,12 @@ VERNAC COMMAND EXTEND MetaRocqTestSafeCheckProgram CLASSIFIED AS QUERY STATE opa
     let evm = Evd.from_env env in
     let c, _ = Constrintern.interp_constr env evm c in
     test_declares env evm poly present absent c
+  }
+| #[ poly = polymorphic ] [ "MetaRocq" "Test" "SafeCheck" "Renamings" constr(c) ] -> {
+    let env = Global.env () in
+    let evm = Evd.from_env env in
+    let c, _ = Constrintern.interp_constr env evm c in
+    test_renamings env evm poly c
   }
 | #[ poly = polymorphic ] [ "MetaRocq" "Test" "SafeCheck" "Universe" "Equal" string(u) string(v) constr(c) ] -> {
     let env = Global.env () in

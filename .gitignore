@@ -296,6 +296,7 @@ test-suite/vs.ml
 test-suite/myMain.mli
 test-suite/myMain.ml
 test-suite/program_print_head.txt
+test-suite/program_print_sealed_head.txt
 test-suite/plugin-demo/Makefile.plugin
 
 

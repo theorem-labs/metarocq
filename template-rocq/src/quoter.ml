@@ -451,9 +451,11 @@ struct
     | Unreadable | Not_found | Assert_failure _ -> raise Unreadable
     | e when CErrors.noncritical e -> raise Unreadable
 
-  (* Whether [mp] is sealed or below a sealed module.  An open module (the
-     current one or one around it) is in the global environment as it is
-     written, so it is not. *)
+  (* Whether [mp] is sealed or below a sealed module: it or a module above it
+     has a signature ([own_sealed]), or it is the result of applying a sealed
+     functor ([applies_sealed_functor]).  An open module (the current one or
+     one around it) is in the global environment as it is written, so it is
+     not. *)
   let rec sealed_of st mp =
     match ModPath.Map.find_opt mp st.sealed with
     | Some sealed -> sealed
@@ -466,13 +468,39 @@ struct
           if ModPath.subpath mp st.current then false
           else
             let mb = module_in_impl st mp in
-            own_sealed mb || sealed_of st parent
-            || (match mod_expr mb with
-                | Algebraic e -> sealed_of st (head_of_expression e)
-                | Abstract | Struct _ | FullStruct -> false)
+            own_sealed mb || sealed_of st parent || applies_sealed_functor st mb
       in
       st.sealed <- ModPath.Map.add mp sealed st.sealed;
       sealed
+
+  (* Whether [mb] is the result of applying a sealed functor, [Module M := F A]
+     (or a functor so defined, [Module G (X : S) := F X]): its fields are
+     named in [M] by the functor's signature.  An alias, [Module M := N], is
+     not: its fields are [N]'s, under [N]'s canonical names, and a reference
+     through it names [N]'s blocks.  [region_of_target] and [stated_block]
+     use the same test. *)
+  and applies_sealed_functor st mb =
+    let rec application = function
+      | MENoFunctor (MEapply _) -> true
+      | MENoFunctor (MEident _ | MEwith _) -> false
+      | MEMoreFunctor e -> application e
+    in
+    match mod_expr mb with
+    | Algebraic e -> application e && sealed_or_alias st (head_of_expression e)
+    | Abstract | Struct _ | FullStruct -> false
+
+  (* Whether [mp] is sealed ([sealed_of]), or defined by a module expression
+     whose head is ([Module G := F], [Module H (X : S) := F],
+     [Module N := S]): applying [G] or [H] applies the sealed functor [F], and
+     the fields of an alias of a sealed module [S] are [S]'s. *)
+  and sealed_or_alias st mp =
+    sealed_of st mp
+    || match mp with
+       | MPdot _ ->
+         (match mod_expr (module_in_impl st mp) with
+          | Algebraic e -> sealed_or_alias st (head_of_expression e)
+          | Abstract | Struct _ | FullStruct -> false)
+       | MPfile _ | MPbound _ -> false
 
   (* The module body of [mp] as its parent's implementation holds it.  Rocq
      keeps [mod_expr] of a module that [Require] loads, on H1, H0 and H1vt
@@ -595,13 +623,13 @@ struct
     Mod_subst.join subst (Mod_subst.map_mbid mbid arg delta)
 
   (* [Modops.inline_delta_resolver] reads the argument's constants in the
-     environment it is given: a sealed or hidden argument's are its
-     implementation's. *)
+     environment it is given: those of a sealed or hidden argument, or of an
+     alias of one, are its implementation's. *)
   and inline_env st arg arg_mb delta farg =
     match mod_type arg_mb with
     | NoFunctor _
       when not (CList.is_empty (Mod_subst.inline_of_delta (Some max_int) (mod_delta farg)))
-        && sealed_of st arg ->
+        && sealed_or_alias st arg ->
       Id.Map.fold
         (fun label cb env ->
            Environ.add_constant
@@ -645,10 +673,20 @@ struct
       if p' == p && c' == c then t else Constr.mkProj (p', r, c')
     | _ -> Constr.map self t
 
-  (* [t] with each reference to the inductive block [from] (by its canonical
-     name) made one to [target]. *)
-  let rename_inductive from target =
-    let mind m = if KerName.equal (MutInd.canonical m) from then target else m in
+  (* [t] with each reference of a block [own] to itself made one to [target]:
+     a reference by [own] as its canonical name, or as its user name where
+     Rocq's resolver gives it another canonical name (read in [Q]'s
+     implementation, the block of [Module Q : T := N] names itself user
+     [Q.t], canonical [N.t]).  A user name [Q.t] names the field [t] of [Q],
+     so such a reference is to the block itself, whatever canonical name the
+     resolver of [Q]'s implementation gives it there.  Every other reference
+     is kept. *)
+  let rename_self own target =
+    let mind m =
+      if KerName.equal (MutInd.canonical m) own || KerName.equal (MutInd.user m) own
+      then target
+      else m
+    in
     let rec rename t = rewrite_names ~mind ~const:(fun c -> c) rename t in
     rename
 
@@ -714,17 +752,26 @@ struct
     && equal_record eq_term p1.mind_record p2.mind_record
     && Sorts.relevance_equal p1.mind_relevance p2.mind_relevance
 
-  (* Whether the two whole mutual blocks are equal once each reference of
-     [source] to itself (its constructors name the block, see
-     [mind_user_lc]) is renamed [target]: names, parameters, arities,
-     constructors, universes, variance.  [Some false]: syntactically equal
-     ([Constr.equal], [Sorts.equal]).  [Some true]: equal only up to the
+  (* Whether the two whole mutual blocks are equal once each one's references
+     to itself are made references to [target] ([rename_self]; their
+     constructors name the block, see [mind_user_lc]): names, parameters,
+     arities, constructors, universes, variance.  [Some false]: syntactically
+     equal ([Constr.equal], [Sorts.equal]).  [Some true]: equal only up to the
      equalities of universe levels in [graph] ([Constr.eq_constr_univs],
-     [UGraph.check_eq_sort]; with type-in-type off, so a level equality is
-     one of [graph]'s constraints), which the caller must then make the
-     program carry.  [None]: not equal.  No conversion. *)
-  let equal_blocks graph source_kn target source target_mib =
-    let rename = rename_inductive source_kn target in
+     [UGraph.check_eq_sort]; with type-in-type off, so a level equality is one
+     of [graph]'s constraints), which the caller must then make the program
+     carry.  [None]: not equal.  No conversion.
+
+     Only self-references are renamed, in each block by its own name; every
+     other reference is compared by its canonical name as it stands
+     ([Constr.equal] compares names by their canonical part).  So a target
+     that names the source ([M.t := c : N.t -> M.t]) never equals it: the
+     source reads [c : M.t -> M.t], the target keeps [N.t].  Equal blocks are
+     then one block under two names, and a term may name either for the
+     other. *)
+  let equal_blocks graph source_kn source target target_mib =
+    let rename_source = rename_self source_kn target
+    and rename_target = rename_self (MutInd.canonical target) target in
     let by_levels = ref false in
     let modulo_levels equal =
       match equal () with
@@ -733,7 +780,7 @@ struct
       | exception e when CErrors.noncritical e -> false
     in
     let eq_term t1 t2 =
-      let t1 = rename t1 in
+      let t1 = rename_source t1 and t2 = rename_target t2 in
       Constr.equal t1 t2 || modulo_levels (fun () -> Constr.eq_constr_univs graph t1 t2)
     in
     let eq_sort s1 s2 =
@@ -828,46 +875,113 @@ struct
       (universes_of_mib mib) mib.mind_packets
 
   (* Row 17's guard: whether the program may take the block [kn] for
-     [target], the block that a sealed module's signature states.  [Some
-     levels]: the two blocks are equal ([equal_blocks]), and [levels] are the
-     universe levels the program must keep so that it carries the level
-     equalities the equality relies on (both blocks' levels; none when the
-     blocks are syntactically equal).  [None]: unequal (row 18). *)
+     [target], a block that a sealed module's signature states
+     ([stated_block]), which the global environment holds or a hidden sealed
+     module's implementation does ([inductive_body]).  [Some levels]: the two
+     blocks are equal ([equal_blocks]), and [levels] are the universe levels
+     the program must keep so that it carries the level equalities the
+     equality relies on (both blocks' levels; none when the blocks are
+     syntactically equal).  [None]: unequal (row 18). *)
   let block_renaming st kn target =
-    let source = inductive_body st kn and target_mib = Environ.lookup_mind target st.env in
+    let source = inductive_body st kn
+    and target_mib = inductive_body st (MutInd.canonical target) in
     match
       equal_blocks (UGraph.set_type_in_type false (Environ.universes st.env))
-        kn target source target_mib
+        kn source target target_mib
     with
     | None -> None
     | Some false -> Some Univ.Level.Set.empty
     | Some true -> Some (Univ.Level.Set.union (block_levels source) (block_levels target_mib))
 
-  (* Row 17: an implementation of a sealed module [M] names [N.t] where [M]'s
-     signature states [M.t], and the two blocks pass [block_renaming].  The
-     program then renames [N.t] to [M.t] in [M]'s implementation only, and
-     gives renamed copies of the declarations outside it that this
-     implementation reaches and that name [N.t] ([View.apply_renamings]).
-     Unequal blocks (row 18): nothing is renamed or copied.
+  (* The nearest module around [mp], itself included, that is a sealing
+     point: sealed by a signature of its own ([own_sealed]) or the result of
+     applying a sealed functor ([applies_sealed_functor]).  Every term outside
+     it reads what lies below it through its signature. *)
+  let sealing_point st mp =
+    let is_sealing_point mp =
+      try
+        let mb = module_in_impl st mp in
+        own_sealed mb || applies_sealed_functor st mb
+      with e when CErrors.noncritical e -> false
+    in
+    let rec nearest mp =
+      match mp with
+      | MPdot (parent, _) -> if is_sealing_point mp then Some mp else nearest parent
+      | MPfile _ | MPbound _ -> None
+    in
+    nearest mp
 
-     Two triggers find such a pair.  [renamed_inductive]: a reference whose
-     user name is [M.t] and canonical name [N.t] (module substitution and
-     [Include] name it so in [M]'s implementation); the answer is [M.t] and
-     [block_renaming]'s levels.  [resolver_renamings]: the canonical name that
-     the implementation's resolver of each walked sealed module [M] gives an
-     inductive label [t] that [M]'s signature states, for a body that names
-     [N.t] by its own path ([Include N] then [Definition g := N.f]). *)
+  (* Whether a sealed module's signature states the block [kn] under a name of
+     its own: the signature of the sealing point around [kn]'s module
+     ([sealing_point]) holds the block, which the global environment then
+     holds too, or an outer signature hides ([Module Q : T := N] inside
+     [Module M : T'] where [T'] states no [Q]); and that signature's resolver
+     gives [kn] no other canonical name.  [Module M : T with Module X := N]
+     states [M.X.t] as [N.t], so a client outside [M] names [M.X.t] with the
+     canonical name [N.t] too: such a block is not stated under a name of its
+     own. *)
+  let stated_block st kn =
+    match sealing_point st (KerName.modpath kn) with
+    | None -> false
+    | Some sp ->
+      let rec path_below mp path =
+        if ModPath.equal mp sp then Some path
+        else match mp with
+          | MPdot (parent, label) -> path_below parent (label :: path)
+          | MPfile _ | MPbound _ -> None
+      in
+      let rec holds sign path =
+        match sign, path with
+        | NoFunctor struc, [] ->
+          List.exists
+            (fun (label, field) ->
+               Id.equal label (KerName.label kn)
+               && (match field with SFBmind _ -> true | _ -> false))
+            struc
+        | NoFunctor struc, label :: path ->
+          List.exists
+            (fun (label', field) ->
+               Id.equal label label'
+               && (match field with SFBmodule mb -> holds (mod_type mb) path | _ -> false))
+            struc
+        | MoreFunctor _, _ -> false
+      in
+      try
+        let mb = module_in_impl st sp in
+        (match path_below (KerName.modpath kn) [] with
+         | Some path -> holds (mod_type mb) path
+         | None -> false)
+        && KerName.equal (MutInd.canonical (Mod_subst.mind_of_delta_kn (mod_delta mb) kn)) kn
+      with e when CErrors.noncritical e -> false
+
+  (* Row 17: inside a sealed module's implementation, Rocq's resolver equates
+     a block [N.t] with the block [M.t] that the signature states, and a body
+     may name either.  Where the two blocks pass [block_renaming], the program
+     reads such a reference as [M.t]:
+     - [renamed_inductive]: a reference that carries the user name [M.t] and
+       the canonical name [N.t] (module substitution and [Include] name it so
+       in [M]'s implementation) is [M.t], wherever the walk meets it
+       ([View.walk]).  Such a reference exists only in a term typed inside
+       the sealing point around [M.t], where Rocq equates the two names
+       through that implementation's resolver: every term outside it names
+       [M.t] through the signature, whose resolver gives [M.t] its own
+       canonical name ([stated_block]), so no outside term carries the pair.
+     - [resolver_renamings]: the canonical name [N.t] that the resolver of
+       each walked sealed module [M]'s implementation gives an inductive
+       label [t] that a signature states as [M.t], for a body that names
+       [N.t] by its own path ([Include N] then [Definition g := N.f]), where
+       no reference carries the user name [M.t].
+     A reference by its own path is renamed in the region of its renaming
+     only ([region_of_target]), which also gets renamed copies of the
+     declarations outside it that it reaches and that name [N.t]
+     ([View.apply_renamings]); both triggers record their pairs there.
+     Unequal blocks (row 18): nothing is renamed or copied. *)
   let renamed_inductive st mind =
     let kn = MutInd.canonical mind and user = MutInd.user mind in
-    if KerName.equal user kn then None
+    if KerName.equal user kn || not (stated_block st user) then None
     else
       let target = MutInd.make1 user in
-      let stated =
-        Environ.mem_mind target st.env
-        && (try sealed_of st (KerName.modpath user) with Unreadable -> false)
-      in
-      if not stated then None
-      else Option.map (fun levels -> (target, levels)) (block_renaming st kn target)
+      Option.map (fun levels -> (target, levels)) (block_renaming st kn target)
 
   (* The renamings [(N.t, M.t, levels)] that the resolvers of the walked sealed
      modules not yet read record, except the pairs [known] holds; each module
@@ -885,9 +999,10 @@ struct
                 else
                   Id.Map.fold
                     (fun label kn found ->
-                       let target = MutInd.make1 (KerName.make mp label) in
-                       if KerName.equal kn (MutInd.canonical target) || known kn target
-                          || not (Environ.mem_mind target st.env) then found
+                       let target_kn = KerName.make mp label in
+                       let target = MutInd.make1 target_kn in
+                       if KerName.equal kn target_kn || known kn target
+                          || not (stated_block st target_kn) then found
                        else
                          match block_renaming st kn target with
                          | Some levels -> (kn, target, levels) :: found
@@ -898,45 +1013,45 @@ struct
     in
     read []
 
-  (* The region of a renaming to [target]: the nearest module around the
-     target's own module, itself included, that is sealed ([own_sealed]) or
-     the result of a sealed functor's application.  For [Module Inner := N]
-     inside [Module P : PT], [P.Inner.t] lies in [Inner], which is not sealed:
-     the renaming holds in [P]'s implementation, where [P]'s bodies name
-     [N.t]. *)
+  (* The region of a renaming to [target]: the sealing point around the
+     target's own module ([sealing_point]), where Rocq's resolver equates the
+     two blocks, or the target's module where none is.  For
+     [Module Inner := N] inside [Module P : PT], [P.Inner.t] lies in [Inner],
+     an alias and no sealing point: the region is [P]. *)
   let region_of_target st target =
-    let sealing_point mp =
-      match module_in_impl st mp with
-      | mb ->
-        own_sealed mb
-        || (match mod_expr mb with
-            | Algebraic e -> (try sealed_of st (head_of_expression e) with Unreadable -> false)
-            | Abstract | Struct _ | FullStruct -> false)
-      | exception Unreadable -> false
-      | exception e when CErrors.noncritical e -> false
-    in
-    let rec nearest mp =
-      match mp with
-      | MPdot (parent, _) -> if sealing_point mp then Some mp else nearest parent
-      | MPfile _ | MPbound _ -> None
-    in
     let own = KerName.modpath (MutInd.user target) in
-    Option.default own (nearest own)
+    Option.default own (sealing_point st own)
 
   (** {7 Reserved names} *)
 
+  (* The suffix of a check declaration's name. *)
+  let check_suffix = "sig"
+
   (* [<label>@<suffix>] in [kn]'s module: a check declaration ([suffix] is
-     [sig]) or a renamed copy ([suffix] is the region's module path).  [@] is
-     no character of a Rocq identifier ([Id.of_string] refuses it,
-     [Id.of_string_soft] does not), so no user declaration has such a name, and
-     the label of every reserved name holds an [@]. *)
+     [check_suffix]) or a renamed copy ([suffix] is the region's module path,
+     which holds a [.], so a copy's label never ends in [@sig]; a copy of a
+     copy adds [@<region>] again).  [@] is no character of a Rocq identifier
+     ([Id.of_string] refuses it, [Id.of_string_soft] does not), so no user
+     declaration has such a name, and the label of every reserved name holds
+     an [@]. *)
   let reserved_name kn suffix =
     KerName.make (KerName.modpath kn)
       (Id.of_string_soft (Id.to_string (KerName.label kn) ^ "@" ^ suffix))
 
+  (* The label that [MetaRocq SafeCheck Bodyless] and [MetaRocq SafeCheck
+     Program] list a declaration under, the decoder of [reserved_name]:
+     [None] for a check declaration, which is no declaration of the user's
+     program; for a renamed copy, its original's label, cut at the first [@];
+     every other label is [label] itself, physically. *)
+  let listed_label label =
+    match String.index_opt label '@' with
+    | None -> Some label
+    | Some _ when CString.is_suffix ("@" ^ check_suffix) label -> None
+    | Some cut -> Some (String.sub label 0 cut)
+
   (** {7 The check declarations} *)
 
-  let check_name kn = reserved_name kn "sig"
+  let check_name kn = reserved_name kn check_suffix
 
   (* The type, body, relevance and universes of [kn]'s check declaration:
      - the signature gives no body, or a [Qed] one (as [Subtyping] reads it):
@@ -986,6 +1101,15 @@ end
     regions and makes the renamed copies. *)
 module View =
 struct
+  (* Test hook of [MetaRocq Test SafeCheck Renamings]: when set, the
+     preparation reports each decision of row 17, one line each, in order:
+     the block that each reference carrying a user name stands for, each
+     region's renamings, each copy, and each declaration of a region that
+     reaches a copy. *)
+  let trace : (Pp.t -> unit) option ref = ref None
+
+  let report line = match !trace with Some f -> f (line ()) | None -> ()
+
   (* A constant of the program that SafeCheck checks in the implementation
      view: its declaration (as the quoting environment holds it, each name in
      its terms canonical), the body the program gives it (its [Def], or with
@@ -1065,15 +1189,14 @@ struct
     in
     Environ.add_constant (Constant.make1 kn) decl env
 
-  (* What [walk] gives [apply_renamings]. *)
+  (* What [walk] gives [apply_renamings]: the program with each reference
+     renamed as [walk] decides, before the renamings by region. *)
   type walked = {
-    wk_env : Environ.env;
-    wk_root : Constr.t;
-    wk_constants : prepared_constant KerName.Map.t;
+    wk_program : program;
     wk_hidden_blocks : mutual_inductive_body KerName.Map.t;
-    wk_regions : MutInd.t KerName.Map.t ModPath.Map.t;
-    (* region -> canonical name of [N.t] -> [M.t] *)
-    wk_levels : Univ.Level.Set.t;
+    wk_regions : MutInd.t list KerName.Map.t ModPath.Map.t;
+    (* region -> canonical name of [N.t] -> each target, in the order the
+       walk records them *)
   }
 
   (* The first phase: from [trm], every declaration that a term to be quoted
@@ -1089,12 +1212,15 @@ struct
      complete before the first term is quoted.  This walk makes it so:
      - each term that the quotation will quote (the root, each declaration's
        type and body, each check declaration's type and body, each inductive's
-       terms) is first walked here, with each name made its canonical name
-       ([norm]).  A sealed constant's implementation names a field by a user
-       name whose global declaration is the signature's ([Include N] inside
-       [Module M : T] names [N.t] as user [M.t], canonical [N.t], fact (d):
-       names.txt in gs://theorem-build-io/results/BET-2429/facts/bd-H1/bet2429-probe-h1-jzthq-wstkr/),
-       so the kernel must not read the user part;
+       terms) is first walked here, with each name made the name the program
+       gives it ([norm]): its canonical name, or the block that its user name
+       stands for (row 17, [Implementation.renamed_inductive]).  A sealed
+       constant's implementation names a field by a user name whose global
+       declaration is the signature's ([Include N] inside [Module M : T]
+       names [N.t] as user [M.t], canonical [N.t], fact (d): names.txt in
+       gs://theorem-build-io/results/BET-2429/facts/bd-H1/bet2429-probe-h1-jzthq-wstkr/),
+       so the kernel must not read a user part that differs from the
+       canonical one;
      - each canonical name met is resolved, and its declaration walked in its
        turn, until no new name is met;
      - the environment holds, under each canonical name, the declaration the
@@ -1120,7 +1246,6 @@ struct
     let recorded = ref KerName.Map.empty in
     let seen_constants = ref KerName.Set.empty in
     let seen_minds = ref KerName.Set.empty in
-    let seen_users = ref KerName.Set.empty in
     let pending = ref [] in
     let levels = ref Univ.Level.Set.empty in
     let note_constant kn =
@@ -1140,7 +1265,8 @@ struct
       | Some sources -> KerName.Set.mem kn sources
       | None -> false
     in
-    (* Row 17: the renaming of [kn] to [target] in its region.  A renaming that
+    (* Row 17: the renaming of [kn] to [target] in its region, after the
+       region's earlier targets for [kn] (row 26).  A renaming that
        holds only up to level equalities keeps the levels of both blocks in
        the program: [quote_ugraph ~kept] restricts the program's universes to
        the levels it keeps, and [UGraph.constraints_for ~kept] then gives the
@@ -1158,28 +1284,42 @@ struct
             !recorded;
         let region = Implementation.region_of_target st target in
         let renames = Option.default KerName.Map.empty (ModPath.Map.find_opt region !regions) in
-        if not (KerName.Map.mem kn renames) then
-          regions := ModPath.Map.add region (KerName.Map.add kn target renames) !regions;
+        let targets = Option.default [] (KerName.Map.find_opt kn renames) in
+        regions := ModPath.Map.add region (KerName.Map.add kn (targets @ [target]) renames) !regions;
         levels := Univ.Level.Set.union block_levels !levels
       end;
       note_block (MutInd.canonical target)
     in
-    (* A reference [N.t] whose user name is another block's ([M.t]) can stand
-       for it (row 17): [renamed_inductive] decides, once per user name. *)
-    let note_mind mind =
+    (* A reference to a block, as the program gives it: one that carries the
+       user name of a block [M.t] that a sealed module's signature states is
+       [M.t] where [Implementation.renamed_inductive] accepts the pair (its
+       renaming is also recorded in its region, for the copies a reference by
+       [N.t]'s own path needs there); every other reference is its canonical
+       name.  Decided once per pair of user and canonical names. *)
+    let renamed = ref KerName.Map.empty in
+    let program_mind mind =
       let kn = MutInd.canonical mind and user = MutInd.user mind in
-      note_block kn;
-      if not (KerName.equal user kn || KerName.Set.mem user !seen_users) then begin
-        seen_users := KerName.Set.add user !seen_users;
-        match Implementation.renamed_inductive st mind with
-        | None -> ()
-        | Some (target, block_levels) -> record_rename kn target block_levels
-      end
+      if KerName.equal user kn then begin note_block kn; mind end
+      else
+        let by_canonical = Option.default KerName.Map.empty (KerName.Map.find_opt user !renamed) in
+        match KerName.Map.find_opt kn by_canonical with
+        | Some m -> m
+        | None ->
+          let m =
+            match Implementation.renamed_inductive st mind with
+            | Some (target, block_levels) -> record_rename kn target block_levels; target
+            | None -> note_block kn; MutInd.canonize mind
+          in
+          report (fun () ->
+              Pp.(str "reference " ++ KerName.print user ++ str " (canonical "
+                  ++ KerName.print kn ++ str "): the program names "
+                  ++ KerName.print (MutInd.canonical m)));
+          renamed := KerName.Map.add user (KerName.Map.add kn m by_canonical) !renamed;
+          m
     in
     let norm =
       memoize_constr
-        (Implementation.rewrite_names
-           ~mind:(fun mind -> note_mind mind; MutInd.canonize mind)
+        (Implementation.rewrite_names ~mind:program_mind
            ~const:(fun c -> note_constant (Constant.canonical c); Constant.canonize c))
     in
     let norm_constant ~read_opaque cb =
@@ -1243,34 +1383,84 @@ struct
       if not (CList.is_empty !pending) then saturate ()
     in
     saturate ();
-    { wk_env = !quoting_env; wk_root = root; wk_constants = !constants;
-      wk_hidden_blocks = !hidden_blocks; wk_regions = !regions; wk_levels = !levels }
+    { wk_program = { env = !quoting_env; root; constants = !constants; levels = !levels };
+      wk_hidden_blocks = !hidden_blocks; wk_regions = !regions }
 
-  (* The second phase: row 17's renamings, inside each region only, since
-     Rocq's sealing keeps [M.t] and [N.t] apart for every other client
-     (dispatch://BET-2429/comment/063c6520-381c-46ea-a7cb-47ffb380429f).
+  (* The blocks of a region's renamings that have two or more targets
+     (row 26). *)
+  let multi_targets renames =
+    KerName.Map.filter (fun _ targets -> match targets with _ :: _ :: _ -> true | _ -> false) renames
 
-     A constant or hidden block is in region [P] when its canonical module
-     path is [P] or below it; it is rewritten with the renamings of every
-     region around it, the innermost winning, and its references to the
-     constants that [P] copies.  [P] copies a constant outside [P] (another
-     region's constant included) when [P]'s rewrite changes the constant's
+  (* [f] called on the canonical name of each block ([mind]) and constant
+     ([const]) that [terms] name, each shared subterm visited once. *)
+  let iter_names ~mind ~const terms =
+    let visit =
+      memoize_constr (fun self t ->
+          (match Constr.kind t with
+           | Constr.Const (c, _) -> const (Constant.canonical c)
+           | Constr.Ind ((m, _), _) | Constr.Construct (((m, _), _), _) -> mind (MutInd.canonical m)
+           | Constr.Case (ci, _, _, _, _, _, _) -> mind (MutInd.canonical (fst ci.Constr.ci_ind))
+           | Constr.Proj (p, _, _) -> mind (MutInd.canonical (fst (Projection.inductive p)))
+           | _ -> ());
+          Constr.iter self t)
+    in
+    List.iter visit terms
+
+  let constant_terms pc = pc.pc_decl.const_type :: Option.List.cons pc.pc_body []
+
+  let mind_terms mib =
+    let terms = ref [] in
+    ignore (map_mind_terms (fun t -> terms := t :: !terms; t) mib);
+    !terms
+
+  (* The target among [targets] whose module is the nearest around [mp]. *)
+  let own_target mp targets =
+    let module_of t = KerName.modpath (MutInd.canonical t) in
+    List.fold_left
+      (fun nearest t ->
+         if not (ModPath.subpath (module_of t) mp) then nearest
+         else match nearest with
+           | Some n when ModPath.subpath (module_of t) (module_of n) -> nearest
+           | Some _ | None -> Some t)
+      None targets
+
+  let refuse_copy_reuse kn made_for used_for =
+    CErrors.user_err
+      Pp.(str "SafeCheck's quoter would reuse the copy of " ++ KerName.print kn
+          ++ str " made for " ++ KerName.print (MutInd.canonical made_for)
+          ++ str " for " ++ KerName.print (MutInd.canonical used_for) ++ str ".")
+
+  (* The second phase: row 17's renamings by region, for the references that
+     name [N.t] by its own path (the walk has already given each reference
+     that carries a user name the block it stands for), inside each region
+     only, since Rocq's sealing keeps [M.t] and [N.t] apart for every other
+     client (dispatch://BET-2429/comment/063c6520-381c-46ea-a7cb-47ffb380429f).
+
+     A constant or hidden block is in region [P] when [P] is the innermost
+     region around its canonical module path; it is rewritten with [P]'s
+     renamings and those of every region around [P], the innermost winning,
+     except an outer renaming of a block that lies in [P] (inside [Q] of
+     [Module M : T. Module Q : T := N. Include Q. End M.], [M.Q.t] is [Q]'s
+     own block, which [M]'s renaming of [M.Q.t] to [M.t] does not reach),
+     and its references to the constants that [P] copies.  [P] copies a
+     constant that is not in [P] (another region's constant included, and
+     one of a region inside [P]) when [P]'s rewrite changes the constant's
      final form: its type or body names a block that [P] renames, or a
      constant that [P] copies.  The copy is that final form rewritten for
      [P], named [<label>@<P>] ([Implementation.reserved_name]); a copy of a
      sealed constant gets its signature rewritten for [P], and so its own
      check declaration.  Final forms are made on demand, so a chain of
-     sealings ([Q := F N], then [M := F Q]) copies [Q]'s constants from their
-     form with [Q]'s own renamings and copies.  Every other declaration keeps
-     the constant and [N.t] as they are; where nothing but [M]'s
-     implementation reaches a declaration that names [N.t], only its copy is
-     in the program, so the program holds no [N.t].  Each declaration this
-     phase rewrites or makes goes into the environment under its name, and
-     it makes no name the walk did not resolve, so the environment stays
-     complete.
+     sealings ([Q := F N], then [M := F Q], or [Q] inside [M]) copies [Q]'s
+     constants from their form with [Q]'s own renamings and copies.  Every
+     other declaration keeps the constant and [N.t] as they are; where
+     nothing but [M]'s implementation reaches a declaration that names
+     [N.t], only its copy is in the program, so the program holds no [N.t].
+     Each declaration this phase rewrites or makes goes into the environment
+     under its name, and it makes no name the walk did not resolve, so the
+     environment stays complete.
 
-     Limits, each recorded beside row 18 (SafeCheck refuses rows 20 and 22,
-     and lists row 23's fields with no body):
+     Limits, each recorded beside row 18 (SafeCheck refuses rows 20, 22, 24,
+     25 and 26, and lists row 23's fields with no body):
      - inductive blocks are never copied (row 20): a block outside every
        region that names a renamed block (a second inductive of [N] whose
        constructor takes an [N.t]) keeps naming [N.t], so a region body that
@@ -1285,14 +1475,41 @@ struct
        [clean_mod_expr] leaves [FullStruct] with no signature, the shape of
        an ordinary [Module M. ... End M] (row 23).  Rocq's environment keeps
        no implementation to read, so [G]'s fields are constants with no
-       body, as with [Declare Module]. *)
+       body, as with [Declare Module];
+     - a region renames every reference by [N.t]'s own path in its
+       constants, to one target (row 25): inside [Module P : PT] whose
+       submodule [Inner] includes [N], a constant of [P] whose signature
+       names [N.t] by its own path ([Parameter g : N.t -> nat]) gets
+       [P.Inner.t] in its type, which its check declaration refuses;
+     - a region renames each block to its first target (row 26): where two
+       submodules of one region each include [N], the region's copy of a
+       constant outside it that names [N.t] is made for the first target,
+       and the quoter stops where that copy reaches a declaration of the
+       other submodule ([refuse_copy_reuse]);
+     - an implementation that reaches a declaration that SafeCheck refuses
+       on its own is refused (row 24): the implementation of Stdlib's sealed
+       [Rdefinitions.RbaseSymbolsImpl] reaches
+       [Corelib.Classes.CMorphisms.subrelation_proper], which SafeCheck
+       refuses alone, also without the implementation view, so [Rplus_comm]
+       is refused; dispatch://BET-2451 is the fix. *)
   let apply_renamings wk =
-    if ModPath.Map.is_empty wk.wk_regions then
-      { env = wk.wk_env; root = wk.wk_root; constants = wk.wk_constants; levels = wk.wk_levels }
+    if ModPath.Map.is_empty wk.wk_regions then wk.wk_program
     else begin
-      let quoting_env = ref wk.wk_env in
+      let quoting_env = ref wk.wk_program.env in
+      ModPath.Map.iter
+        (fun region renames ->
+           KerName.Map.iter
+             (fun source targets ->
+                report (fun () ->
+                    Pp.(str "region " ++ ModPath.print region ++ str " renames "
+                        ++ KerName.print source ++ str " to "
+                        ++ prlist_with_sep (fun () -> str ", ")
+                          (fun t -> KerName.print (MutInd.canonical t)) targets)))
+             renames)
+        wk.wk_regions;
       (* The innermost region around [mp], with the renamings of every region
-         around it, the innermost winning. *)
+         around it, the innermost winning, except an outer renaming of a block
+         that lies in that innermost region. *)
       let enclosing = ref ModPath.Map.empty in
       let rec region_of mp =
         match ModPath.Map.find_opt mp !enclosing with
@@ -1308,6 +1525,11 @@ struct
             | None, outer -> outer
             | Some renames, None -> Some (mp, renames)
             | Some renames, Some (_, outer_renames) ->
+              let outer_renames =
+                KerName.Map.filter
+                  (fun source _ -> not (ModPath.subpath mp (KerName.modpath source)))
+                  outer_renames
+              in
               Some (mp, KerName.Map.union (fun _ inner _ -> Some inner) renames outer_renames)
           in
           enclosing := ModPath.Map.add mp region !enclosing;
@@ -1317,11 +1539,14 @@ struct
       let finals = ref KerName.Map.empty in
       let computing = ref KerName.Set.empty in
       let rewriters = ref ModPath.Map.empty in
+      (* Each copy: its region, its original, and the blocks with two or more
+         targets in that region that its making renamed ([involved]). *)
+      let made = ref KerName.Map.empty in
       let rec final kn =
         match KerName.Map.find_opt kn !finals with
         | Some pc -> pc
         | None ->
-          let pc = KerName.Map.find kn wk.wk_constants in
+          let pc = KerName.Map.find kn wk.wk_program.constants in
           match region_of (KerName.modpath kn) with
           | None -> finals := KerName.Map.add kn pc !finals; pc
           | Some _ when KerName.Set.mem kn !computing -> pc
@@ -1367,10 +1592,17 @@ struct
               needs := KerName.Map.add kn answer !needs;
               answer
           in
+          (* A constant of this region keeps its name: it is rewritten in
+             place ([final]); one of a region inside it counts as outside. *)
+          let in_region kn =
+            match region_of (KerName.modpath kn) with
+            | Some (inner, _) -> ModPath.equal inner region
+            | None -> false
+          in
           let const c =
             let kn = Constant.canonical c in
-            if ModPath.subpath region (KerName.modpath kn)
-            || not (KerName.Map.mem kn wk.wk_constants || KerName.Map.mem kn !finals)
+            if in_region kn
+            || not (KerName.Map.mem kn wk.wk_program.constants || KerName.Map.mem kn !finals)
             || not (needs_copy kn)
             then c
             else
@@ -1384,40 +1616,163 @@ struct
           in
           let mind m =
             match KerName.Map.find_opt (MutInd.canonical m) renames with
-            | Some target -> target
-            | None -> m
+            | Some (target :: _) -> target
+            | Some [] | None -> m
           in
           let rewrite = memoize_constr (Implementation.rewrite_names ~mind ~const) in
           rewrite_ref := rewrite;
           rewriters := ModPath.Map.add region rewrite !rewriters;
           rewrite
-      and make_copy key kn copy =
+      and make_copy ((region, renames) as key) kn copy =
         let pc = final kn and rewrite = rewriter key in
         let decl = map_constant_terms rewrite pc.pc_decl in
+        let body = Option.map rewrite pc.pc_body in
         quoting_env := add_kernel_constant copy decl !quoting_env;
         finals :=
           KerName.Map.add copy
-            { pc_decl = decl;
-              pc_body = Option.map rewrite pc.pc_body;
+            { pc_decl = decl; pc_body = body;
               pc_signature = Option.map (map_constant_terms rewrite) pc.pc_signature }
-            !finals
+            !finals;
+        report (fun () ->
+            Pp.(str "region " ++ ModPath.print region ++ str " copies " ++ KerName.print kn
+                ++ str " as " ++ KerName.print copy));
+        let multi = multi_targets renames in
+        let involved =
+          if KerName.Map.is_empty multi then KerName.Set.empty
+          else begin
+            let involved = ref KerName.Set.empty in
+            iter_names (constant_terms pc)
+              ~mind:(fun m -> if KerName.Map.mem m multi then involved := KerName.Set.add m !involved)
+              ~const:(fun _ -> ());
+            iter_names (decl.const_type :: Option.List.cons body [])
+              ~mind:(fun _ -> ())
+              ~const:(fun c ->
+                  match KerName.Map.find_opt c !made with
+                  | Some (_, _, inner) -> involved := KerName.Set.union inner !involved
+                  | None -> ());
+            !involved
+          end
+        in
+        made := KerName.Map.add copy (region, kn, involved) !made
       in
-      KerName.Map.iter (fun kn _ -> ignore (final kn)) wk.wk_constants;
-      KerName.Map.iter
-        (fun kn mib ->
-           match region_of (KerName.modpath kn) with
-           | None -> ()
-           | Some region ->
-             let mib' = map_mind_terms (rewriter region) mib in
-             if mib' != mib then
-               quoting_env := Environ.add_mind (MutInd.make1 kn) mib' !quoting_env)
-        wk.wk_hidden_blocks;
-      { env = !quoting_env; root = wk.wk_root; constants = !finals; levels = wk.wk_levels }
+      KerName.Map.iter (fun kn _ -> ignore (final kn)) wk.wk_program.constants;
+      let hidden =
+        KerName.Map.mapi
+          (fun kn mib ->
+             match region_of (KerName.modpath kn) with
+             | None -> mib
+             | Some region ->
+               let mib' = map_mind_terms (rewriter region) mib in
+               if mib' != mib then
+                 quoting_env := Environ.add_mind (MutInd.make1 kn) mib' !quoting_env;
+               mib')
+          wk.wk_hidden_blocks
+      in
+      (* Row 26: in one region, a copy made for one target of a block is never
+         used for another target of that block.  A region holds two targets
+         for one block [N.t] where two of its submodules each include [N]
+         ([P.Inner1.t] and [P.Inner2.t]); its rewrite renames [N.t] to the
+         first, so a copy of a constant outside it that names [N.t] is made
+         for that first target.  A declaration of the region belongs to the
+         target whose module is the nearest around it; where a copy that
+         renamed such a block reaches a declaration that belongs to another
+         target, or to none, the quoter stops, before anything is quoted.  The
+         rule only refuses, so it cannot make SafeCheck accept more: it keeps
+         the program from reading the two targets, which Rocq keeps apart
+         outside the region, as one block through a copy, whose body-only
+         dependencies no check declaration compares. *)
+      let tracing = Option.has_some !trace in
+      let reaches = ref [] in
+      let note_reaches requester terms =
+        match region_of (KerName.modpath requester) with
+        | None -> ()
+        | Some (region, renames) ->
+          if tracing || not (KerName.Map.is_empty (multi_targets renames)) then begin
+            let reached = ref KerName.Set.empty in
+            iter_names terms ~mind:(fun _ -> ())
+              ~const:(fun c ->
+                  match KerName.Map.find_opt c !made with
+                  | Some (r, _, _) when ModPath.equal r region -> reached := KerName.Set.add c !reached
+                  | Some _ | None -> ());
+            KerName.Set.iter
+              (fun copy ->
+                 report (fun () ->
+                     Pp.(KerName.print requester ++ str " reaches " ++ KerName.print copy));
+                 reaches := (requester, renames, copy) :: !reaches)
+              !reached
+          end
+      in
+      KerName.Map.iter (fun kn _ -> note_reaches kn (constant_terms (final kn)))
+        wk.wk_program.constants;
+      KerName.Map.iter (fun kn mib -> note_reaches kn (mind_terms mib)) hidden;
+      List.iter
+        (fun (requester, renames, copy) ->
+           let _, original, involved = KerName.Map.find copy !made in
+           KerName.Set.iter
+             (fun source ->
+                match KerName.Map.find_opt source renames with
+                | Some (made_for :: _ as targets) ->
+                  let same t = KerName.equal (MutInd.canonical t) (MutInd.canonical made_for) in
+                  (match own_target (KerName.modpath requester) targets with
+                   | Some t when same t -> ()
+                   | Some t -> refuse_copy_reuse original made_for t
+                   | None ->
+                     match List.find_opt (fun t -> not (same t)) targets with
+                     | Some t -> refuse_copy_reuse original made_for t
+                     | None -> ())
+                | Some [] | None -> ())
+             involved)
+        (List.rev !reaches);
+      { wk.wk_program with env = !quoting_env; constants = !finals }
     end
 
   let prepare ~bypass ~opaque_access env trm =
     apply_renamings (walk ~bypass ~opaque_access env trm)
 end
+
+(** {6 Row 21: the shape of a match} *)
+
+(* Row 21: [CaseCompat] gives each branch of a match the declarations of its
+   constructor in the block that the environment holds, which must be as many
+   as the branch binds, and the return clause the block's indices and the
+   matched term.  A block other than the one the match was typed against has
+   other counts: a signature's inductive whose constructor has another number
+   of let-ins than the implementation's, which Rocq 9.2+rc2 accepts (the class
+   of rocq-prover/rocq#22387).  The quoter stops here with an error that names
+   the inductive, where [CaseCompat] would fail an assertion.  A match the
+   kernel typed against the block it names (every quotation outside
+   SafeCheck's implementation view) passes, so the text names no caller;
+   SafeCheck's view adds the declaration it was quoting
+   ([Implementation.declaration_failure]).  A match that passes allocates
+   nothing; the error is built only where a count differs. *)
+let case_shape_name mind id = KerName.print (KerName.make (MutInd.modpath mind) id)
+
+let refuse_case_shape mind mip what =
+  CErrors.user_err
+    Pp.(str "The quoter finds a match on " ++ case_shape_name mind mip.mind_typename ++ what)
+
+let case_shape_binds what n owner m =
+  Pp.(str " whose " ++ what ++ str " binds " ++ int n ++ str " declarations where "
+      ++ str owner ++ str " has " ++ int m ++ str ".")
+
+let check_case_shape (mind, i) mib predctx brs =
+  let mip = mib.mind_packets.(i) in
+  let indices = mip.mind_nrealdecls + 1 in
+  if not (Int.equal (Array.length predctx) indices) then
+    refuse_case_shape mind mip
+      (case_shape_binds (Pp.str "return clause") (Array.length predctx) "the inductive" indices);
+  if not (Int.equal (Array.length brs) (Array.length mip.mind_consnames)) then
+    refuse_case_shape mind mip
+      Pp.(str " with " ++ int (Array.length brs) ++ str " branches where the inductive has "
+          ++ int (Array.length mip.mind_consnames) ++ str " constructors.");
+  for j = 0 to Array.length brs - 1 do
+    let nas, _ = brs.(j) in
+    let n = Array.length nas and m = mip.mind_consnrealdecls.(j) in
+    if not (Int.equal n m) then
+      refuse_case_shape mind mip
+        (case_shape_binds Pp.(str "branch for " ++ case_shape_name mind mip.mind_consnames.(j))
+           n "the constructor" m)
+  done
 
 module type BaseQuoter =
 sig
@@ -2447,51 +2802,6 @@ struct
       Context.Rel.nhyps ctx
     in Array.map cofix_arity ts
 
-  (* Row 21: [CaseCompat] gives each branch of a match the declarations of its
-     constructor in the block that the environment holds, which must be as
-     many as the branch binds, and the return clause the block's indices and
-     the matched term.  A block other than the one the match was typed
-     against has other counts: a signature's inductive whose constructor has
-     another number of let-ins than the implementation's, which Rocq 9.2+rc2
-     accepts (the class of rocq-prover/rocq#22387).  The quoter stops here
-     with an error that names the inductive, where [CaseCompat] would fail an
-     assertion.  A match the kernel typed against the block it names (every
-     quotation outside SafeCheck's implementation view) passes, so the text
-     names no caller; SafeCheck's view adds the declaration it was quoting
-     ([Implementation.declaration_failure]).  The test allocates nothing; the
-     error is built only when it fails. *)
-  let refuse_case_shape (mind, i) mib predctx brs =
-    let mip = mib.Declarations.mind_packets.(i) in
-    let name id = KerName.print (KerName.make (MutInd.modpath mind) id) in
-    let refuse what =
-      CErrors.user_err
-        Pp.(str "The quoter finds a match on " ++ name mip.mind_typename ++ what)
-    in
-    let binds what n owner m =
-      Pp.(str " whose " ++ what ++ str " binds " ++ int n ++ str " declarations where "
-          ++ str owner ++ str " has " ++ int m ++ str ".")
-    in
-    let indices = mip.mind_nrealdecls + 1 in
-    if not (Int.equal (Array.length predctx) indices) then
-      refuse (binds (Pp.str "return clause") (Array.length predctx) "the inductive" indices);
-    if not (Int.equal (Array.length brs) (Array.length mip.mind_consnames)) then
-      refuse Pp.(str " with " ++ int (Array.length brs) ++ str " branches where the inductive has "
-                 ++ int (Array.length mip.mind_consnames) ++ str " constructors.");
-    Array.iteri
-      (fun j (nas, _) ->
-         let n = Array.length nas and m = mip.mind_consnrealdecls.(j) in
-         if not (Int.equal n m) then
-           refuse (binds Pp.(str "branch for " ++ name mip.mind_consnames.(j)) n "the constructor" m))
-      brs
-
-  let check_case_shape ((_, i) as mind) mib predctx brs =
-    let mip = mib.Declarations.mind_packets.(i) in
-    if not (Int.equal (Array.length predctx) (mip.mind_nrealdecls + 1)
-            && Int.equal (Array.length brs) (Array.length mip.mind_consnames)
-            && CArray.for_all2 (fun (nas, _) m -> Int.equal (Array.length nas) m)
-              brs mip.mind_consnrealdecls)
-    then refuse_case_shape mind mib predctx brs
-
   let quote_term_remember ?universe_context
       ?(remember_universe_levels = fun _ -> ())
       ?(on_cache_hit = fun _ -> ())
@@ -3209,11 +3519,9 @@ struct
       run_after_declaration_state ()
     in
     (* A term of declaration [kn] ([part] names it in an error), quoted over the
-       declaration's environment; its universe levels are kept unless
-       [collect_levels] is false. *)
-    let quote_declaration_term ?(collect_levels = true) quote_term acc part kn term =
-      if collect_levels then
-        universes := Univ.Level.Set.union (Vars.universes_of_constr term) !universes;
+       declaration's environment; its universe levels are kept. *)
+    let quote_declaration_term quote_term acc part kn term =
+      universes := Univ.Level.Set.union (Vars.universes_of_constr term) !universes;
       let denv, dsigma = declaration_env () in
       try quote_term acc denv dsigma term with e -> quote_failure part kn e
     in
@@ -3232,9 +3540,7 @@ struct
        ([Implementation.check_declaration]), added to the program after [kn]
        and after each declaration that its type and body name.  It is quoted
        as a constant is: its state installed (and the test hook run), its
-       template extension recorded.  Its body adds no universe level: the
-       transparent form's body holds only terms of its type, and the other
-       form's body is [kn] at the signature's bound instance. *)
+       template extension recorded. *)
     let quote_check_declaration quote_term kn impl signature =
       let check_kn = Implementation.check_name kn in
       quote_declaration check_kn @@ fun () ->
@@ -3244,9 +3550,7 @@ struct
       install_declaration_state (Pp.string_of_ppcmds (KerName.print check_kn))
         (constant_scope check_universes);
       let qty, () = quote_declaration_term quote_term () "type" check_kn ty in
-      let qbody, () =
-        quote_declaration_term ~collect_levels:false quote_term () "body" check_kn body
-      in
+      let qbody, () = quote_declaration_term quote_term () "body" check_kn body in
       let uctx = constant_universes check_kn check_universes in
       let decl =
         Q.mk_constant_decl
