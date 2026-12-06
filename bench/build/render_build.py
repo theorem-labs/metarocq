@@ -81,7 +81,12 @@ FIXED_INPUTS = (
     ("81fc1bef6e1684d42388dc1f473bbc4d312d252e42e805cbe361ba6341d69b83", "build_record.py"),
 )
 TTL_SECONDS = 86_400
-DEADLINES = {BUILD: 14_400, GUARD: 7_200, TEST: 900, WORKBENCH: 14_400}
+DEADLINES = {BUILD: 14_400, GUARD: 7_200, TEST: 900, WORKBENCH: 21_600}
+#: The compute class of each kind's pod. The workbench cannot resume (a lost pod loses its built tree and the
+#: proof loop's place) and runs past 4 hours, so it takes the pool's on-demand class, `default`, whose use rule
+#: names that case (agent-infra catalog, computeClasses); a Spot reclaim (taint eviction) ended workbench
+#: 243e4d926a35 after 18 minutes. Every other kind keeps BET-1402's Spot class.
+COMPUTE_CLASSES = {BUILD: "spot", GUARD: "spot", TEST: "spot", WORKBENCH: "default"}
 #: The workbench loop's own stop (``WB_SECONDS``), this many seconds before its deadline, so that the request it ends
 #: on still uploads its log; and the seconds between two polls of its request folder (``WB_POLL``).
 WORKBENCH_MARGIN_SECONDS = 900
@@ -254,7 +259,7 @@ def _job(
                 "automountServiceAccountToken": False,
                 "activeDeadlineSeconds": deadline,
                 "terminationGracePeriodSeconds": 25,
-                "nodeSelector": {"cloud.google.com/compute-class": "spot"},
+                "nodeSelector": {"cloud.google.com/compute-class": COMPUTE_CLASSES[kind]},
                 "containers": [container],
                 "volumes": [{"name": "scratch", "emptyDir": {"sizeLimit": scratch}}],
             },

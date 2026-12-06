@@ -171,10 +171,12 @@ Plan.md v23, G1: development tooling for T5 and T6. The issue pod runs no Rocq, 
 a try, so one builds-bet Job builds a tree once and then compiles, one at a time, the file sets a proof worker sends
 it, and returns each log. `render_build.py --workbench` renders it: the build Job's shape (H1's image, 16 CPUs and
 64 GiB, the kind `bet2428-bench-build`, `theorem.dev/cpu-qos: guaranteed` on the pod) with the generateName
-`bet2428-bench-workbench-<12 hex>-`, `activeDeadlineSeconds` 14,400, `backoffLimit` 0 and the disruption rule alone;
+`bet2428-bench-workbench-<12 hex>-`, `activeDeadlineSeconds` 21,600, the pool's on-demand compute class `default`
+(it cannot resume and runs past 4 hours, the case that class's use rule names; a Spot reclaim ended workbench
+`243e4d926a35` after 18 minutes), `backoffLimit` 0 and the disruption rule alone;
 the build's variables without `PATCH`, `WITH_TEST_SUITE` and `DEST`, and `WB_IN`
 (`gs://theorem-build-io/in/bet/bet2428/workbench`), `WB_OUT` (`gs://theorem-build-io/results/BET-2428/bench/workbench`),
-`WB_SECONDS` 13,500 (the loop's own stop, 900 s before the deadline) and `WB_POLL` 15. Its script is `reports.sh`, then
+`WB_SECONDS` 20,700 (the loop's own stop, 900 s before the deadline) and `WB_POLL` 15. Its script is `reports.sh`, then
 `workbench.sh` with its marker line replaced by build.sh's GCS client block (`gcs_block`; a workbench.sh that holds the
 marker other than once, as a line of its own, is refused). It refuses `--with-test-suite` and `--planted`; `--stage`
 stages the source tarball and `podreport.py` as for a build.

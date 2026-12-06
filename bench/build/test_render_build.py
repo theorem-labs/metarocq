@@ -346,7 +346,7 @@ def test_gcs_block_is_build_sh_client():
 WB_ENV = {
     "WB_IN": "gs://theorem-build-io/in/bet/bet2428/workbench",
     "WB_OUT": "gs://theorem-build-io/results/BET-2428/bench/workbench",
-    "WB_SECONDS": "13500",
+    "WB_SECONDS": "20700",
     "WB_POLL": "15",
 }
 MARKER = "# BET2428-GCS-BLOCK"
@@ -362,7 +362,9 @@ def test_workbench_job_is_the_build_job_with_the_listed_changes(tmp_path):
     added = {f"{C}.env[{name}]" for name in WB_ENV}
     assert {p for p in changes(job, build) if p.startswith(rule)} == {p for p in flat(build) if p.startswith(rule)}
     assert {p for p in changes(job, build) if not p.startswith(rule)} == {
-        ".metadata.generateName", ".spec.backoffLimit", f"{C}.args[0]"} | removed | added
+        ".metadata.generateName", ".spec.backoffLimit", f"{C}.args[0]", ".spec.activeDeadlineSeconds",
+        ".spec.template.spec.activeDeadlineSeconds", ".spec.template.spec.nodeSelector.cloud.google.com/compute-class",
+    } | removed | added
     assert job["metadata"]["generateName"] == "bet2428-bench-workbench-66799c56d6f7-"
     assert job["metadata"]["labels"] == {**ISSUE_LABELS, "theorem.dev/kind": "bet2428-bench-build"}
     assert job["spec"]["template"]["metadata"]["labels"] == {
@@ -370,8 +372,10 @@ def test_workbench_job_is_the_build_job_with_the_listed_changes(tmp_path):
         "theorem.dev/kind": "bet2428-bench-build",
         "theorem.dev/cpu-qos": "guaranteed",
     }
-    assert (job["spec"]["activeDeadlineSeconds"], job["spec"]["template"]["spec"]["activeDeadlineSeconds"]) == (14_400,
-                                                                                                              14_400)
+    assert (job["spec"]["activeDeadlineSeconds"], job["spec"]["template"]["spec"]["activeDeadlineSeconds"]) == (21_600,
+                                                                                                              21_600)
+    assert job["spec"]["template"]["spec"]["nodeSelector"] == {"cloud.google.com/compute-class": "default"}
+    assert build["spec"]["template"]["spec"]["nodeSelector"] == {"cloud.google.com/compute-class": "spot"}
     assert job["spec"]["backoffLimit"] == 0
     assert job["spec"]["podFailurePolicy"]["rules"] == [{"action": "Count", "onPodConditions": [{"type": "DisruptionTarget"}]}]
     e = env(job)
@@ -391,11 +395,11 @@ def test_workbench_job_is_the_build_job_with_the_listed_changes(tmp_path):
     parsed = subprocess.run(["bash", "-n", "-c", text], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
     assert (parsed.returncode, parsed.stderr) == (0, "")
     assert lines[0] == (f"bet2428-bench-build Job (workbench), intent {INTENT}, generateName "
-                        "bet2428-bench-workbench-66799c56d6f7-, namespace builds-bet, activeDeadlineSeconds 14400, "
+                        "bet2428-bench-workbench-66799c56d6f7-, namespace builds-bet, activeDeadlineSeconds 21600, "
                         "reports results/BET-2428/pre-drivers/")
     assert lines[1] == (f"reads requests gs://theorem-build-io/in/bet/bet2428/workbench/{INTENT}/<n>.tar.gz and stop, "
                         f"writes gs://theorem-build-io/results/BET-2428/bench/workbench/{INTENT}/")
-    assert lines[-2:] == [wrote_line(path), submit_line(path, 14_400)]
+    assert lines[-2:] == [wrote_line(path), submit_line(path, 21_600)]
 
 
 @pytest.mark.parametrize(
@@ -447,12 +451,12 @@ def test_rendered_workbench_goes_through_ledger_create(tmp_path, store, bucket, 
     code, lines, job, path = render(tmp_path, "--workbench", "--commit", F, "--reports", "pre-drivers")
     assert code == 0, lines
     out = io.StringIO()
-    argv = ["create", "--manifest", str(path), "--namespace", "builds-bet", "--deadline-seconds", "14400"]
+    argv = ["create", "--manifest", str(path), "--namespace", "builds-bet", "--deadline-seconds", "21600"]
     created = ledger.main(argv, bucket=bucket, manager=manager, environ={"DISPATCH_SESSION_ID": SESSION, "TMPDIR": str(tmp_path)},
                           clock=lambda: "2026-12-06T10:00:00Z", out=out)
     assert created == 0, out.getvalue()
     intent = json.loads(store[f"results/BET-2428/pre-drivers/intent/{INTENT}.json"])
-    assert (intent["generate_name"], intent["active_deadline_seconds"]) == ("bet2428-bench-workbench-66799c56d6f7-", 14_400)
+    assert (intent["generate_name"], intent["active_deadline_seconds"]) == ("bet2428-bench-workbench-66799c56d6f7-", 21_600)
 
 
 
