@@ -37,14 +37,12 @@ from __future__ import annotations
 
 import argparse
 import copy
-import functools
 import json
 import re
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from types import ModuleType
 from typing import NamedTuple
 
 BENCH = Path(__file__).resolve().parent
@@ -52,11 +50,8 @@ if __name__ == "__main__":  # run as a script: its siblings are in bench/
     sys.path.insert(1, str(BENCH))
 
 import x4_record as xr  # noqa: E402
+import k3_inventory
 
-#: build.sh, whose heredoc writes the pod's inventory helper; its markers.
-SCRIPT = BENCH / "build" / "build.sh"
-HELPER_START = "cat > /scratch/k3-inventory.py <<'K3PY'\n"
-HELPER_END = "\nK3PY\n"
 INVENTORY = "k3-inventory.json"
 JJ_SECONDS = 120
 #: Tool error lines shown in a refusal (the inventory holds at most the helper's TOOL_LINES of them).
@@ -68,35 +63,6 @@ class Refused(Exception):
     """No verdict: an input of a rule is absent or of another form, or the comparison cannot be made; the message names
     it."""
 
-
-# --- the inventory helper of build.sh -------------------------------------------------------------------------------
-
-
-def helper_source(script: str) -> str:
-    """The Python that build.sh's heredoc writes to /scratch/k3-inventory.py."""
-    if script.count(HELPER_START) != 1:
-        raise Refused(f"build.sh does not hold the line {HELPER_START.strip()!r} exactly once")
-    start = script.index(HELPER_START) + len(HELPER_START)
-    end = script.find(HELPER_END, start - 1)
-    if end < 0:
-        raise Refused("build.sh's inventory helper heredoc has no closing K3PY line")
-    return script[start : end + 1]
-
-
-@functools.cache
-def helper() -> ModuleType:
-    """build.sh's inventory helper as a module: the writer's own rules for the inventory's form
-    (``inventory_problem``), its serializer (``dumps``), its projects and commands, and ``targets_refusal``."""
-    try:
-        text = SCRIPT.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as error:
-        raise Refused(f"{SCRIPT} cannot be read: {error}") from None
-    module = ModuleType("k3_inventory")
-    exec(compile(helper_source(text), f"{SCRIPT}:k3-inventory.py", "exec"), module.__dict__)
-    return module
-
-
-# --- compare_builds ---------------------------------------------------------------------------------------------------
 
 
 class BuildComparison(NamedTuple):
@@ -121,7 +87,7 @@ def read_inventory(data: bytes | None, which: str) -> dict:
         doc = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as error:
         raise Refused(f"no comparison: the {which} inventory is unreadable: {error}") from None
-    problem = helper().inventory_problem(doc)
+    problem = k3_inventory.inventory_problem(doc)
     if problem is not None:
         raise Refused(f"no comparison: the {which} inventory is of another form: {problem}")
     return doc
@@ -134,7 +100,7 @@ def _shown(entry: Mapping | None) -> str:
 
 
 def _projects() -> tuple[str, ...]:
-    return tuple(project for project, _sources in helper().PROJECTS)
+    return tuple(project for project, _sources in k3_inventory.PROJECTS)
 
 
 def compare_builds(
@@ -144,7 +110,7 @@ def compare_builds(
     ``added``. :class:`Refused` when no comparison can be made, in this order: a claimed commit not 40 hex or ``added``
     of another form; either inventory unreadable (:func:`read_inventory`) or of another commit than claimed; the eight
     required targets not exiting 0; a tool, configuration or missing-package error; checks that are not BASE's."""
-    why = helper().targets_refusal(list(added))
+    why = k3_inventory.targets_refusal(list(added))
     if why is not None:
         raise Refused(f"--added: {why}")
     docs = {}
@@ -255,12 +221,12 @@ def negative_control(base: bytes | None, head: bytes | None, *, base_commit: str
                 "check": (f"check `{check}` passes at BASE and exits 1 at HEAD",)}
     got, exits, reasons = {}, {}, []
     for item, altered in (("file", file_copy), ("check", check_copy)):
-        result = compare_builds(base, helper().dumps(altered), added, base_commit=base_commit, head_commit=head_commit)
+        result = compare_builds(base, k3_inventory.dumps(altered), added, base_commit=base_commit, head_commit=head_commit)
         got[item] = tuple(refusal for refusal in result.refusals if refusal not in real.refusals)
         if result.passed or got[item] != expected[item]:
             reasons.append(f"the copy with the {item} lost adds the refusals {list(got[item])!r}, not "
                            f"{list(expected[item])!r}")
-        exits[item] = {which: {name: doc["commands"][name]["exit"] for name in helper().KEEP_GOING}
+        exits[item] = {which: {name: doc["commands"][name]["exit"] for name in k3_inventory.KEEP_GOING}
                        for which, doc in (("BASE", base_doc), ("HEAD", altered))}
         for which, values in exits[item].items():
             if not any(values.values()):

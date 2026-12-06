@@ -1,6 +1,6 @@
 """Tests of ``workbench.py`` and of ``build/workbench.sh``'s helper, request and loop (plan.md v23, G1).
 
-Inputs as production makes them: the helper is the Python of workbench.sh's heredoc (``workbench.helper_source``),
+Inputs as production makes them: the helper is the staged workbench_sync.py module,
 written out and run with ``python3`` on temporary trees, as the Job runs it; each request is the tarball that
 ``workbench.request_tarball`` (send's writer) makes, extracted with GNU tar as the Job extracts it. send's and wait's
 jj, gcloud and kubectl are fakes that answer in the shapes those tools print: jj 0.46's ``diff --name-only`` and
@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 
 import workbench as wb
+import workbench_sync
 
 BENCH = Path(__file__).resolve().parent
 SCRIPT = BENCH / "build" / "workbench.sh"
@@ -71,9 +72,9 @@ def snapshot(root: Path) -> dict:
 
 @pytest.fixture
 def helper(tmp_path) -> Path:
-    """workbench.sh's helper, written out as the script writes it."""
+    """The exact module bytes staged for the Job."""
     path = tmp_path / "wb-helper.py"
-    path.write_text(wb.helper_source(SCRIPT.read_text(encoding="utf-8")))
+    path.write_bytes(Path(workbench_sync.__file__).read_bytes())
     return path
 
 
@@ -640,13 +641,13 @@ def test_jj_failure_is_a_refusal(tmp_path, work):
 
 
 def test_send_and_the_sync_share_one_path_rule(helper):
-    """send checks each path with ``path_refusal`` of the helper that workbench.sh writes, not with a copy of it."""
+    """send and the staged pod module check paths with the same rule."""
     paths = ["", "/a", "a/../b", ".git", ".git/x", "a//b", "./a", "a/", "a\nb", "ok/path.v"]
     program = (f"import json, runpy; rule = runpy.run_path({str(helper)!r})['path_refusal']; "
                f"print(json.dumps([rule(p) for p in {paths!r}]))")
     done = subprocess.run(["python3", "-c", program], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     pod = json.loads(done.stdout)
-    assert pod == [wb.helper().path_refusal(path) for path in paths]
+    assert pod == [workbench_sync.path_refusal(path) for path in paths]
     assert pod == ["is empty", "is absolute", "holds a '..' segment", "is below .git/", "is below .git/",
                    "holds an empty or '.' segment", "holds an empty or '.' segment", "holds an empty or '.' segment",
                    "holds a NUL or a newline", None]

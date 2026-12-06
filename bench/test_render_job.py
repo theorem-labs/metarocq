@@ -18,6 +18,9 @@ import io
 import json
 import math
 import shutil
+import os
+import subprocess
+import sys
 from fractions import Fraction
 from pathlib import Path
 
@@ -26,6 +29,7 @@ import pytest
 import bet1402
 import check_run as cr
 import h1
+import host_ops
 import ledger
 import make_f_rows
 import podreport
@@ -703,5 +707,51 @@ def test_bootstrap_fetch_all(tmp_path, built, answers, code, sleeps):
 
 
 def test_container_command_refuses_a_prelude_without_its_end():
-    with pytest.raises(rj.Refused, match="prelude"):
-        rj.container_command("#!/bin/sh\nset -eu\n")
+    with pytest.raises(host_ops.Refused, match="prelude"):
+        host_ops.container_command("#!/bin/sh\nset -eu\n", rj.BOOTSTRAP)
+
+
+def test_check_cli_renders_without_sibling_renderers(tmp_path):
+    from test_publication import minimal_checkout
+
+    checkout = minimal_checkout(tmp_path, "render_job.py")
+    path = tmp_path / "job.json"
+    argv = ["--object", FAST, "--kind", "object", "--profile", "none", "--build-tarball", BUILD_OBJECT,
+            "--build-sha256", BUILD_SHA, "--reports", "pre-drivers", "--session", SESSION, "--out", str(path)]
+    program = (
+        "import render_job, sys\n"
+        f"store = {{'results/BET-1402/builds/H1-F/build.json': {BUILD_JSON!r}}}\n"
+        "class Bucket:\n"
+        " def read(self, name): return store.get(name)\n"
+        " def list(self, prefix): return [name for name in store if name.startswith(prefix)]\n"
+        f"sys.exit(render_job.main({argv!r}, bucket=Bucket()))\n"
+    )
+    done = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=120,
+                          stdin=subprocess.DEVNULL, cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(checkout)})
+    assert (done.returncode, done.stderr) == (0, ""), done.stdout
+    job = json.loads(path.read_bytes())
+    assert _config(job)["build"]["object"] == BUILD_OBJECT
+
+
+def test_build_reader_resolves_one_complete_attempt(tmp_path, bucket, store):
+    import publication
+    from test_publication import COMMIT, PREFIX, Store, files
+
+    artifacts = files(tmp_path, "build")
+    winner = publication.publish(Store(bucket), PREFIX, "build.json", COMMIT, artifacts, attempt="winner")
+    store[PREFIX + "/metarocq.tar.gz"] = b"historical partial tarball"
+    sha = hashlib.sha256(artifacts["metarocq.tar.gz"].read_bytes()).hexdigest()
+    read = rj.read_build(bucket, PREFIX + "/metarocq.tar.gz", sha)
+    assert read == rj.read_build(bucket, winner + "/metarocq.tar.gz", sha)
+    assert (read.object, read.build_json_object, read.commit) == (
+        winner + "/metarocq.tar.gz", winner + "/build.json", COMMIT)
+
+
+def test_build_reader_refuses_other_commit_reference(tmp_path, bucket):
+    import publication
+    from test_publication import COMMIT, Store, files
+
+    prefix = host_ops.build_output("2" * 40, False)
+    publication.publish(Store(bucket), prefix, "build.json", COMMIT, files(tmp_path, "build"), attempt="winner")
+    with pytest.raises(publication.Refused, match="reference is of commit"):
+        rj.read_build(bucket, prefix + "/metarocq.tar.gz", "a" * 64)

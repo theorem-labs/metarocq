@@ -30,11 +30,10 @@ Host side (Python 3.13, ``BET2428_GT_E68F`` set):
   ``ledger.stamp_intent``; ``--stage`` writes its driver files, create-only, to ``in/bet/bet2428/driver/<sha256>/``.
 - ``render-plugin --commit <40 hex of bet-2428/probe> --session <id> [--stage] --out job.json``: the plugin's build
   Job in ``builds-bet`` (``bet2428-bench-diagnostic-build-<12 hex>-``), which writes
-  ``results/BET-2428/bench/build-outputs/<commit>-diagnostic-plugin/`` (``diagnostic-plugin.tar.gz``, its sha256,
-  ``build.log`` and ``plugin.json`` last). It is not ``bench/build/render_build.py``'s: that renderer keys each Job's
-  kind, deadline and script by a closed table of its three Jobs (build, guard, TERM test), so a fourth Job would
-  change it; this file reuses its public parts (``git_archive``, ``source_tarball``, ``gcs_block``, ``stage``,
-  ``write_out``) and its Job's shape.
+  ``results/BET-2428/bench/build-outputs/<commit>-diagnostic-plugin/``. The shared publisher uploads
+  ``diagnostic-plugin.tar.gz``, its sha256, ``build.log`` and the unchanged ``plugin.json`` into one immutable attempt,
+  then creates the completion reference. Host operations (``git_archive``, ``source_tarball``, ``gcs_block``,
+  ``stage``, ``write_out``) come directly from ``host_ops``, never a sibling renderer.
 
 Each prints the manifest's sha256 and the ``ledger.py create`` command, and never submits. Exit 0: written; 1:
 refused (``refused: <reason>``); 2: a usage error, which includes any argument this file does not define (a custom
@@ -58,7 +57,6 @@ import json
 import os
 import posixpath
 import re
-import shlex
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -516,18 +514,6 @@ def pod_main(environ: Mapping[str, str], *, transport=None, directory: str = DRI
 # --- the host: the Jobs -----------------------------------------------------------------------------------------------
 
 
-def _render_build():
-    """``bench/build/render_build.py`` (its ``git_archive``, ``source_tarball``, ``gcs_block``, ``stage`` and
-    ``write_out``), loaded once by ``render_job``'s loader."""
-    import render_job
-
-    return render_job._render_build()
-
-
-def gs(name: str) -> str:
-    return f"gs://{BUCKET}/{name}"
-
-
 def driver_object(sha256: str, name: str) -> str:
     import check_run
 
@@ -580,21 +566,16 @@ def config_doc(preset: str, *, build: Mapping, plugin: Mapping, staged: Mapping[
 
 
 def container_command() -> list:
-    """BET-1402's strict cgroup prelude (``render_job.container_command``) with :data:`BOOTSTRAP` as its last
-    line in place of ``render_job``'s bootstrap."""
+    """BET-1402's strict cgroup prelude with the diagnostic bootstrap."""
     import bet1402
-    import render_job
+    import host_ops
 
     submit = bet1402.load("submit")
     try:
         prelude = submit.read_at_commit(bet1402.COMMIT, submit.PRELUDE_PATH).decode("utf-8")
     except submit.Failed as error:
         raise Refused(str(error)) from None
-    shell, flag, text = render_job.container_command(prelude)
-    theirs = f"exec python3 -I -c {shlex.quote(render_job.BOOTSTRAP)}\n"
-    if not text.endswith(theirs):
-        raise Refused("render_job.container_command's text does not end in its bootstrap")
-    return [shell, flag, text[: -len(theirs)] + f"exec python3 -I -c {shlex.quote(BOOTSTRAP)}\n"]
+    return host_ops.container_command(prelude, BOOTSTRAP)
 
 
 def render(config: dict, *, name: str, session: str, command: list) -> dict:
@@ -654,23 +635,40 @@ def render(config: dict, *, name: str, session: str, command: list) -> dict:
     }
 
 
+def resolved_tarball(bucket, tarball: str, marker: str) -> str:
+    """Resolve a build or plugin output once, before the capture pins its tarball."""
+    import host_ops
+
+    prefix, slash, name = tarball.rpartition("/")
+    expected = "metarocq.tar.gz" if marker == "build.json" else "diagnostic-plugin.tar.gz"
+    if not slash or name != expected or tarball.startswith("gs://"):
+        raise Refused(f"tarball {tarball!r} is not an object .../{expected} of gs://{BUCKET}")
+    folder = host_ops.resolve_output(bucket, prefix, marker)
+    if folder is None:
+        raise Refused(f"{host_ops.gs(prefix)}/{marker} is absent: that build is not done")
+    return folder + "/" + name
+
+
 def plugin_output(commit: str) -> str:
     """The plugin build's folder, without its final slash: ``results/BET-2428/bench/build-outputs/<commit>
     -diagnostic-plugin``."""
-    return _render_build().build_output(commit, False) + PLUGIN_OUTPUT_SUFFIX
+    import host_ops
+
+    return host_ops.build_output(commit, False) + PLUGIN_OUTPUT_SUFFIX
 
 
 def plugin_build_script() -> str:
     """The plugin build's container script: build.sh's GCS client block, ``reports.sh``, then
     ``DiagnosticPlugin/build_job.sh``."""
-    rb = _render_build()
+    import host_ops
+
     try:
-        build = (rb.HERE / "build.sh").read_text(encoding="utf-8")
-        reports = (rb.HERE / "reports.sh").read_text(encoding="utf-8")
+        build = (host_ops.BUILD_DIR / "build.sh").read_text(encoding="utf-8")
+        reports = (host_ops.BUILD_DIR / "reports.sh").read_text(encoding="utf-8")
         job = (Path(HERE) / PLUGIN_DIR / "build_job.sh").read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as error:
         raise Refused(f"a script of the plugin build cannot be read: {error}") from None
-    return rb.gcs_block(build) + "\n" + reports + "\n" + job
+    return host_ops.gcs_block(build) + "\n" + reports + "\n" + job
 
 
 def plugin_build_manifest(commit: str, *, source_sha256: str, podreport_sha256: str, session: str) -> dict:
@@ -680,7 +678,7 @@ def plugin_build_manifest(commit: str, *, source_sha256: str, podreport_sha256: 
     import h1
     import ledger
 
-    rb = _render_build()
+    import host_ops
     labels = {ledger.ISSUE_LABEL: ledger.ISSUE, ledger.KIND_LABEL: PLUGIN_KIND, SESSION_LABEL: session}
     title = {SESSION_TITLE_ANNOTATION: SESSION_TITLE}
     resources = {"cpu": "2", "memory": "8Gi", "ephemeral-storage": "16Gi"}
@@ -688,12 +686,13 @@ def plugin_build_manifest(commit: str, *, source_sha256: str, podreport_sha256: 
         {"name": "BASH_ENV", "value": ""},
         {"name": "COMMIT", "value": commit},
         {"name": "IMAGE_DIGEST", "value": h1.IMAGE_DIGEST},
-        {"name": "SOURCE", "value": gs(rb.source_tarball(commit))},
+        {"name": "SOURCE", "value": host_ops.gs(host_ops.source_tarball(commit))},
         {"name": "SOURCE_SHA256", "value": source_sha256},
-        {"name": "DEST", "value": gs(plugin_output(commit))},
+        {"name": "DEST", "value": host_ops.gs(plugin_output(commit))},
         {"name": "NODE_NAME", "valueFrom": {"fieldRef": {"fieldPath": "spec.nodeName"}}},
-        {"name": "PODREPORT", "value": gs(rb.podreport_object(podreport_sha256))},
+        {"name": "PODREPORT", "value": host_ops.gs(host_ops.podreport_object(podreport_sha256))},
         {"name": "PODREPORT_SHA256", "value": podreport_sha256},
+        *host_ops.helper_env("publication.py", "PUBLICATION"),
     ]
     container = {
         "name": "build", "image": h1.image(), "command": ["/bin/bash", "-c"], "args": [plugin_build_script()],
@@ -703,12 +702,12 @@ def plugin_build_manifest(commit: str, *, source_sha256: str, podreport_sha256: 
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
-        "metadata": {"generateName": f"{NAME_PREFIX}build-{commit[:12]}-", "namespace": rb.NAMESPACE,
+        "metadata": {"generateName": f"{NAME_PREFIX}build-{commit[:12]}-", "namespace": host_ops.BUILD_NAMESPACE,
                      "labels": labels, "annotations": title},
         "spec": {
             "backoffLimit": 1,
             "podReplacementPolicy": "Failed",
-            "ttlSecondsAfterFinished": rb.TTL_SECONDS,
+            "ttlSecondsAfterFinished": host_ops.TTL_SECONDS,
             "activeDeadlineSeconds": PLUGIN_DEADLINE_SECONDS,
             "podFailurePolicy": {"rules": [{"action": "Count", "onPodConditions": [{"type": "DisruptionTarget"}]}]},
             "template": {
@@ -759,15 +758,19 @@ def main(argv: list[str] | None = None, *, bucket=None, new_intent: Callable[[],
     def say(line: str) -> None:
         print(line, file=out, flush=True)
 
-    rb = _render_build()
+    import host_ops
+    import publication
     try:
         if not _SESSION.fullmatch(args.session):
             raise Refused(f"--session {args.session!r} is not an omp session id")
         intent = new_intent()
         if args.command == "render":
             staged = staged_files(args.preset)
-            config = config_doc(args.preset, build={"object": args.build_tarball, "sha256": args.build_sha256},
-                                plugin={"object": args.plugin_tarball, "sha256": args.plugin_sha256}, staged=staged)
+            bucket = bucket or ledger.GcloudBucket()
+            build = resolved_tarball(bucket, args.build_tarball, "build.json")
+            plugin = resolved_tarball(bucket, args.plugin_tarball, "plugin.json")
+            config = config_doc(args.preset, build={"object": build, "sha256": args.build_sha256},
+                                plugin={"object": plugin, "sha256": args.plugin_sha256}, staged=staged)
             manifest = render(config, name=f"{NAME_PREFIX}{intent}", session=args.session, command=container_command())
             deadline, namespace = DEADLINE_SECONDS, NAMESPACE
             objects = [(entry["object"], staged[name]) for name, entry in config["driver"].items()]
@@ -775,26 +778,28 @@ def main(argv: list[str] | None = None, *, bucket=None, new_intent: Callable[[],
         else:
             if not _COMMIT.fullmatch(args.commit):
                 raise Refused(f"--commit {args.commit!r} is not 40 hex")
-            source = rb.git_archive(args.commit)
+            source = host_ops.git_archive(args.commit)
             podreport_bytes = (Path(HERE) / "podreport.py").read_bytes()
             podreport_sha = hashlib.sha256(podreport_bytes).hexdigest()
             manifest = plugin_build_manifest(args.commit, source_sha256=hashlib.sha256(source).hexdigest(),
                                              podreport_sha256=podreport_sha, session=args.session)
-            deadline, namespace = PLUGIN_DEADLINE_SECONDS, rb.NAMESPACE
-            objects = [(rb.source_tarball(args.commit), source), (rb.podreport_object(podreport_sha), podreport_bytes)]
+            deadline, namespace = PLUGIN_DEADLINE_SECONDS, host_ops.BUILD_NAMESPACE
+            objects = [(host_ops.source_tarball(args.commit), source),
+                       (host_ops.podreport_object(podreport_sha), podreport_bytes),
+                       host_ops.helper_input("publication.py")]
         manifest = ledger.stamp_intent(manifest, intent, ledger.PRE_DRIVERS)
         ledger.check_manifest(manifest, namespace, deadline)
         data = podreport.dumps(manifest)
         if args.stage:
-            rb.stage(bucket or ledger.GcloudBucket(), objects, say)
-        rb.write_out(args.out, data)
-    except (Refused, rb.Refused, ledger.Refused, bet1402.Refused, h1.Refused) as refusal:
+            host_ops.stage(bucket or ledger.GcloudBucket(), objects, say)
+        host_ops.write_out(args.out, data)
+    except (Refused, host_ops.Refused, publication.Refused, ledger.Refused, bet1402.Refused, h1.Refused) as refusal:
         say(f"refused: {refusal}")
         return 1
     out_path = args.out.resolve()
     kind = KIND if args.command == "render" else PLUGIN_KIND
     say(f"{kind} Job, intent {intent}, namespace {namespace}, activeDeadlineSeconds {deadline}")
-    say("inputs: " + "; ".join(f"{gs(name)} sha256 {hashlib.sha256(body).hexdigest()}" for name, body in objects)
+    say("inputs: " + "; ".join(f"{host_ops.gs(name)} sha256 {hashlib.sha256(body).hexdigest()}" for name, body in objects)
         + ("" if args.stage else " (not staged here: --stage writes them, create-only)"))
     say(f"wrote {out_path} ({len(data)} bytes): sha256 {hashlib.sha256(data).hexdigest()}")
     say(f"submit: python3 {Path(ledger.__file__).resolve()} create --manifest {out_path} --namespace {namespace} "

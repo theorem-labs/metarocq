@@ -2,14 +2,16 @@
 # script is build.sh's GCS client block, then ../build/reports.sh, then this file (capture_diagnostics.py
 # render-plugin). Inputs: SOURCE (the git archive of a bet-2428/probe commit, staged under
 # in/bet/bet2428/build-inputs/), SOURCE_SHA256, COMMIT, IMAGE_DIGEST, DEST (results/BET-2428/bench/build-outputs/
-# <commit>-diagnostic-plugin). Outputs, each create-only: diagnostic-plugin.tar.gz (bench/DiagnosticPlugin after
-# make, its src/ and theories/), its sha256, build.log and plugin.json, last; on failure build.log under
-# failed/<pod>/. The pod's time reports come from reports.sh.
+# <commit>-diagnostic-plugin). Outputs, each create-only in a fresh immutable attempt: diagnostic-plugin.tar.gz
+# (bench/DiagnosticPlugin after make, its src/ and theories/), its sha256, build.log and plugin.json; then the final
+# completion reference. On failure, build.log under failed/<pod>/. The pod's time reports come from reports.sh.
 set -uo pipefail
 umask 022
 : "${COMMIT:?}" "${SOURCE:?}" "${SOURCE_SHA256:?}" "${DEST:?}" "${IMAGE_DIGEST:?}"
 OUT=/scratch/out SRC=/scratch/src
 mkdir -p "$OUT" "$SRC"
+python3 /scratch/gcs.py get "$PUBLICATION" /scratch/publication.py || exit 2
+echo "$PUBLICATION_SHA256  /scratch/publication.py" | sha256sum -c - || exit 2
 
 main() {
   echo "pod=$HOSTNAME node=${NODE_NAME:-unknown} commit=$COMMIT image_digest=$IMAGE_DIGEST"
@@ -33,9 +35,9 @@ main() {
 }
 
 work() {
-  python3 /scratch/gcs.py exists "$DEST/plugin.json"; rc=$?
+  finished=$(python3 /scratch/publication.py resolve "$DEST" plugin.json "$COMMIT"); rc=$?
   case $rc in
-    0) echo "already built: $DEST/plugin.json"; exit 0 ;;
+    0) echo "already built: $finished/plugin.json"; exit 0 ;;
     1) ;;
     *) echo "cannot read $DEST (rc $rc); refusing"; exit 3 ;;
   esac
@@ -43,10 +45,10 @@ work() {
   echo "main exit $rc"
   put() { python3 /scratch/gcs.py put "$1" "$2"; }
   if [ "$rc" = 0 ] && [ -f "$OUT/ok" ]; then
-    put /scratch/diagnostic-plugin.tar.gz "$DEST/diagnostic-plugin.tar.gz" || exit 4
-    put "$OUT/diagnostic-plugin.tar.gz.sha256" "$DEST/diagnostic-plugin.tar.gz.sha256" || exit 4
-    put "$OUT/build.log" "$DEST/build.log" || exit 4
-    put "$OUT/plugin.json" "$DEST/plugin.json" || exit 4
+    python3 /scratch/publication.py publish "$DEST" plugin.json "$COMMIT" \
+      "diagnostic-plugin.tar.gz=/scratch/diagnostic-plugin.tar.gz" \
+      "diagnostic-plugin.tar.gz.sha256=$OUT/diagnostic-plugin.tar.gz.sha256" \
+      "build.log=$OUT/build.log" "plugin.json=$OUT/plugin.json" || exit 4
     exit 0
   fi
   put "$OUT/build.log" "$DEST/failed/$HOSTNAME/build.log"

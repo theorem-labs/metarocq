@@ -40,6 +40,7 @@ from typing import NamedTuple
 import bet1402
 import capture_diagnostics
 import check_run
+import publication
 
 # --- 5.6: the facts for the price -------------------------------------------------------------------------------------
 
@@ -395,6 +396,10 @@ def _guard_names(folder: Path) -> tuple[tuple[str, ...], frozenset]:
     ``axioms`` (``assumption_roots``, ``assumption_blocks``, ``parse_assumptions``): its exit file must read 0 and its
     blocks must print exactly ``roots.txt``'s roots, in order. :class:`Refused` otherwise."""
     axioms = bet1402.load("axioms")
+    try:
+        folder = publication.local_folder(Path(folder), "pod-facts.txt")
+    except (publication.Refused, OSError) as error:
+        raise Refused(f"{folder}: {error}") from None
     texts = {}
     for name in GUARD_FILES:
         try:

@@ -24,7 +24,7 @@ independent sample index: the config (format ``check_run.CONFIG_FORMAT``) carrie
 before the sample index had that one), sample 2 and above end in ``-sample<N>``. A retry of a sample renders the same
 index; the full-object probe that a declaration run names by default is sample 1's.
 
-``--stage`` first writes, create-only (an object there with other bytes is refused; ``render_build.stage``),
+``--stage`` first writes, create-only (an object there with other bytes is refused; ``host_ops.stage``),
 ``check_run.py`` and ``podreport.py`` of ``bench/``, BET-1402's ``runner.py`` and ``setup_gate.py`` and
 ``answers/r188/objects.json`` at ``e68f6769c57e`` (``git show``), and the private fixture store's ``f_rows.json``
 (``private_fixtures.root()``: it names the r188 answer's content, kept out of this public repository), each to
@@ -36,13 +36,10 @@ prints its sha256 and the ``ledger.py create`` command that submits it. Exit 0: 
 from __future__ import annotations
 
 import argparse
-import functools
 import hashlib
-import importlib.util
 import json
 import math
 import re
-import shlex
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from fractions import Fraction
@@ -58,6 +55,8 @@ import check_run  # noqa: E402
 import h1  # noqa: E402
 import ledger  # noqa: E402
 import podreport  # noqa: E402
+import host_ops  # noqa: E402
+import publication  # noqa: E402
 import private_fixtures  # noqa: E402
 
 NAMESPACE = "grade"
@@ -156,19 +155,6 @@ class Refused(Exception):
     """The render is refused: the message names the input and the cause."""
 
 
-@functools.cache
-def _render_build():
-    """``bench/build/render_build.py``, for its ``stage`` and ``write_out`` (one owner of each)."""
-    spec = importlib.util.spec_from_file_location("bet2428_render_build", BENCH / "build" / "render_build.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def gs(name: str) -> str:
-    return f"gs://{ledger.BUCKET}/{name}"
-
-
 # --- 5.12: the deadline of a bench Job -----------------------------------------------------------------------------
 
 
@@ -226,20 +212,6 @@ def job_deadline_for(runs: Sequence[DeadlineRun], *, planted_deadline: object = 
 # --- the Job ---------------------------------------------------------------------------------------------------------
 
 
-def container_command(prelude: str) -> list:
-    """BET-1402's command (``submit.container_command``: the strict cgroup prelude through its last line) with
-    :data:`BOOTSTRAP` in place of BET-1402's bootstrap."""
-    submit = bet1402.load("submit")
-    try:
-        shell, flag, text = submit.container_command(prelude)
-    except submit.Refused as refusal:
-        raise Refused(f"the prelude: {refusal}") from None
-    theirs = f"exec python3 -I -c {shlex.quote(submit.BOOTSTRAP)}\n"
-    if not text.endswith(theirs):
-        raise Refused("submit.container_command's text does not end in its bootstrap")
-    return [shell, flag, text[: -len(theirs)] + f"exec python3 -I -c {shlex.quote(BOOTSTRAP)}\n"]
-
-
 class Build(NamedTuple):
     object: str
     sha256: str
@@ -249,27 +221,31 @@ class Build(NamedTuple):
 
 
 def read_build(bucket: ledger.Bucket, tarball: str, sha256: str) -> Build:
-    """The build of ``tarball`` (an object of the bucket) with sha256 ``sha256``: its ``build.json`` beside it, read
-    once, must be format 1 of the tarball ``metarocq.tar.gz``, built on H1's image, with its 40-hex ``commit`` (the
-    commit the build built; never its ``checker``). :class:`Refused` names the object and the cause."""
+    """Resolve one complete build of ``tarball`` with sha256 ``sha256``, then read its unchanged ``build.json``:
+    format 1, tarball ``metarocq.tar.gz``, H1's image, and its 40-hex ``commit`` (the commit built, never its
+    ``checker``). :class:`Refused` names the object and the cause."""
     if not _SHA256.fullmatch(sha256 or ""):
         raise Refused(f"--build-sha256 {sha256!r} is not 64 hex")
     if not tarball.endswith("/metarocq.tar.gz") or tarball.startswith("gs://"):
         raise Refused(f"--build-tarball {tarball!r} is not an object .../metarocq.tar.gz of gs://{ledger.BUCKET}")
+    prefix = tarball.rpartition("/")[0]
+    resolved = host_ops.resolve_output(bucket, prefix, "build.json")
+    if resolved is not None:
+        tarball = resolved + "/metarocq.tar.gz"
     name = tarball.rpartition("/")[0] + "/build.json"
     try:
         data = bucket.read(name)
     except ledger.BucketError as error:
-        raise Refused(f"the read of {gs(name)} failed: {error}") from None
+        raise Refused(f"the read of {host_ops.gs(name)} failed: {error}") from None
     if not data:
-        raise Refused(f"{gs(name)} is absent or empty")
+        raise Refused(f"{host_ops.gs(name)} is absent or empty")
     try:
         record = json.loads(data)
     except ValueError as error:
-        raise Refused(f"{gs(name)} is not JSON: {error}") from None
+        raise Refused(f"{host_ops.gs(name)} is not JSON: {error}") from None
     shape = isinstance(record, dict) and record.get("format") == 1 and record.get("tarball") == "metarocq.tar.gz"
     if not shape or record.get("host_image_digest") != h1.IMAGE_DIGEST or not re.fullmatch(r"[0-9a-f]{40}", str(record.get("commit"))):
-        raise Refused(f"{gs(name)} is not the build.json (format 1, tarball metarocq.tar.gz, H1's image, a commit) of a build")
+        raise Refused(f"{host_ops.gs(name)} is not the build.json (format 1, tarball metarocq.tar.gz, H1's image, a commit) of a build")
     return Build(tarball, sha256, name, hashlib.sha256(data).hexdigest(), record["commit"])
 
 
@@ -577,7 +553,6 @@ def main(
     def say(line: str) -> None:
         print(line, file=out, flush=True)
 
-    rb = _render_build()
     try:
         folder = REPORTS[args.reports]
         if not _SESSION.fullmatch(args.session):
@@ -611,7 +586,7 @@ def main(
             check_run.parse_config(json.dumps(config))
         except check_run.ConfigRefused as refusal:
             raise Refused(f"the pod would refuse this config: {refusal}") from None
-        command = container_command(_at_commit(bet1402.load("submit").PRELUDE_PATH).decode("utf-8"))
+        command = host_ops.container_command(_at_commit(bet1402.load("submit").PRELUDE_PATH).decode("utf-8"), BOOTSTRAP)
         instance_type = instance_type_of(args.object, rows) if args.instance_type else None
         intent = new_intent()
         manifest = render(config, name=f"{NAME_PREFIX}{intent}", session=args.session, deadline=deadline,
@@ -624,20 +599,20 @@ def main(
         objects = [(entry["object"], staged[name]) for name, entry in
                    [*config["driver"].items(), ("objects.json", config["objects"]), ("f_rows.json", config["f_rows"])]]
         if args.stage:
-            rb.stage(bucket, objects, say)
-        rb.write_out(args.out, data)
-    except (Refused, rb.Refused, ledger.Refused, bet1402.Refused, h1.Refused) as refusal:
+            host_ops.stage(bucket, objects, say)
+        host_ops.write_out(args.out, data)
+    except (Refused, host_ops.Refused, publication.Refused, ledger.Refused, bet1402.Refused, h1.Refused) as refusal:
         say(f"refused: {refusal}")
         return 1
     say(f"{KIND} Job {manifest['metadata']['name']}, intent {intent}, namespace {NAMESPACE}, "
         f"activeDeadlineSeconds {deadline} (5.12 gives {computed}), reports {ledger.ROOT}{folder}"
         + (f", planted {mode}" if mode else "") + (", probe build" if args.probe else "")
         + (f", instance type {instance_type}" if instance_type else ""))
-    say(f"build {gs(build.object)} sha256 {build.sha256}, commit {build.commit}, build.json sha256 {build.build_json_sha256}")
+    say(f"build {host_ops.gs(build.object)} sha256 {build.sha256}, commit {build.commit}, build.json sha256 {build.build_json_sha256}")
     for run in runs:
         say(f"run {run['run_id']}: sample {run['sample']}, caps {run['caps']}, run directory "
-            f"{gs(check_run.run_dir(run['run_id']))}")
-    say("staged files: " + "; ".join(f"{gs(name)} sha256 {hashlib.sha256(body).hexdigest()}" for name, body in objects)
+            f"{host_ops.gs(check_run.run_dir(run['run_id']))}")
+    say("staged files: " + "; ".join(f"{host_ops.gs(name)} sha256 {hashlib.sha256(body).hexdigest()}" for name, body in objects)
         + ("" if args.stage else " (not staged here: --stage writes them, create-only)"))
     out_path = args.out.resolve()
     say(f"wrote {out_path} ({len(data)} bytes): sha256 {hashlib.sha256(data).hexdigest()}")

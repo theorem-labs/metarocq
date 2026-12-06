@@ -11,7 +11,7 @@ compiles, one at a time, the requests this tool sends it, and returns each log.
   ``D`` for an absent one). Refused: an intent that is not ``ledger.check_intent_id``'s, a ``--base`` that is not 40
   lower-case hex, an empty ``--cmd``, a rename that jj shows (``--name-only`` lists only its new path, so its old one
   would stay in the workbench's tree), a symbolic link or a directory, and a path or ``--output`` that the workbench's
-  own path rule refuses (``path_refusal`` of the helper in ``workbench.sh``: empty, absolute, a ``..``, ``.`` or empty
+  own path rule refuses (``workbench_sync.path_refusal``: empty, absolute, a ``..``, ``.`` or empty
   segment, below ``.git/``). n is one more than the largest ``<n>.tar.gz`` below
   ``gs://theorem-build-io/in/bet/bet2428/workbench/<ID>/`` (1 when there is none); a listing that fails, holds
   ``stop`` or another name, or lacks a number below its largest is refused. The tarball is built under ``$TMPDIR`` and
@@ -39,7 +39,6 @@ Every jj, gcloud and kubectl call has a timeout. Exit: ``send`` and ``stop``, 0 
 from __future__ import annotations
 
 import argparse
-import functools
 import gzip
 import hashlib
 import io
@@ -53,7 +52,6 @@ import tarfile
 import tempfile
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from types import ModuleType
 from typing import NamedTuple
 
 BENCH = Path(__file__).resolve().parent
@@ -62,16 +60,13 @@ if __name__ == "__main__":  # run as a script: its siblings are in bench/
 
 import ledger  # noqa: E402
 import node_types  # noqa: E402
+import workbench_sync
 
 BUCKET = ledger.BUCKET
 #: The workbench's folders: requests and ``stop`` below ``IN_PREFIX<intent>/`` (workbench.sh's ``WB_IN``), its outputs
 #: below ``OUT_PREFIX<intent>/`` (``WB_OUT``); render_build.py gives the Job both.
 IN_PREFIX = "in/bet/bet2428/workbench/"
 OUT_PREFIX = ledger.ROOT + "bench/workbench/"
-SCRIPT = BENCH / "build" / "workbench.sh"
-#: The heredoc of workbench.sh that writes its helper.
-HELPER_START = "cat > /scratch/wb-helper.py <<'WBPY'\n"
-HELPER_END = "\nWBPY\n"
 #: The builds-bet worker that runs the workbench's pod: its context, its kubeconfig below ``$TMPDIR``, the namespace.
 WORKER = next(source for source in node_types.SOURCES if source.namespace == "builds-bet")
 STOP = "stop"
@@ -130,29 +125,6 @@ def output_folder(intent: str) -> str:
     return f"{OUT_PREFIX}{intent}/"
 
 
-def helper_source(script: str) -> str:
-    """The Python that workbench.sh's heredoc writes to /scratch/wb-helper.py."""
-    if script.count(HELPER_START) != 1:
-        raise Refused(f"workbench.sh does not hold the line {HELPER_START.strip()!r} exactly once")
-    start = script.index(HELPER_START) + len(HELPER_START)
-    end = script.find(HELPER_END, start - 1)
-    if end < 0:
-        raise Refused("workbench.sh's helper heredoc has no closing WBPY line")
-    return script[start : end + 1]
-
-
-@functools.cache
-def helper() -> ModuleType:
-    """workbench.sh's helper as a module, so ``send`` checks each path with the rule the pod's sync checks again."""
-    try:
-        text = SCRIPT.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as error:
-        raise Refused(f"{SCRIPT} cannot be read: {error}") from None
-    module = ModuleType("wb_helper")
-    exec(compile(helper_source(text), f"{SCRIPT}:wb-helper.py", "exec"), module.__dict__)
-    return module
-
-
 def _call(run: Callable, argv: list[str], *, seconds: int, what: str, cwd: Path | None = None):
     try:
         return run(argv, capture_output=True, timeout=seconds, stdin=subprocess.DEVNULL, cwd=cwd)
@@ -189,7 +161,7 @@ def _jj(run: Callable, repo: Path, *args: str) -> str:
 
 
 def check_path(path: str, what: str) -> None:
-    why = helper().path_refusal(path)
+    why = workbench_sync.path_refusal(path)
     if why is not None:
         raise Refused(f"{what} {path!r} {why}")
 
@@ -346,8 +318,8 @@ def send(args: argparse.Namespace, *, run: Callable, environ: Mapping[str, str],
         check_path(path, "--output")
     if len(set(outputs)) != len(outputs):
         raise Refused(f"--output names a path twice: {outputs}")
-    if helper().MISSING in outputs:
-        raise Refused(f"--output {helper().MISSING!r} is the name of the member that lists the missing outputs")
+    if workbench_sync.MISSING in outputs:
+        raise Refused(f"--output {workbench_sync.MISSING!r} is the name of the member that lists the missing outputs")
     repo = Path(args.repo).resolve()
     if not repo.is_dir():
         raise Refused(f"--repo {args.repo} is not a directory")

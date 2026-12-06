@@ -1,7 +1,7 @@
 """Tests of ``k3.py``: check k3 of Verification document v4 (plan.md v25, T6 and 5.8), one case per rule-table row.
 
 Inputs as production makes them. Each inventory is written by build.sh's own ``k3_build`` (its text, run by bash) and
-its inventory helper (the heredoc, run with python3), over a tree of F's real files (``git archive`` of F); only
+its inventory helper (the staged k3_inventory.py module, run with python3), over a tree of F's real files (``git archive`` of F); only
 ``make`` and the check scripts are fakes (bash functions), which print logs in the forms GNU make and Rocq print and
 create the ``.vo`` files a compile makes. F's two erasure errors are F's real ones, copied from workbench
 ``da8f74685bed``'s ``base/log.txt`` (``make -j16 all`` at F on H1, 2026-12-06, lines 36353-38295); the other outcomes
@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 import k3
+import k3_inventory as H
 import x4_record as xr
 
 F = "66799c56d6f73adcaef876c1328b96e2180c5837"
@@ -33,8 +34,7 @@ HEAD = "1" * 40
 BENCH = Path(k3.__file__).resolve().parent
 REPO = BENCH.parent
 GUARD = BENCH / "fixtures" / "record" / "guard-axioms"
-SCRIPT = k3.SCRIPT.read_text(encoding="utf-8")
-H = k3.helper()
+SCRIPT = (BENCH / "build" / "build.sh").read_text(encoding="utf-8")
 #: A constructed inherited toolchain OCAMLPATH (H1's real one is read by the first k3 build).
 INHERITED = "/opt/opam-root/harness/lib"
 
@@ -236,7 +236,7 @@ class Tree:
             (fake / f"{key}.log").write_text(answer["log"], encoding="utf-8")
             (fake / f"{key}.files").write_text("".join(f"{path}\n" for path in answer["files"]))
         helper = self.root / "k3-inventory.py"
-        helper.write_text(k3.helper_source(SCRIPT), encoding="utf-8")
+        helper.write_bytes(Path(H.__file__).read_bytes())
         q = shlex.quote
         program = (
             "set -uo pipefail\n" + FAKES + k3_definitions(helper) + "\n"
@@ -1140,3 +1140,25 @@ def test_assumptions_command_line_reuses_compare_assumptions():
     out = io.StringIO()
     assert k3.main(["assumptions", "--base", str(GUARD / "F-H1-r2"), "--head", str(GUARD / "F-H1-r2")], out=out) == 0
     assert out.getvalue().splitlines()[0].endswith(": passed: the same roots and names")
+
+
+def test_assumptions_resolves_downloaded_guard_attempt(tmp_path, bucket, store):
+    import publication
+    from test_publication import COMMIT, Store, files
+
+    original = GUARD / "F-H1-r2"
+    artifacts = files(tmp_path, "guard-input", "pod-facts.txt")
+    for name in ("roots.txt", "print-assumptions.out", "print-assumptions.exit"):
+        artifacts[name].write_bytes((original / name).read_bytes())
+    publication.publish(Store(bucket), "guard", "pod-facts.txt", COMMIT, artifacts, attempt="winner")
+    for name, raw in store.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+    folder = tmp_path / "guard"
+    # A stale direct-layout root must not replace anything in the selected attempt.
+    (folder / "roots.txt").write_text("unrelated legacy root\n")
+    assert xr.compare_assumptions(original, folder) == xr.compare_assumptions(original, original)
+    (folder / "attempts/winner/roots.txt").unlink()
+    with pytest.raises(xr.Refused, match="incomplete attempt: .*winner/roots.txt is absent"):
+        xr.compare_assumptions(original, folder)

@@ -12,6 +12,10 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import shlex
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -37,10 +41,19 @@ EVENTS = "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n"
 EVENTS_KILLED = "low 0\nhigh 0\nmax 3\noom 1\noom_kill 1\noom_group_kill 0\n"
 
 
-def _render(tmp_path, *args):
+@pytest.fixture
+def plugin_builds(bucket, store):
+    bench = Path(__file__).resolve().parent
+    store[F_BUILD["object"].rpartition("/")[0] + "/build.json"] = (bench / "build/fixtures/bet1402-H1-F-build.json").read_bytes()
+    store[PLUGIN["object"].rpartition("/")[0] + "/plugin.json"] = json.dumps({"commit": "c" * 40}).encode()
+    return bucket
+
+
+def _render(tmp_path, bucket, *args):
     out = io.StringIO()
     path = tmp_path / "job.json"
-    code = cd.main(["render", *args, "--session", SESSION, "--out", str(path)], new_intent=lambda: INTENT, out=out)
+    code = cd.main(["render", *args, "--session", SESSION, "--out", str(path)], bucket=bucket,
+                   new_intent=lambda: INTENT, out=out)
     return code, path, out.getvalue()
 
 
@@ -146,14 +159,14 @@ FUEL_OUTPUT = f'File "./diagnostic_fuel.v", line 22, characters 0-48:\nError:\n{
 # --- 5.10, one case per row --------------------------------------------------------------------------------------------
 
 
-def test_diagnostic_presets_fuel(tmp_path):
+def test_diagnostic_presets_fuel(tmp_path, plugin_builds):
     spec = cd.diagnostic_spec("fuel")
     assert (spec.source, spec.stack_kb, spec.time_seconds, spec.memory_bytes) == ("diagnostic_fuel.v", 16 << 20, 60, 1 << 30)
     assert cd.child_argv(spec, rocq="/r", plugin_root="/p") == [
         "/bin/sh", "-c", 'ulimit -s 16777216 && ulimit -s > stack.txt && exec "$0" "$@"', "/r", "compile",
         "-native-compiler", "no", "-I", "/p/DiagnosticPlugin/src", "-Q", "/p/DiagnosticPlugin/theories",
         "BET2428.Diagnostic", "diagnostic_fuel.v"]
-    code, path, said = _render(tmp_path, *_args("fuel"))
+    code, path, said = _render(tmp_path, plugin_builds, *_args("fuel"))
     assert code == 0, said
     job = json.loads(path.read_bytes())
     labels = job["metadata"]["labels"]
@@ -170,33 +183,33 @@ def test_diagnostic_presets_fuel(tmp_path):
     assert (config["preset"], config["build"], config["plugin"]) == ("fuel", F_BUILD, PLUGIN)
     assert config["source"]["sha256"] == hashlib.sha256((cd.Path(cd.HERE) / "diagnostic_fuel.v").read_bytes()).hexdigest()
     assert container["resources"]["limits"]["memory"] == str((1 << 30) + bet1402.load("manifests").RUNNER_MARGIN_BYTES)
-    assert container["command"][2].endswith(f"exec python3 -I -c {cd.shlex.quote(cd.BOOTSTRAP)}\n")
+    assert container["command"][2].endswith(f"exec python3 -I -c {shlex.quote(cd.BOOTSTRAP)}\n")
     assert "--deadline-seconds 1860" in said and "results/BET-2428/bench/diagnostics/" not in said
 
 
-def test_diagnostic_presets_stack(tmp_path):
+def test_diagnostic_presets_stack(tmp_path, plugin_builds):
     spec = cd.diagnostic_spec("stack")
     assert (spec.source, spec.stack_kb, spec.time_seconds, spec.memory_bytes) == ("diagnostic_stack.v", 1 << 10, 60, 1 << 30)
     assert cd.child_argv(spec, rocq="/r", plugin_root="/p")[2] == 'ulimit -s 1024 && ulimit -s > stack.txt && exec "$0" "$@"'
-    code, path, said = _render(tmp_path, *_args("stack"))
+    code, path, said = _render(tmp_path, plugin_builds, *_args("stack"))
     assert code == 0, said
     assert cd.output_prefix("stack", POD) == f"results/BET-2428/bench/diagnostics/stack/{POD}/"
 
 
 @pytest.mark.parametrize("preset", [None, "", "fuel2"], ids=["absent", "empty", "unknown"])
-def test_diagnostic_presets_refuse_an_absent_empty_or_unknown_preset_before_any_job(tmp_path, preset):
+def test_diagnostic_presets_refuse_an_absent_empty_or_unknown_preset_before_any_job(tmp_path, preset, bucket):
     with pytest.raises(cd.Refused, match="is absent or empty|is unknown"):
         cd.diagnostic_spec(preset)
     if preset is not None:
-        code, path, said = _render(tmp_path, *_args(preset))
+        code, path, said = _render(tmp_path, bucket, *_args(preset))
         assert (code, path.exists()) == (1, False) and said.startswith("refused: the preset")
 
 
 @pytest.mark.parametrize("extra", [["--source", "x.v"], ["--command", "rocq"], ["--stack", "1"], ["--output-prefix", "results/x/"]],
                          ids=["source", "command", "stack", "output-prefix"])
-def test_diagnostic_presets_refuse_a_custom_argument_before_submission(tmp_path, extra, capsys):
+def test_diagnostic_presets_refuse_a_custom_argument_before_submission(tmp_path, extra, capsys, bucket):
     with pytest.raises(SystemExit) as stopped:
-        _render(tmp_path, *_args("fuel"), *extra)
+        _render(tmp_path, bucket, *_args("fuel"), *extra)
     assert stopped.value.code == 2 and not (tmp_path / "job.json").exists()
     assert "unrecognized arguments" in capsys.readouterr().err
 
@@ -312,3 +325,68 @@ def test_diagnostics_are_not_comparison_rows(tmp_path):
     with pytest.raises(probe_read.Refused, match="^diagnostic capture$"):
         probe_read.read_probe(output.decode(), "", json.dumps(doc).encode())
     assert not cd.is_diagnostic_capture(json.loads(record_bytes()))
+
+
+def test_capture_cli_renders_without_sibling_renderers(tmp_path):
+    from test_publication import minimal_checkout
+
+    checkout = minimal_checkout(tmp_path, "capture_diagnostics.py")
+    path = tmp_path / "job.json"
+    source = Path(__file__).resolve().parent
+    store = {F_BUILD["object"].rpartition("/")[0] + "/build.json":
+             (source / "build/fixtures/bet1402-H1-F-build.json").read_bytes(),
+             PLUGIN["object"].rpartition("/")[0] + "/plugin.json": json.dumps({"commit": "c" * 40}).encode()}
+    argv = ["render", *_args("fuel"), "--session", SESSION, "--out", str(path)]
+    program = (
+        "import capture_diagnostics, sys\n"
+        f"store = {store!r}\n"
+        "class Bucket:\n"
+        " def read(self, name): return store.get(name)\n"
+        " def list(self, prefix): return [name for name in store if name.startswith(prefix)]\n"
+        f"sys.exit(capture_diagnostics.main({argv!r}, bucket=Bucket()))\n"
+    )
+    done = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=120,
+                          stdin=subprocess.DEVNULL, cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(checkout)})
+    assert (done.returncode, done.stderr) == (0, ""), done.stdout
+    job = json.loads(path.read_bytes())
+    assert job["metadata"]["labels"]["theorem.dev/kind"] == cd.KIND
+
+
+def test_capture_resolves_plugin_attempt_before_pinning(tmp_path, plugin_builds):
+    import publication
+    from test_publication import Store, files
+
+    prefix = PLUGIN["object"].rpartition("/")[0]
+    artifacts = files(tmp_path, "plugin", "plugin.json")
+    record = json.loads(artifacts["plugin.json"].read_bytes())
+    artifacts["plugin.json"].write_text(json.dumps({**record, "commit": "c" * 40}))
+    winner = publication.publish(Store(plugin_builds), prefix, "plugin.json", "c" * 40, artifacts, attempt="winner")
+    code, path, said = _render(tmp_path, plugin_builds, *_args("fuel"))
+    assert code == 0, said
+    job = json.loads(path.read_bytes())
+    config = json.loads(next(e["value"] for e in job["spec"]["template"]["spec"]["containers"][0]["env"]
+                             if e["name"] == cd.CONFIG_ENV))
+    assert config["plugin"] == {**PLUGIN, "object": winner + "/diagnostic-plugin.tar.gz"}
+
+
+@pytest.mark.parametrize("publish_rc", [0, 2])
+def test_plugin_work_uses_the_shared_publisher(tmp_path, publish_rc):
+    text = (Path(cd.HERE) / "DiagnosticPlugin/build_job.sh").read_text()
+    work = text[text.index("work() {\n"):text.index("\nreports_begin\n")]
+    out = tmp_path / "out"
+    out.mkdir()
+    program = (
+        "set -uo pipefail\n"
+        'python3() { echo "$*" >> "$OUT/calls"; [ "$2" = resolve ] && return 1; '
+        f'[ "$2" = publish ] && return {publish_rc}; return 0; }}\n'
+        'main() { touch "$OUT/ok"; }\n'
+        + work + "\n" + f"OUT={shlex.quote(str(out))} DEST=gs://b/plugin COMMIT={'c' * 40} HOSTNAME=pod\nwork\n"
+    )
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30,
+                          stdin=subprocess.DEVNULL)
+    assert done.returncode == (0 if publish_rc == 0 else 4), done.stdout + done.stderr
+    calls = [line.split() for line in (out / "calls").read_text().splitlines()]
+    assert calls[-1] == ["/scratch/publication.py", "publish", "gs://b/plugin", "plugin.json", "c" * 40,
+                         "diagnostic-plugin.tar.gz=/scratch/diagnostic-plugin.tar.gz",
+                         f"diagnostic-plugin.tar.gz.sha256={out}/diagnostic-plugin.tar.gz.sha256",
+                         f"build.log={out}/build.log", f"plugin.json={out}/plugin.json"]

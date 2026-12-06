@@ -24,7 +24,8 @@ from pathlib import Path
 
 import pytest
 
-import k3
+import host_ops
+import k3_inventory
 import ledger
 import render_build as rb
 
@@ -43,6 +44,8 @@ PODREPORT_SHA256 = hashlib.sha256(PODREPORT).hexdigest()
 TARBALL_OBJECT = f"in/bet/bet2428/build-inputs/metarocq-{F}.tar.gz"
 PODREPORT_OBJECT = f"in/bet/bet2428/bench/{PODREPORT_SHA256}/podreport.py"
 F_BUILD = f"results/BET-2428/bench/build-outputs/{F}"
+PUBLICATION_OBJECT, PUBLICATION_BYTES = host_ops.helper_input("publication.py")
+SYNC_OBJECT, SYNC_BYTES = host_ops.helper_input("workbench_sync.py")
 C = ".spec.template.spec.containers[0]"
 ISSUE_LABELS = {"theorem.dev/issue": "BET-2428", "theorem.dev/omp-session": SESSION, "theorem.dev/bench-intent": INTENT}
 TITLE = {"theorem.dev/omp-session-title": "BET-2428 implementer"}
@@ -140,7 +143,7 @@ def test_build_job_is_h1f_with_the_listed_changes(tmp_path):
     code, lines, job, path = render(tmp_path, "--commit", F, "--reports", "pre-drivers")
     assert code == 0, lines
     theirs = fixture("bet1402-H1-F.json")
-    added = {f"{C}.env[{name}]" for name in ("WITH_TEST_SUITE", "IN", "DEST")}
+    added = {f"{C}.env[{name}]" for name in ("WITH_TEST_SUITE", "IN", "DEST", "PUBLICATION", "PUBLICATION_SHA256")}
     rule = ".spec.podFailurePolicy.rules[1]"
     assert {p for p in changes(job, theirs) if p.startswith(rule)} == {
         p for p in flat(job) if p.startswith(rule)
@@ -151,10 +154,9 @@ def test_build_job_is_h1f_with_the_listed_changes(tmp_path):
                                                "values": [2, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35,
                                                           36, 37, 40, 41, 50, 51, 60, 61]}},
     ]
-    # build.sh's shell returns (its GCS client's and its k3 inventory helper's Python left out) are exactly these codes
-    # besides 10, a download, which a new pod tries again; 2 is the script's own refusal of an input (`exit 2`).
+    # Shell return codes exclude the GCS Python block; helpers now live in ordinary modules.
     text = script("build.sh")
-    shell = text.replace(rb.gcs_block(text), "").replace(k3.helper_source(text), "")
+    shell = text.replace(host_ops.gcs_block(text), "")
     codes = {int(c) for c in re.findall(r"return (\d+)", shell)} - {10}
     assert codes == set(rb.BUILD_DETERMINISTIC_EXITS) - {2}
     assert re.search(r"exit 2\b", shell)
@@ -189,7 +191,8 @@ def test_build_with_the_test_suite(tmp_path):
     assert code == 0
     code, lines, suite, _ = render(tmp_path, "--commit", F, "--reports", "pre-drivers", "--with-test-suite", name="ts.json")
     assert code == 0
-    assert changes(suite, plain) == {f"{C}.env[WITH_TEST_SUITE]", f"{C}.env[DEST]", f"{C}.env[ADDED_TESTS]"}
+    assert changes(suite, plain) == {f"{C}.env[{name}]" for name in
+                                     ("WITH_TEST_SUITE", "DEST", "ADDED_TESTS", "K3_INVENTORY", "K3_INVENTORY_SHA256")}
     assert env(suite)["WITH_TEST_SUITE"]["value"] == "1"
     assert env(suite)["DEST"]["value"] == f"gs://theorem-build-io/{F_BUILD}-test-suite"
     assert env(suite)["ADDED_TESTS"] == {"name": "ADDED_TESTS", "value": ""}
@@ -341,9 +344,9 @@ def test_k3_checks_are_fs_test_suite_makefile_checks():
     block = _block(text, "K3_CHECKS=(\n", "\n)\n") + "\n)\n"
     done = subprocess.run(["bash", "-c", block + 'printf "%s\\n" "${K3_CHECKS[@]}"'], capture_output=True, text=True,
                           timeout=30, stdin=subprocess.DEVNULL)
-    with tarfile.open(fileobj=io.BytesIO(rb.git_archive(F)), mode="r:gz") as tar:
+    with tarfile.open(fileobj=io.BytesIO(host_ops.git_archive(F)), mode="r:gz") as tar:
         makefile = tar.extractfile("metarocq/test-suite/Makefile").read().decode("utf-8")
-    assert done.stdout.splitlines() == k3.helper().makefile_checks(makefile)
+    assert done.stdout.splitlines() == k3_inventory.makefile_checks(makefile)
     assert len(done.stdout.splitlines()) == 9
 
 
@@ -352,22 +355,29 @@ ADDED_SAMPLES = ["", "a.vo", "a.vo sub/b_c-2.vo", "../x.vo", "x.v", "a.vo a.vo",
 
 @pytest.mark.parametrize("value", ADDED_SAMPLES)
 def test_added_tests_rule_of_build_sh_and_of_the_renderer_agree(tmp_path, value):
-    """build.sh's own ADDED_TESTS check (its top-level block, the helper written from its heredoc and run by python3)
+    """build.sh's own ADDED_TESTS check downloads the staged module and runs it with python3; it
     refuses exactly what the renderer refuses; a glob is not expanded (a file z.vo is there to match *.vo)."""
     text = script("build.sh")
     block = _block(text, 'if [ "$WITH_TEST_SUITE" = 1 ]; then\n  [ "${ADDED_TESTS+set}"', "\nphase() {")
-    block = block.replace("/scratch/k3-inventory.py", str(tmp_path / "k3-inventory.py"))
+    helper = tmp_path / "k3-inventory.py"
+    block = block.replace("/scratch/k3-inventory.py", str(helper))
+    source = tmp_path / "staged.py"
+    source.write_bytes(Path(k3_inventory.__file__).read_bytes())
+    sha = hashlib.sha256(source.read_bytes()).hexdigest()
+    bootstrap = (f"K3_INVENTORY=gs://fixture/inventory K3_INVENTORY_SHA256={sha}\n"
+                 f'python3() {{ if [ "$1" = /scratch/gcs.py ]; then cp {shlex.quote(str(source))} "$4"; '
+                 'else command python3 "$@"; fi; }\n')
     (tmp_path / "z.vo").write_text("")
-    program = f"WITH_TEST_SUITE=1 ADDED_TESTS={shlex.quote(value)}\n{block}\necho accepted\n"
+    program = f"{bootstrap}WITH_TEST_SUITE=1 ADDED_TESTS={shlex.quote(value)}\n{block}\necho accepted\n"
     done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
                           cwd=tmp_path)
     targets = [f"--added-test={word}" for word in value.split()]
     code, lines, _, _ = render(tmp_path, "--commit", F, "--reports", "pre-drivers", "--with-test-suite", *targets)
     if code == 0:
-        assert (done.returncode, done.stdout) == (0, "accepted\n")
+        assert (done.returncode, done.stdout) == (0, f"{helper}: OK\naccepted\n")
     else:
         why = lines[0].removeprefix("refused: --added-test ")
-        assert (done.returncode, done.stdout) == (2, f"ADDED_TESTS: {why}; refusing\n")
+        assert (done.returncode, done.stdout) == (2, f"{helper}: OK\nADDED_TESTS: {why}; refusing\n")
     assert value not in ("../x.vo", "*.vo", "/abs.vo", "a//b.vo") or code == 1
 
 
@@ -389,8 +399,7 @@ def test_added_tests_only_with_the_test_suite(tmp_path, with_test_suite, added, 
 
 @pytest.mark.parametrize("main_rc", [0, 36])
 def test_work_uploads_k3s_logs_and_inventory_beside_build_json(tmp_path, main_rc):
-    """build.sh's work() with the bucket client, phase and main replaced: a k3 build uploads k3-inventory.json and each
-    file of k3/ before build.json; a failed one uploads what it has below failed/<pod>/."""
+    """The actual shell passes every success artifact to the publisher; failures retain the old failed/pod path."""
     work = _block(script("build.sh"), "work() {\n", "\nreports_begin\n")
     out, src = tmp_path / "out", tmp_path / "src"
     (src / "metarocq" / "safechecker-plugin" / "src").mkdir(parents=True)
@@ -398,25 +407,25 @@ def test_work_uploads_k3s_logs_and_inventory_beside_build_json(tmp_path, main_rc
     inventory = "" if main_rc else ': > "$OUT/k3-inventory.json"; touch "$OUT/ok"; '
     program = (
         "set -uo pipefail\nphase() { :; }\n"
-        'python3() { echo "$2 $3 ${4-}" >> "$OUT/calls"; [ "$2" = exists ] && return 1; return 0; }\n'
+        'python3() { echo "$*" >> "$OUT/calls"; [ "$2" = resolve ] && return 1; return 0; }\n'
         f'main() {{ mkdir -p "$OUT/k3"; : > "$OUT/k3/required.log"; : > "$OUT/k3/commands.tsv"; {inventory}'
         f"return {main_rc}; }}\n"
         f"{work}\n"
         f"OUT={shlex.quote(str(out))} SRC={shlex.quote(str(src))} DEST=gs://b/d PATCH=none HOSTNAME=pod "
-        "WITH_TEST_SUITE=1\nwork\n"
+        f"WITH_TEST_SUITE=1 COMMIT={F}\nwork\n"
     )
     done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
                           env={"PATH": os.environ["PATH"]})
     assert done.returncode == main_rc, done.stdout + done.stderr
-    puts = [line.split(" ", 1)[1] for line in (out / "calls").read_text().splitlines() if line.startswith("put ")]
+    calls = [line.split() for line in (out / "calls").read_text().splitlines()]
     if main_rc == 0:
-        k3_puts = [f"{out}/k3-inventory.json gs://b/d/k3-inventory.json", f"{out}/k3/commands.tsv gs://b/d/k3/commands.tsv",
-                   f"{out}/k3/required.log gs://b/d/k3/required.log"]
-        assert puts[-4:] == [*k3_puts, f"{out}/build.json gs://b/d/build.json"]
+        assert calls[-1][:5] == ["/scratch/publication.py", "publish", "gs://b/d", "build.json", F]
+        assert calls[-1][-4:] == [f"k3-inventory.json={out}/k3-inventory.json", f"k3/commands.tsv={out}/k3/commands.tsv",
+                                  f"k3/required.log={out}/k3/required.log", f"build.json={out}/build.json"]
     else:
-        assert puts[-2:] == [f"{out}/k3/commands.tsv gs://b/d/failed/pod/k3/commands.tsv",
-                             f"{out}/k3/required.log gs://b/d/failed/pod/k3/required.log"]
-        assert not [put for put in puts if "k3-inventory.json" in put or "build.json" in put]
+        assert calls[-2:] == [["/scratch/gcs.py", "put", f"{out}/k3/commands.tsv", "gs://b/d/failed/pod/k3/commands.tsv"],
+                              ["/scratch/gcs.py", "put", f"{out}/k3/required.log", "gs://b/d/failed/pod/k3/required.log"]]
+        assert not [call for call in calls if call[1] == "publish"]
 
 
 # --- the guard read ------------------------------------------------------------------------------------------------
@@ -427,7 +436,7 @@ def test_guard_job_is_guard_f_h1_r2_with_the_listed_changes(tmp_path, store, buc
     code, lines, job, path = render(tmp_path, "--guard", "--commit", F, "--reports", "pre-drivers", bucket=bucket)
     assert code == 0, lines
     theirs = fixture("bet1402-guard-F-H1-r2.json")
-    added = {f"{C}.env[{name}]" for name in ("IN", "BUILD", "DEST")}
+    added = {f"{C}.env[{name}]" for name in ("IN", "BUILD", "DEST", "PUBLICATION", "PUBLICATION_SHA256")}
     assert changes(job, theirs) == COMMON_CHANGES | added
     assert job["metadata"]["generateName"] == "bet2428-bench-guard-66799c56d6f7-"
     assert job["metadata"]["labels"] == {**ISSUE_LABELS, "theorem.dev/kind": "bet2428-bench-guard"}
@@ -442,9 +451,11 @@ def test_guard_job_is_guard_f_h1_r2_with_the_listed_changes(tmp_path, store, buc
     assert e["IN"]["value"] == "gs://theorem-build-io/in/bet/bet2428/build-inputs"
     assert e["BUILD"]["value"] == f"gs://theorem-build-io/{F_BUILD}"
     assert e["DEST"]["value"] == f"gs://theorem-build-io/results/BET-2428/bench/guard-axioms/{F}"
-    assert job["spec"]["template"]["spec"]["containers"][0]["args"] == [script("reports.sh") + "\n" + script("guard.sh")]
+    assert job["spec"]["template"]["spec"]["containers"][0]["args"] == [
+        script("reports.sh") + "\n" + host_ops.compose_gcs(script("guard.sh"), script("build.sh"), "guard.sh")]
     assert lines[-2:] == [wrote_line(path), submit_line(path, 7_200)]
-    assert bucket.calls == [("read", f"{F_BUILD}/build.json"), ("read", f"{F_BUILD}/metarocq.tar.gz.sha256")]
+    assert bucket.calls == [("read", f"{F_BUILD}/complete.json"), ("read", f"{F_BUILD}/build.json"),
+                            ("read", f"{F_BUILD}/build.json"), ("read", f"{F_BUILD}/metarocq.tar.gz.sha256")]
 
 
 def test_guard_of_the_test_suite_build(tmp_path, store, bucket):
@@ -466,10 +477,6 @@ def _other_commit(store):
     [
         ("no build.json", lambda s: s.pop(f"{F_BUILD}/build.json"),
          f"gs://theorem-build-io/{F_BUILD}/build.json is absent: that build is not done"),
-        ("empty build.json", lambda s: s.update({f"{F_BUILD}/build.json": b""}),
-         f"gs://theorem-build-io/{F_BUILD}/build.json is not JSON: Expecting value: line 1 column 1 (char 0)"),
-        ("build.json of another commit", _other_commit,
-         f"gs://theorem-build-io/{F_BUILD}/build.json is not the build.json (format 1, tarball metarocq.tar.gz) of {F}"),
         ("no sha256 file", lambda s: s.pop(f"{F_BUILD}/metarocq.tar.gz.sha256"),
          f"gs://theorem-build-io/{F_BUILD}/metarocq.tar.gz.sha256 is absent"),
         ("sha256 file of another form", lambda s: s.update({f"{F_BUILD}/metarocq.tar.gz.sha256": F_TARBALL_SHA256.encode()}),
@@ -481,6 +488,25 @@ def test_guard_refuses_a_build_not_done(tmp_path, store, bucket, case, change, r
     change(store)
     code, lines, job, path = render(tmp_path, "--guard", "--commit", F, "--reports", "pre-drivers", bucket=bucket)
     assert (code, lines, job) == (1, [f"refused: {reason}"], None)
+
+
+@pytest.mark.parametrize("change", [
+    lambda s: s.update({f"{F_BUILD}/build.json": b""}),
+    _other_commit,
+], ids=["empty legacy build.json", "legacy build.json of another commit"])
+def test_guard_refuses_a_legacy_build_without_the_expected_commit(tmp_path, store, bucket, change):
+    import publication
+
+    put_f_build(store)
+    change(store)
+    with pytest.raises(publication.Refused) as refused:
+        rb.built_tarball(bucket, F, False)
+    for cause in ("build.json", "commit", F):
+        assert cause in str(refused.value)
+    code, lines, job, path = render(tmp_path, "--guard", "--commit", F, "--reports", "pre-drivers", bucket=bucket)
+    assert (code, job, path.exists()) == (1, None, False)
+    for cause in ("build.json", "commit", F):
+        assert cause in "\n".join(lines)
 
 
 def test_guard_refuses_a_failed_read(tmp_path, store, bucket):
@@ -511,21 +537,21 @@ def test_end_test_job(tmp_path):
     assert job["spec"]["template"]["spec"]["activeDeadlineSeconds"] == 900
     container = job["spec"]["template"]["spec"]["containers"][0]
     assert container["resources"]["limits"] == {"cpu": "1", "memory": "1Gi", "ephemeral-storage": "1Gi"}
-    assert container["args"] == [rb.gcs_block(script("build.sh")) + "\n" + script("test_build_end.sh")]
+    assert container["args"] == [host_ops.gcs_block(script("build.sh")) + "\n" + script("test_build_end.sh")]
     assert env(job)["BET2428_REPORTS_SH"] == {"name": "BET2428_REPORTS_SH", "value": script("reports.sh")}
     assert lines[-2:] == [wrote_line(path), submit_line(path, 900)]
 
 
 def test_gcs_block_is_build_sh_client():
     text = script("build.sh")
-    block = rb.gcs_block(text)
+    block = host_ops.gcs_block(text)
     assert block.startswith("cat > /scratch/gcs.py <<'PY'\nimport http.client")
     assert block.endswith("\nPY\n") and block in text
-    assert block.count("\nPY\n") == 1 and "def put(src, url):" in block
-    with pytest.raises(rb.Refused, match=r"^build.sh does not hold the line \"cat > /scratch/gcs.py <<'PY'\" exactly once$"):
-        rb.gcs_block(text + block)
-    with pytest.raises(rb.Refused, match=r"^build.sh's GCS client block has no closing PY line$"):
-        rb.gcs_block(block[: -len("PY\n")])
+    assert block.count("\nPY\n") == 1 and "def put(src, url, *, conflict=False):" in block
+    with pytest.raises(host_ops.Refused, match=r"^build.sh does not hold the line \"cat > /scratch/gcs.py <<'PY'\" exactly once$"):
+        host_ops.gcs_block(text + block)
+    with pytest.raises(host_ops.Refused, match=r"^build.sh's GCS client block has no closing PY line$"):
+        host_ops.gcs_block(block[: -len("PY\n")])
 
 
 # --- the workbench ---------------------------------------------------------------------------------------------------
@@ -545,8 +571,8 @@ def test_workbench_job_is_the_build_job_with_the_listed_changes(tmp_path):
     code, lines, job, path = render(tmp_path, "--workbench", "--commit", F, "--reports", "pre-drivers")
     assert code == 0, lines
     rule = ".spec.podFailurePolicy.rules[1]"
-    removed = {f"{C}.env[{name}]" for name in ("PATCH", "WITH_TEST_SUITE", "DEST")}
-    added = {f"{C}.env[{name}]" for name in WB_ENV}
+    removed = {f"{C}.env[{name}]" for name in ("PATCH", "WITH_TEST_SUITE", "DEST", "PUBLICATION", "PUBLICATION_SHA256")}
+    added = {f"{C}.env[{name}]" for name in (*WB_ENV, "WORKBENCH_SYNC", "WORKBENCH_SYNC_SHA256")}
     assert {p for p in changes(job, build) if p.startswith(rule)} == {p for p in flat(build) if p.startswith(rule)}
     assert {p for p in changes(job, build) if not p.startswith(rule)} == {
         ".metadata.generateName", ".spec.backoffLimit", f"{C}.args[0]", ".spec.activeDeadlineSeconds",
@@ -567,13 +593,13 @@ def test_workbench_job_is_the_build_job_with_the_listed_changes(tmp_path):
     assert job["spec"]["podFailurePolicy"]["rules"] == [{"action": "Count", "onPodConditions": [{"type": "DisruptionTarget"}]}]
     e = env(job)
     assert list(e) == ["BASH_ENV", "HOST", "CHECKER", "COMMIT", "IMAGE_DIGEST", "INPUTS", "JOBS", "NODE_NAME", "IN",
-                       *WB_ENV, "PODREPORT", "PODREPORT_SHA256", *STAMP_ENV]
+                       *WB_ENV, "PODREPORT", "PODREPORT_SHA256", "WORKBENCH_SYNC", "WORKBENCH_SYNC_SHA256", *STAMP_ENV]
     assert {name: e[name] for name in WB_ENV} == {name: {"name": name, "value": value} for name, value in WB_ENV.items()}
     assert e["COMMIT"] == {"name": "COMMIT", "value": F}
     assert e["INPUTS"]["value"].splitlines()[0] == f"{F_SOURCE_SHA256} metarocq-{F}.tar.gz"
     # The script: reports.sh, then workbench.sh with its marker line replaced by build.sh's GCS block, once.
     text = job["spec"]["template"]["spec"]["containers"][0]["args"][0]
-    block = rb.gcs_block(script("build.sh"))
+    block = host_ops.gcs_block(script("build.sh"))
     assert text.startswith(script("reports.sh") + "\n")
     assert text == script("reports.sh") + "\n" + script("workbench.sh").replace(MARKER + "\n", block)
     assert text.count(block) == 1 and text.count("cat > /scratch/gcs.py <<'PY'\n") == 1
@@ -620,8 +646,8 @@ def test_workbench_needs_a_commit(tmp_path):
 )
 def test_workbench_script_needs_its_marker_line_once(change, reason):
     assert script("workbench.sh").count(MARKER) == 1
-    with pytest.raises(rb.Refused) as refusal:
-        rb.workbench_script(change(script("workbench.sh")), script("build.sh"))
+    with pytest.raises(host_ops.Refused) as refusal:
+        host_ops.compose_gcs(change(script("workbench.sh")), script("build.sh"), "workbench.sh")
     assert str(refusal.value) == reason
 
 
@@ -629,7 +655,7 @@ def test_stage_of_the_workbench_writes_the_build_s_inputs(tmp_path, store, bucke
     code, lines, job, _ = render(tmp_path, "--workbench", "--commit", F, "--reports", "pre-drivers", "--stage",
                                  bucket=bucket)
     assert code == 0, lines
-    assert bucket.writes() == [("create", TARBALL_OBJECT), ("create", PODREPORT_OBJECT)]
+    assert bucket.writes() == [("create", TARBALL_OBJECT), ("create", PODREPORT_OBJECT), ("create", SYNC_OBJECT)]
     assert hashlib.sha256(store[TARBALL_OBJECT]).hexdigest() == F_SOURCE_SHA256
     assert store[PODREPORT_OBJECT] == PODREPORT
 
@@ -752,7 +778,7 @@ def test_stage_writes_the_inputs(tmp_path, store, bucket):
     assert code == 0, lines
     assert hashlib.sha256(store[TARBALL_OBJECT]).hexdigest() == F_SOURCE_SHA256
     assert store[PODREPORT_OBJECT] == PODREPORT
-    assert bucket.writes() == [("create", TARBALL_OBJECT), ("create", PODREPORT_OBJECT)]
+    assert bucket.writes() == [("create", TARBALL_OBJECT), ("create", PODREPORT_OBJECT), ("create", PUBLICATION_OBJECT)]
     assert lines[:2] == [
         f"staged gs://theorem-build-io/{TARBALL_OBJECT}: sha256 {F_SOURCE_SHA256} (written)",
         f"staged gs://theorem-build-io/{PODREPORT_OBJECT}: sha256 {PODREPORT_SHA256} (written)",
@@ -861,14 +887,14 @@ def test_unknown_commit_refused(tmp_path):
     absent = "0123456789abcdef0123456789abcdef01234567"
     code, lines, job, _ = render(tmp_path, "--commit", absent, "--reports", "pre-drivers")
     assert (code, job, len(lines)) == (1, None, 1)
-    assert lines[0].startswith(f"refused: git archive of {absent} in {rb.REPO} exited 128: fatal: ")
+    assert lines[0].startswith(f"refused: git archive of {absent} in {host_ops.REPO} exited 128: fatal: ")
 
 
 def test_git_archive_ignores_the_callers_git_settings():
     """A GIT_* setting of the caller (here another gzip, and another git directory) does not change the tarball."""
     environ = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "tar.tar.gz.command",
                "GIT_CONFIG_VALUE_0": "gzip -1 -n", "GIT_DIR": "/nonexistent"}
-    assert hashlib.sha256(rb.git_archive(F, environ=environ)).hexdigest() == F_SOURCE_SHA256
+    assert hashlib.sha256(host_ops.git_archive(F, environ=environ)).hexdigest() == F_SOURCE_SHA256
 
 
 @pytest.mark.parametrize(
@@ -876,7 +902,7 @@ def test_git_archive_ignores_the_callers_git_settings():
     [
         (subprocess.TimeoutExpired(["git"], 120), f"git archive of {F}: no answer in 120 s"),
         (FileNotFoundError(2, "No such file or directory", "git"), "git did not run: [Errno 2] No such file or directory: 'git'"),
-        (subprocess.CompletedProcess(["git"], 0, b"", b""), f"git archive of {F} in {rb.REPO} printed no tarball"),
+        (subprocess.CompletedProcess(["git"], 0, b"", b""), f"git archive of {F} in {host_ops.REPO} printed no tarball"),
     ],
 )
 def test_git_archive_failures(answer, reason):
@@ -885,8 +911,8 @@ def test_git_archive_failures(answer, reason):
             raise answer
         return answer
 
-    with pytest.raises(rb.Refused) as refusal:
-        rb.git_archive(F, run=run)
+    with pytest.raises(host_ops.Refused) as refusal:
+        host_ops.git_archive(F, run=run)
     assert str(refusal.value) == reason
 
 
@@ -947,3 +973,89 @@ def test_scripts_end_with_the_reports_wrapper():
         assert [line for line in text.splitlines() if line.startswith("reports_")] == ["reports_begin", "reports_run work"]
         assert [line for line in text.splitlines() if line.strip()][-2:] == ["reports_begin", "reports_run work"]
         assert not re.search(r"^reports_\w+\(\)", text, re.M)
+
+
+@pytest.mark.parametrize("flags,name,variable", [
+    ([], "publication.py", "PUBLICATION"),
+    (["--with-test-suite"], "k3_inventory.py", "K3_INVENTORY"),
+    (["--workbench"], "workbench_sync.py", "WORKBENCH_SYNC"),
+])
+@pytest.mark.parametrize("state", ["good", "absent", "corrupt"])
+def test_staged_helper_is_verified_before_compilation(tmp_path, store, bucket, flags, name, variable, state):
+    code, lines, job, _ = render(tmp_path, "--commit", F, "--reports", "pre-drivers", "--stage", *flags, bucket=bucket)
+    assert code == 0, lines
+    e = env(job)
+    sha = hashlib.sha256((BENCH / name).read_bytes()).hexdigest()
+    key = f"in/bet/bet2428/bench/{sha}/{name}"
+    assert e[variable]["value"] == "gs://theorem-build-io/" + key
+    assert e[variable + "_SHA256"]["value"] == sha
+    assert store[key] == (BENCH / name).read_bytes()
+    text = job["spec"]["template"]["spec"]["containers"][0]["args"][0]
+    steps = [line.strip() for line in text.splitlines() if "$" + variable in line]
+    assert len(steps) == 2
+    source, fetched, compiled = tmp_path / "staged.py", tmp_path / "fetched.py", tmp_path / "compiled"
+    if state != "absent":
+        source.write_bytes(store[key] if state == "good" else b"corrupt helper\n")
+    block = "\n".join(steps).replace("/scratch/k3-inventory.py", str(fetched)).replace(
+        "/scratch/publication.py", str(fetched))
+    program = (f'{variable}=gs://theorem-build-io/{key} {variable}_SHA256={sha} '
+               f'WB_HELPER={shlex.quote(str(fetched))} WB_GCS=/scratch/gcs.py\n'
+               f'python3() {{ cp {shlex.quote(str(source))} "$4"; }}\n'
+               + block + f"\ntouch {shlex.quote(str(compiled))}\n")
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30,
+                          stdin=subprocess.DEVNULL)
+    assert done.returncode == (0 if state == "good" else 2), done.stdout + done.stderr
+    assert compiled.exists() == (state == "good")
+    if state == "good":
+        assert fetched.read_bytes() == (BENCH / name).read_bytes()
+
+
+def test_build_cli_renders_without_sibling_renderers(tmp_path):
+    from test_publication import minimal_checkout
+
+    checkout = minimal_checkout(tmp_path, "build/render_build.py")
+    path = tmp_path / "job.json"
+    argv = [sys.executable, str(checkout / "build/render_build.py"), "--test-build-end", "--reports", "pre-drivers",
+            "--session", SESSION, "--out", str(path)]
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, cwd=tmp_path)
+    assert (done.returncode, done.stderr) == (0, ""), done.stdout
+    assert json.loads(path.read_bytes())["metadata"]["generateName"] == "bet2428-bench-build-end-test-"
+
+
+def test_guard_render_uses_the_completed_build_attempt(tmp_path, bucket, store):
+    import publication
+    from test_publication import Store, files
+
+    artifacts = files(tmp_path, "build-input")
+    record = json.loads(artifacts["build.json"].read_bytes())
+    artifacts["build.json"].write_text(json.dumps({**record, "commit": F}))
+    winner = publication.publish(Store(bucket), F_BUILD, "build.json", F, artifacts, attempt="winner")
+    store[F_BUILD + "/metarocq.tar.gz"] = b"historical partial tarball"
+    code, lines, job, _ = render(tmp_path, "--guard", "--commit", F, "--reports", "pre-drivers", bucket=bucket)
+    assert code == 0, lines
+    assert env(job)["BUILD"]["value"] == "gs://theorem-build-io/" + winner
+    assert env(job)["TARBALL_SHA"]["value"] == hashlib.sha256(artifacts["metarocq.tar.gz"].read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("publish_rc", [0, 2])
+def test_guard_work_resolves_build_before_publishing(tmp_path, publish_rc):
+    work = _block(script("guard.sh"), "work() {\n", "\nreports_begin\n")
+    out = tmp_path / "out"
+    out.mkdir()
+    program = (
+        "set -uo pipefail\nphase() { :; }\n"
+        'python3() { echo "$*" >> "$OUT/calls"; '
+        'if [ "$2" = resolve ]; then [ "$3" = gs://b/build ] || return 1; echo gs://b/build/attempts/winner; return 0; fi; '
+        f'[ "$2" = publish ] && return {publish_rc}; return 0; }}\n'
+        'main() { [ "$BUILD" = gs://b/build/attempts/winner ] || return 7; '
+        'touch "$OUT/ok" "$OUT/roots.txt" "$OUT/print-assumptions.out" "$OUT/print-assumptions.exit" "$OUT/pod-facts.txt"; }\n'
+        + work + "\n" + f"OUT={shlex.quote(str(out))} DEST=gs://b/guard BUILD=gs://b/build COMMIT={F} CHECKER=F HOSTNAME=pod\nwork\n"
+    )
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30,
+                          stdin=subprocess.DEVNULL)
+    assert done.returncode == (0 if publish_rc == 0 else 4), done.stdout + done.stderr
+    calls = [line.split() for line in (out / "calls").read_text().splitlines()]
+    assert calls[:2] == [["/scratch/publication.py", "resolve", "gs://b/guard", "pod-facts.txt", F],
+                         ["/scratch/publication.py", "resolve", "gs://b/build", "build.json", F]]
+    assert calls[-1][:5] == ["/scratch/publication.py", "publish", "gs://b/guard", "pod-facts.txt", F]
+    assert calls[-1][-1] == f"pod-facts.txt={out}/pod-facts.txt"

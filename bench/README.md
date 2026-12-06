@@ -129,9 +129,49 @@ submits. The source tarball of a commit is `git archive --format=tar.gz --prefix
 repository, run with no system, global or `GIT_*` git configuration and git's own gzip; for F it is BET-1402's staged
 tarball byte for byte (sha256 `7bf018a1…`), and its sha256 goes into the build's `INPUTS` beside BET-1402's other
 three inputs, staged already. `--stage` first writes, create-only, the tarball to
-`in/bet/bet2428/build-inputs/metarocq-<commit>.tar.gz` and `podreport.py` to `in/bet/bet2428/bench/<sha256>/podreport.py`
-(through `ledger.GcloudBucket`, so `BET2428_GT_E68F` must be set); an object there with other bytes is refused. A
-guard render reads the build's `build.json` (it must name the commit) and `metarocq.tar.gz.sha256` for `TARBALL_SHA`.
+`in/bet/bet2428/build-inputs/metarocq-<commit>.tar.gz`, and `podreport.py` plus the Job's helper modules to
+`in/bet/bet2428/bench/<sha256>/<name>` (through `ledger.GcloudBucket`, so `BET2428_GT_E68F` must be set).
+An object there with other bytes is refused. Jobs verify each helper's digest before executing it; an absent or corrupt
+helper stops before compilation, exit 2. A guard render resolves the completed build, then reads its unchanged
+`build.json` (it must name the commit) and `metarocq.tar.gz.sha256` for `TARBALL_SHA`.
+
+### Publication of build, guard and diagnostic-plugin outputs
+
+`publication.py` owns publication and resolution. Each pod uploads its artifacts, including the unchanged historical
+completion record (`build.json`, `pod-facts.txt` or `plugin.json`), below a fresh immutable
+`<output>/attempts/<random id>/` prefix. Only after all uploads succeed does it create `<output>/complete.json`.
+That reference names the commit, completion record, attempt and artifact list. It is never replaced. Readers resolve
+one complete attempt before reading any artifacts; explicit tarballs may name that resolved prefix directly.
+Historical outputs keep their direct layout and their exact bytes.
+
+| State or event | Publication and reader result |
+| --- | --- |
+| Failure after the first artifact; replacement produces different bytes | Leave the partial attempt untouched; publish a fresh attempt and read only its artifacts |
+| Failure immediately before the final reference | No finished output; a replacement can publish a fresh attempt |
+| No reference and no historical completion record | Not finished; artifacts alone do not count |
+| Incomplete, malformed or other-commit reference | Refuse with its cause; never fall back to historical artifacts |
+| Complete historical direct layout | When an expected commit is supplied, require the marker to name it; read the original prefix without rewriting any object |
+| Historical marker with a wrong or unreadable commit, expected commit supplied | Refuse with the commit identity cause; never skip work as already finished |
+| Partial historical direct layout without its completion record | Not finished; it cannot block a new immutable attempt |
+| Two attempts race to create the final reference | Resolve the complete winner; refuse an unreadable or conflicting winner |
+| Authentication, permission or service refusal | Preserve the service error; do not treat it as an absent object or a publication race |
+| Artifacts from several attempts are present | Read only the one prefix named by the final reference; never fill missing files from another attempt |
+
+Shared host operations belong to `host_ops.py`: `stage`, `write_out`, `git_archive`, `source_tarball`,
+`build_output`, `guard_output`, `podreport_object`, helper staging (`helper_input`, `helper_env`), and GCS composition
+(`gcs_block`, `compose_gcs`). `container_command(prelude, bootstrap)` keeps the strict cgroup prelude shared by the
+check and diagnostic renderers. No renderer imports another renderer.
+
+`publication.publish(store, prefix, marker, commit, files, *, attempt=None)` streams local files into an immutable
+attempt and returns the completed winner's prefix. `publication.resolve(store, prefix, marker, *, commit=None)`
+returns one completed prefix or `None`; a present malformed or incomplete reference raises `publication.Refused`.
+The store provides `read`, `exists`, `create` and `upload`; `GcsStore` uses build.sh's shared client in Jobs, while
+`host_ops.resolve_output` adapts the host bucket and checks the commit encoded by a bench output path.
+`publication.local_folder` resolves downloaded guard folders for `x4_record.compare_assumptions`, including k3's
+`assumptions` command. `render_build.built_tarball`, `render_job.read_build` and
+`capture_diagnostics.resolved_tarball` resolve before pinning any artifact paths. The raw `build.json` or `plugin.json`
+stays beside the selected tarball, so pod configs and historical records keep their accepted schemas.
+
 
 **`build.sh`** and **`guard.sh`** are BET-1402's `w4-builds/build.sh` and `guard.sh` with these changes: their input
 and output folders come from the Job (`IN`, `DEST`, and `BUILD` for the guard); BET-1402's done check, `main` and
@@ -156,16 +196,16 @@ is `OCAMLPATH=<value>`, and its exit to `k3/commands.tsv` and to `build.log` (`k
    in `test-suite/`: `bugs`' eight shell checks and `all`'s `make -C plugin-demo`, as F's `test-suite/Makefile` lists
    them (`test_render_build.py` holds the list equal to F's Makefile), then `added-1`, ... (`make -C test-suite -f
    Makefile.rocq TIMED=1 <target>`, each target of `ADDED_TESTS`);
-3. `k3-inventory.json` by the inventory helper (`/scratch/k3-inventory.py`, build.sh's heredoc; standard library);
+3. `k3-inventory.json` by `k3_inventory.py`, staged unchanged as `/scratch/k3-inventory.py` (standard library);
    a helper that refuses (an unreadable log or project file, ...) ends the build at exit 37.
 
 The install, pack, cmxs, smoke and record steps then run as in the plain build, with the inherited `OCAMLPATH`. The
 build uploads `k3-inventory.json` and every file of `k3/` beside `build.json` (before it), and on failure what it has
 below `failed/<pod>/`. `ADDED_TESTS` is checked before any work, by the helper's `targets_refusal` (the renderer and
-`k3.py` call the same function through `k3.helper()`): each word a `.vo` target below `test-suite/` (segments of
+`k3.py` import `k3_inventory.targets_refusal` directly): each word a `.vo` target below `test-suite/` (segments of
 letters, digits, `_` and `-`), none twice; unset with the test-suite, or set without it, exits 2. Exits 36 and 37 are
-in `BUILD_DETERMINISTIC_EXITS`. A second build of the same commit finds `build.json` there and does nothing, whatever
-its `ADDED_TESTS`: `k3.py compare` then refuses a head build whose `ADDED_TESTS` are not `--added`.
+in `BUILD_DETERMINISTIC_EXITS`. A second build of the same commit resolves a completed output and does nothing,
+whatever its `ADDED_TESTS`: `k3.py compare` then refuses a head build whose `ADDED_TESTS` are not `--added`.
 
 The inventory (format 1; the helper's `inventory_problem` is the one check of its form, for the writer and for
 `k3.py`): the commit; `ocamlpath` and `ocamlpath_inherited` (null: unset); each command's text and exit; for each
@@ -282,9 +322,9 @@ it, and returns each log. `render_build.py --workbench` renders it: the build Jo
 the build's variables without `PATCH`, `WITH_TEST_SUITE` and `DEST`, and `WB_IN`
 (`gs://theorem-build-io/in/bet/bet2428/workbench`), `WB_OUT` (`gs://theorem-build-io/results/BET-2428/bench/workbench`),
 `WB_SECONDS` 20,700 (the loop's own stop, 900 s before the deadline) and `WB_POLL` 15. Its script is `reports.sh`, then
-`workbench.sh` with its marker line replaced by build.sh's GCS client block (`gcs_block`; a workbench.sh that holds the
-marker other than once, as a line of its own, is refused). It refuses `--with-test-suite` and `--planted`; `--stage`
-stages the source tarball and `podreport.py` as for a build.
+`workbench.sh` with its marker line replaced by build.sh's GCS client block (`host_ops.compose_gcs`; a marker other
+than once, as a line of its own, is refused). It refuses `--with-test-suite` and `--planted`; `--stage`
+stages the source tarball, `podreport.py` and `workbench_sync.py`.
 
 ```sh
 export PATH="$TMPDIR/gke/bin:$PATH"   # kubectl's gke-gcloud-auth-plugin, for wait
@@ -313,7 +353,7 @@ with its tree, and a member `missing` naming the others), and `<n>/exit.json` la
 (`{n, exit, seconds, tarball_sha256, cmd}`); then the line `workbench <n> exit <rc> seconds <s>`. `exit` is the
 command's (124: its time ran out) or, when it did not run, tar's or the sync's (1: refused, the reason in the log).
 
-The sync (`/scratch/wb-helper.py`, which workbench.sh writes from its heredoc): for each path of the previous request,
+The sync (`workbench_sync.py`, imported directly by the host and staged as `/scratch/wb-helper.py`): for each path of the previous request,
 or given or deleted by this one, the tree gets the request's file, else nothing when the request deletes it, else the
 pristine tree's file, else nothing. A file is written only where its bytes differ, so an unchanged file keeps its mtime
 and make rebuilds only what changed; a file created takes the mode of the file it copies; each written or removed path
@@ -341,7 +381,7 @@ reads `<n>/exit.json` (which must agree with the line) and `<n>/log.txt` with `g
 request's exit code. Not one pod of the intent, or a log that ends without the line, is a refusal (exit 1) that still
 prints `exit.json` as read once. `stop` writes `stop` create-only.
 
-Tests (the helper written out from the heredoc and run with `python3` on temporary trees; the requests made by send's
+Tests (the staged module run with `python3` on temporary trees; the requests made by send's
 writer and extracted by tar; workbench.sh's `request` and `loop` run in bash over a local folder as the bucket; fakes of
 jj, gcloud and kubectl in the shapes they print, and `fixtures/nodes/pods-builds-bet.json`):
 
@@ -373,7 +413,7 @@ checks each run with the pod's own rules
 (`check_run.sample_problem`, `run_id`, `declaration_refusal`, `caps_refusal`, `parse_config`), draws an intent id, and
 writes the Job as JSON to
 `--out` (never over a file), stamped by `ledger.stamp_intent`; it prints the manifest's sha256 and the
-`ledger.py create` command, and never submits. `--stage` first writes, create-only (`render_build.stage`: an object
+`ledger.py create` command, and never submits. `--stage` first writes, create-only (`host_ops.stage`: an object
 there with other bytes is refused), `check_run.py`, `podreport.py`, the store's `f_rows.json`, BET-1402's `runner.py` and
 `setup_gate.py` and `objects.json` to `gs://theorem-build-io/in/bet/bet2428/driver/<sha256>/<name>`, and prints each
 sha256. `in/` objects expire after 14 days: stage again before a later Job.
@@ -782,9 +822,9 @@ python3 bench/capture_diagnostics.py render --preset fuel|stack --build-tarball 
 
 The plugin's build Job (`builds-bet`, kind `bet2428-bench-diagnostic-build`, 2 CPUs, 8 GiB, 1,800 s) runs
 build.sh's GCS block, `build/reports.sh` and `DiagnosticPlugin/build_job.sh`: `make` in `bench/DiagnosticPlugin` of
-the commit's `git archive`, then `diagnostic-plugin.tar.gz`, its sha256, `build.log` and `plugin.json` into
-`results/BET-2428/bench/build-outputs/<commit>-diagnostic-plugin/`. It is rendered here, not by
-`build/render_build.py`, whose Jobs are a closed table of three kinds. The capture Job (`grade`, kind
+the commit's `git archive`, then `diagnostic-plugin.tar.gz`, its sha256, `build.log` and `plugin.json` into an immutable
+attempt below `results/BET-2428/bench/build-outputs/<commit>-diagnostic-plugin/`, followed by its create-only reference.
+The separate plugin renderer shares host operations through `host_ops`, not through `build/render_build.py`. The capture Job (`grade`, kind
 `bet2428-bench-diagnostic`, `theorem.dev/planted: diagnostic`, deadline 1,860 s, `backoffLimit` 0) installs F's
 build over `/`, runs `/bin/sh -c 'ulimit -s <stack> && ulimit -s > stack.txt && exec rocq compile -native-compiler no
 -I <plugin>/src -Q <plugin>/theories BET2428.Diagnostic <file>'` in a leaf of 1 GiB under the 60 s cap (BET-1402's
