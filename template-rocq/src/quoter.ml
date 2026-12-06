@@ -490,7 +490,7 @@ struct
      named in [M] by the functor's signature.  An alias, [Module M := N], is
      not: its fields are [N]'s, under [N]'s canonical names, and a reference
      through it names [N]'s blocks.  Sealing points use the narrower
-     [functor_has_signature] head test; reading retains this broad one. *)
+     [head_seals] head test; reading retains this broad one. *)
   and applies_sealed_functor st mb = applies_functor (sealed_or_alias st) mb
 
   (* Whether [mp] is sealed ([sealed_of]), or defined by a module expression
@@ -904,27 +904,33 @@ struct
      its application is a sealing point; inside [S], the same [G] is read as
      written and its application is not.  A sealed ancestor is one with its
      own signature or the result of a functor head that seals that ancestor's
-     own position.  Reading still uses the broader [sealed_of]. *)
-  let rec functor_has_signature st ~application mp =
+     own position ([seals_at]).  Reading still uses the broader [sealed_of]. *)
+  let rec head_seals st ~application mp =
     let mb = module_in_impl st mp in
     own_sealed mb
     || sealed_ancestor_outside st ~application mp
     || match mod_expr mb with
-       | Algebraic e -> functor_has_signature st ~application (head_of_expression e)
+       | Algebraic e -> head_seals st ~application (head_of_expression e)
        | Abstract | Struct _ | FullStruct -> false
 
+  (* [mb] at [mp] seals its own position: it has its own signature, or it
+     applies a head that seals [mp].  [sealing_point] adds one more test:
+     [mb]'s resolver maps [mp] to itself.  [sealed_ancestor_outside] does not
+     add it. *)
+  and seals_at st mp mb =
+    own_sealed mb || applies_functor (head_seals st ~application:mp) mb
+
+  (* Whether an ancestor of [mp] that does not enclose [application] seals its
+     own position.  Each module above an ancestor that encloses [application]
+     encloses it too ([ModPath.subpath]), so the walk stops at the first such
+     ancestor. *)
   and sealed_ancestor_outside st ~application mp =
     match mp with
-    | MPdot (parent, _) ->
-      let seals_parent () =
-        try
-          let mb = module_in_impl st parent in
-          own_sealed mb || applies_functor (functor_has_signature st ~application:parent) mb
-        with e when CErrors.noncritical e -> false
-      in
-      (not (ModPath.subpath parent application) && seals_parent ())
+    | MPdot (parent, _) when not (ModPath.subpath parent application) ->
+      (try seals_at st parent (module_in_impl st parent)
+       with e when CErrors.noncritical e -> false)
       || sealed_ancestor_outside st ~application parent
-    | MPfile _ | MPbound _ -> false
+    | MPdot _ | MPfile _ | MPbound _ -> false
 
   (* The nearest sealing point around [mp], itself included.  A strengthened
      submodule retains its declared type but its resolver maps its path to
@@ -935,7 +941,7 @@ struct
       try
         let mb = module_in_impl st mp in
         ModPath.equal (Mod_subst.mp_of_delta (mod_delta mb) mp) mp
-        && (own_sealed mb || applies_functor (functor_has_signature st ~application:mp) mb)
+        && seals_at st mp mb
       with e when CErrors.noncritical e -> false
     in
     let rec nearest mp =
@@ -1228,8 +1234,9 @@ struct
   type walked = {
     wk_program : program;
     wk_constant_order : KerName.t list;
-    (* The walk's processing order: a copy's first requester must be decided
-       in that same order, not by the ordering of kernel names in a map. *)
+    (* The walk's processing order of its constants: a copy's first constant
+       requester must be decided in that same order, not by the ordering of
+       kernel names in a map. *)
     wk_hidden_blocks : mutual_inductive_body KerName.Map.t;
     wk_regions : MutInd.t list KerName.Map.t ModPath.Map.t;
     (* region -> canonical name of [N.t] -> each target, in the order the
@@ -1817,17 +1824,17 @@ struct
           wk.wk_hidden_blocks
       in
       if track_origins then begin
-        (* Constants are decided in walk order; hidden blocks follow in the
-           deterministic increasing order of their canonical names. *)
+        (* The requesters: constants in walk order, then hidden blocks in
+           reverse [KerName.Map.fold] order.  That order is fixed, by hash and
+           not by name.  The order of the blocks changes only which refusal
+           message and trace lines appear. *)
         let constant_requesters =
           List.map (fun kn -> kn, constant_terms (final kn)) wk.wk_constant_order
         in
         let block_requesters =
-          List.map (fun (kn, mib) -> kn, mind_terms mib) (KerName.Map.bindings hidden)
+          KerName.Map.fold (fun kn mib acc -> (kn, mind_terms mib) :: acc) hidden []
         in
-        let requesters = constant_requesters @ block_requesters
-        in
-        check_copy_reuse ~region_of !made requesters
+        check_copy_reuse ~region_of !made (constant_requesters @ block_requesters)
       end;
       { wk.wk_program with env = !quoting_env; constants = !finals }
     end
