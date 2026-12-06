@@ -226,7 +226,7 @@ let stuck_add a place kn =
     counts.(place) <- counts.(place) + 1;
     a.last <- Some (kn, counts)
 
-let add_stuck w a =
+let add_stuck w k a =
   let entries =
     KnTbl.fold
       (fun kn counts l ->
@@ -241,12 +241,12 @@ let add_stuck w a =
     | 0 -> (match String.compare n1 n2 with 0 -> String.compare p1 p2 | c -> c)
     | c -> c
   in
-  key w "stuck";
+  key w k;
   list w (List.sort order entries) (fun (name, by, n) ->
       obj w (fun () -> f_str w "name" name; f_str w "by" by; f_int w "n" n))
 
-let add_conv w a =
-  f_obj w "conv" @@ fun () ->
+let add_conv w k a =
+  f_obj w k @@ fun () ->
   f_int w "n" a.n;
   f_obj w "decided" (fun () ->
       Array.iteri
@@ -275,6 +275,34 @@ let add_decl_ref w =
   | Some d -> f_str w "decl" d.name; f_int w "pos" d.pos
   | None -> f_null w "decl"; f_null w "pos"
 
+let head_obj w k t =
+  let rec head = function PCUICAst.Coq_tApp (f, _) -> head f | t -> t in
+  f_obj w k @@ fun () ->
+  match head t with
+  | PCUICAst.Coq_tRel _ -> f_str w "kind" "tRel"
+  | PCUICAst.Coq_tVar _ -> f_str w "kind" "tVar"
+  | PCUICAst.Coq_tEvar _ -> f_str w "kind" "tEvar"
+  | PCUICAst.Coq_tSort _ -> f_str w "kind" "tSort"
+  | PCUICAst.Coq_tProd _ -> f_str w "kind" "tProd"
+  | PCUICAst.Coq_tLambda _ -> f_str w "kind" "tLambda"
+  | PCUICAst.Coq_tLetIn _ -> f_str w "kind" "tLetIn"
+  | PCUICAst.Coq_tApp _ -> f_str w "kind" "tApp"
+  | PCUICAst.Coq_tConst (kn, _) -> f_str w "kind" "tConst"; f_str w "name" (kn_name kn)
+  | PCUICAst.Coq_tInd (ind, _) ->
+    f_str w "kind" "tInd";
+    f_str w "name" (kn_name ind.Kernames.inductive_mind);
+    f_int w "index" (int_of_nat ind.Kernames.inductive_ind)
+  | PCUICAst.Coq_tConstruct (ind, n, _) ->
+    f_str w "kind" "tConstruct";
+    f_str w "name" (kn_name ind.Kernames.inductive_mind);
+    f_int w "index" (int_of_nat ind.Kernames.inductive_ind);
+    f_int w "ctor" (int_of_nat n)
+  | PCUICAst.Coq_tCase _ -> f_str w "kind" "tCase"
+  | PCUICAst.Coq_tProj _ -> f_str w "kind" "tProj"
+  | PCUICAst.Coq_tFix _ -> f_str w "kind" "tFix"
+  | PCUICAst.Coq_tCoFix _ -> f_str w "kind" "tCoFix"
+  | PCUICAst.Coq_tPrim _ -> f_str w "kind" "tPrim"
+
 (* ---------------------------------------------------------------- phases and the GC alarm *)
 
 (* The open phases, innermost first. *)
@@ -291,20 +319,40 @@ let conv_times = Array.make 2 0.0
 let conv_stage_dur = Array.make 3 0.0
 let conv_stage = ref (-1)
 
+(* The machine steps of the running conversion: the hook in [cbn_tick] adds one for each step
+   it allows, and [conv_begin] sets it to 0. *)
+let machine_ticks = ref 0
+
+(* The two terms of the running conversion, for the heads of the [gc] line; [no_term] when none
+   runs, so that the probe keeps no term alive after its conversion. *)
+let no_term = PCUICAst.Coq_tRel Datatypes.O
+let conv_lhs = ref no_term
+let conv_rhs = ref no_term
+
 let gc_line now =
   line ~t:now "gc" @@ fun w ->
   (match !phases with p :: _ -> f_str w "phase" p | [] -> f_null w "phase");
   add_decl_ref w;
   (match !cur_decl with
-   | Some d -> f_secs w "decl_s" (now -. d.t0)
-   | None -> f_null w "decl_s");
+   | Some d ->
+     f_secs w "decl_s" (now -. d.t0);
+     add_conv w "decl_conv" decl_acc;
+     f_int w "decl_steps"
+       (decl_acc.steps_sum + (if !conv_stage = 1 then !machine_ticks else 0));
+     add_stuck w "decl_stuck" decl_acc
+   | None ->
+     f_null w "decl_s"; f_null w "decl_conv"; f_null w "decl_steps"; f_null w "decl_stuck");
   let st = !conv_stage in
   if st >= 0 then begin
     f_str w "conv_stage" stage_names.(st);
     f_secs w "conv_s" (now -. conv_times.(0));
-    f_secs w "conv_stage_s" (now -. conv_times.(1))
+    f_secs w "conv_stage_s" (now -. conv_times.(1));
+    if st >= 1 then f_int w "conv_steps" !machine_ticks else f_null w "conv_steps";
+    head_obj w "conv_lhs_head" !conv_lhs;
+    head_obj w "conv_rhs_head" !conv_rhs
   end else begin
-    f_null w "conv_stage"; f_null w "conv_s"; f_null w "conv_stage_s"
+    f_null w "conv_stage"; f_null w "conv_s"; f_null w "conv_stage_s"; f_null w "conv_steps";
+    f_null w "conv_lhs_head"; f_null w "conv_rhs_head"
   end;
   let g = Gc.quick_stat () in
   f_words w "minor_words" g.Gc.minor_words;
@@ -348,7 +396,7 @@ let phase name f =
           f_str w "phase" name; f_str w "edge" "end"; f_secs w "cpu" c1;
           f_secs w "wall_s" (t1 -. t0); f_secs w "cpu_s" (c1 -. c0);
           (match exn with None -> f_null w "exn" | Some e -> f_str w "exn" (Printexc.to_string e));
-          f_obj w "outside" (fun () -> add_stuck w outside_acc; add_conv w outside_acc));
+          f_obj w "outside" (fun () -> add_stuck w "stuck" outside_acc; add_conv w "conv" outside_acc));
       reset outside_acc;
       if !phases = [] then stop_alarm ()
     in
@@ -400,8 +448,8 @@ let decl_end ok =
           f_int w "heap_words" g.Gc.heap_words;
           f_int w "top_heap_words" g.Gc.top_heap_words;
           add_proc w;
-          add_stuck w decl_acc;
-          add_conv w decl_acc);
+          add_stuck w "stuck" decl_acc;
+          add_conv w "conv" decl_acc);
       reset decl_acc
 
 (* ---------------------------------------------------------------- conversions and the machine *)
@@ -412,13 +460,15 @@ let m_answer = ref ""
 let m_why = ref ""
 let m_steps = ref (-1)
 
-let conv_begin () =
+let conv_begin t u =
   if on then begin
     let now = wall () in
     conv_times.(0) <- now; conv_times.(1) <- now;
     Array.fill conv_stage_dur 0 3 0.0;
     conv_stage := 0;
-    m_ran := false
+    m_ran := false;
+    machine_ticks := 0;
+    conv_lhs := t; conv_rhs := u
   end
 
 (* The stage before [stage] said no: [stage] starts. *)
@@ -433,34 +483,6 @@ let conv_next stage =
 let conv_to_machine () = conv_next 1
 let conv_to_oracle () = conv_next 2
 
-let head_obj w k t =
-  let rec head = function PCUICAst.Coq_tApp (f, _) -> head f | t -> t in
-  f_obj w k @@ fun () ->
-  match head t with
-  | PCUICAst.Coq_tRel _ -> f_str w "kind" "tRel"
-  | PCUICAst.Coq_tVar _ -> f_str w "kind" "tVar"
-  | PCUICAst.Coq_tEvar _ -> f_str w "kind" "tEvar"
-  | PCUICAst.Coq_tSort _ -> f_str w "kind" "tSort"
-  | PCUICAst.Coq_tProd _ -> f_str w "kind" "tProd"
-  | PCUICAst.Coq_tLambda _ -> f_str w "kind" "tLambda"
-  | PCUICAst.Coq_tLetIn _ -> f_str w "kind" "tLetIn"
-  | PCUICAst.Coq_tApp _ -> f_str w "kind" "tApp"
-  | PCUICAst.Coq_tConst (kn, _) -> f_str w "kind" "tConst"; f_str w "name" (kn_name kn)
-  | PCUICAst.Coq_tInd (ind, _) ->
-    f_str w "kind" "tInd";
-    f_str w "name" (kn_name ind.Kernames.inductive_mind);
-    f_int w "index" (int_of_nat ind.Kernames.inductive_ind)
-  | PCUICAst.Coq_tConstruct (ind, n, _) ->
-    f_str w "kind" "tConstruct";
-    f_str w "name" (kn_name ind.Kernames.inductive_mind);
-    f_int w "index" (int_of_nat ind.Kernames.inductive_ind);
-    f_int w "ctor" (int_of_nat n)
-  | PCUICAst.Coq_tCase _ -> f_str w "kind" "tCase"
-  | PCUICAst.Coq_tProj _ -> f_str w "kind" "tProj"
-  | PCUICAst.Coq_tFix _ -> f_str w "kind" "tFix"
-  | PCUICAst.Coq_tCoFix _ -> f_str w "kind" "tCoFix"
-  | PCUICAst.Coq_tPrim _ -> f_str w "kind" "tPrim"
-
 let no_heads w =
   f_null w "lhs_head"; f_null w "rhs_head"; f_null w "lhs_whnf_head"; f_null w "rhs_whnf_head"
 
@@ -473,6 +495,7 @@ let conv_end ~refused ~fuel heads =
     conv_stage_dur.(stage) <- now -. conv_times.(1);
     let s = now -. conv_times.(0) in
     conv_stage := -1;
+    conv_lhs := no_term; conv_rhs := no_term;
     let a = cur_acc () in
     a.n <- a.n + 1;
     a.dec_n.(stage) <- a.dec_n.(stage) + 1;
@@ -564,4 +587,4 @@ let reducer_stuck why kn =
 let () =
   if on then
     line ~t:(wall ()) "probe" (fun w ->
-        f_int w "format" 1; f_int w "pid" (Unix.getpid ()); f_str w "ocaml" Sys.ocaml_version)
+        f_int w "format" 2; f_int w "pid" (Unix.getpid ()); f_str w "ocaml" Sys.ocaml_version)

@@ -50,7 +50,7 @@ Two clocks are used in the tables below:
 
 | Field | Type | Unit | Source |
 | --- | --- | --- | --- |
-| `format` | int | | `1`, the version of this file's format |
+| `format` | int | | `2`, the version of this file's format. Version 1 (the probe build at `cd5d0867`) printed `gc` lines without the fields `decl_conv`, `decl_steps`, `decl_stuck`, `conv_steps`, `conv_lhs_head` and `conv_rhs_head`. |
 | `pid` | int | | `Unix.getpid ()` |
 | `ocaml` | string | | `Sys.ocaml_version` |
 
@@ -228,14 +228,24 @@ phase ends. At the end of each major cycle it prints a line, but only when 30 s 
 previous `gc` line, or since the alarm was created. This shows where a capped run spends its time and memory, and how
 its heap grows.
 
+A run that its cap stops prints no `decl-end` for the declaration it stops in, and no `convert` line for the
+conversion it stops in. So each `gc` line also carries the counts of the open declaration so far and the state of the
+running conversion (dispatch://BET-2428/comment/02a16ab6-841d-457b-875c-81a1841eb2f0). The last `gc` line of a
+censored run is its evidence for R1.
+
 | Field | Type | Unit | Source |
 | --- | --- | --- | --- |
 | `phase` | string or null | | the innermost open phase |
 | `decl`, `pos` | string, int, or null | | the open declaration; `null` when none is open |
 | `decl_s` | number or null | s | wall now minus wall at that declaration's `decl-start` |
+| `decl_conv` | object or null | | the open declaration's conversions that have returned so far, in the form of `decl-end`'s `conv`: per deciding stage the count and seconds, the refusals, the seconds per stage, the machine's answers, reasons and steps, the longest conversion. The running conversion is not in it. `null` when no declaration is open. |
+| `decl_steps` | int or null | machine steps | the open declaration's machine steps so far: `decl_conv.machine.steps_sum`, plus `conv_steps` while the running conversion is in its `machine` stage (once its `cbn_run` has returned, its steps are in `steps_sum`). The runs whose steps are unknown (`steps_unknown`) are not in it. `null` when no declaration is open. |
+| `decl_stuck` | list or null | | the open declaration's stuck heads so far, in the form of `decl-end`'s `stuck`; `null` when no declaration is open |
 | `conv_stage` | string or null | | the stage of the conversion that is running, or `null` when none is running |
 | `conv_s` | number or null | s | wall now minus wall when that conversion started |
 | `conv_stage_s` | number or null | s | wall now minus wall when its current stage started |
+| `conv_steps` | int or null | machine steps | `Bet2428_probe.machine_ticks`: the steps that `cbn_tick` has allowed in the running conversion's machine run, counted live (1 for each `cbn_tick` that answers `Some _`; set to 0 by `conv_begin`). When the run has returned, this equals its steps in `conv.machine`: `cbn_steps - s.cbn_st_steps` for `CbnCOk`, `cbn_steps` for `CbnWSteps`. `null` when no conversion is running, or while it is in its `syntactic` stage. |
+| `conv_lhs_head`, `conv_rhs_head` | object or null | | the heads of the two terms that `convert` was called with (`t0`, `u`), in the form of the `convert` line's heads; made when the `gc` line is printed, from the terms that `conv_begin` keeps until the conversion ends. `null` when no conversion is running. |
 | `minor_words`, `major_words` | int | words | `Gc.quick_stat`, since the process started |
 | `minor_collections`, `major_collections` | int | | `Gc.quick_stat`, since the process started |
 | `heap_words`, `top_heap_words` | int | words | `Gc.quick_stat` now |
@@ -253,8 +263,9 @@ over F's real extracted files. The rewrites, in their order:
 | --- | --- | --- | --- |
 | `safeTemplateCheckerEta.ml` | `infer_and_print_template_program` | phases translation and checking | `Bet2428_probe.phase` around `trans_program p` and `infer_translated_program` |
 | `pCUICSafeCheckerEta.ml` | `check_wf_decls` | declaration start, steps and end | `decl_start` and `fresh_done` around `check_fresh`; `decl_step` before `make_abstract_env_ext`, `check_wf_decl` and `check_prim_op_decl`; `decl_end` on the bind chain's result |
-| `pCUICTypeCheckerEta.ml` | `convert` | conversion stages and outcome | `conv_begin`, `conv_to_machine`, `conv_to_oracle`, then `conv_ok`, `conv_refused_fuel t0 u` or `conv_refused t0 u t' u'` |
+| `pCUICTypeCheckerEta.ml` | `convert` | conversion stages and outcome | `conv_begin t0 u`, `conv_to_machine`, `conv_to_oracle`, then `conv_ok`, `conv_refused_fuel t0 u` or `conv_refused t0 u t' u'` |
 | `pCUICCallByNeedEta.ml` | `cbn_run` | machine answer, reason and steps | `machine_ok b cbn_steps s.cbn_st_steps`, or `machine_fail` with the reason's name and, for `CbnWSteps` only, `Some cbn_steps` |
+| `pCUICCallByNeedEta.ml` | `cbn_tick` | machine steps so far | `if Bet2428_probe.on then incr Bet2428_probe.machine_ticks;` at the start of the `Npos p` branch: one test and one increment for each allowed step, no allocation |
 | `pCUICCallByNeedEta.ml` | `cbn_delta` | stuck machine: an axiom in the memo | `machine_stuck kn` |
 | `pCUICCallByNeedEta.ml` | `cbn_delta` | stuck machine: a constant with no body | `machine_stuck kn` |
 | `pCUICSafeReduceEta.ml` | `_reduce_stack` | stuck reducer: no denotation | `reducer_stuck Prim_no_denotation c` |

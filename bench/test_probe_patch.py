@@ -146,6 +146,30 @@ def test_every_function_of_the_probe_is_called():
     assert [v for v in vals if not re.search(rf"\bBet2428_probe\.{v}\b", callers)] == []
 
 
+def test_the_tick_counts_each_allowed_step_in_one_branch(tmp_path):
+    """dispatch://BET-2428/comment/02a16ab6-841d-457b-875c-81a1841eb2f0: when the probe is on, each step that
+    ``cbn_tick`` allows (its ``Npos`` branch) adds 1 to ``Bet2428_probe.machine_ticks``; the rewrite adds that one
+    line, one test and one increment, and nothing else, and F's ``N0`` branch is left as it is."""
+    rw = next(rw for rw in REWRITES if rw.function == "cbn_tick")
+    before, after = rw.before.splitlines(), rw.after.splitlines()
+    hook = "    if Bet2428_probe.on then incr Bet2428_probe.machine_ticks;"
+    i = after.index(hook)
+    assert after[:i] + after[i + 1 :] == before
+    assert after[i - 1] == "  | Npos p ->" and after[i - 2] == "  | N0 -> None"
+    _copy_inputs(tmp_path)
+    assert _run_patch(tmp_path).returncode == 0
+    tick = _top_level_definition((tmp_path / rw.file).read_text(), "cbn_tick")
+    assert tick.count("Bet2428_probe.") == 2 and tick.count(hook) == 1
+
+
+def test_conv_begin_keeps_the_two_terms_of_convert():
+    """The heads of a ``gc`` line's running conversion come from the terms ``convert`` was called with."""
+    rw = next(rw for rw in REWRITES if rw.function == "convert")
+    lines = rw.after.splitlines()
+    assert lines[0] == "let convert cf x_type x cO le _UU0393_ t0 u ="
+    assert lines[1] == "  Bet2428_probe.conv_begin t0 u;"
+
+
 def test_a_second_run_reports_already_made_and_writes_nothing(tmp_path):
     _copy_inputs(tmp_path)
     assert _run_patch(tmp_path).returncode == 0

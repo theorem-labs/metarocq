@@ -154,7 +154,7 @@ let convert cf x_type x cO le _UU0393_ t0 u =
 """,
     after="""\
 let convert cf x_type x cO le _UU0393_ t0 u =
-  Bet2428_probe.conv_begin ();
+  Bet2428_probe.conv_begin t0 u;
   if inspect
        (eqb_term_upto_univ_napp
          (abstract_env_compare_universe cf
@@ -235,6 +235,30 @@ type cbn_why =
 | CbnWGcFuel
 | CbnWRoots
 
+""",
+)
+
+# The live count of the running conversion's machine steps: one test of a boolean and, when the probe is on, one
+# increment of an int ref for each step that [cbn_tick] allows (the [Npos] branch), no allocation. [cbn_run]'s
+# final steps (the rewrite above) are counted as before.
+_TICK = Rewrite(
+    file="pCUICCallByNeedEta.ml",
+    function="cbn_tick",
+    name="machine steps so far",
+    before="""\
+let cbn_tick s =
+  match s.cbn_st_steps with
+  | N0 -> None
+  | Npos p ->
+    Some { cbn_st_heap = s.cbn_st_heap; cbn_st_next = s.cbn_st_next;
+""",
+    after="""\
+let cbn_tick s =
+  match s.cbn_st_steps with
+  | N0 -> None
+  | Npos p ->
+    if Bet2428_probe.on then incr Bet2428_probe.machine_ticks;
+    Some { cbn_st_heap = s.cbn_st_heap; cbn_st_next = s.cbn_st_next;
 """,
 )
 
@@ -328,6 +352,7 @@ REWRITES: tuple[Rewrite, ...] = (
     _DECLS,
     _CONVERT,
     _MACHINE,
+    _TICK,
     _DELTA_MEMO,
     _DELTA_LOOKUP,
     _REDUCER_NO_DENOTATION,

@@ -34,13 +34,14 @@ val decl_step : step -> unit
    prints [decl-end], naming the current step when [ok] is false. *)
 val decl_end : bool -> unit
 
-(* A conversion of [PCUICTypeCheckerEta.convert]: [conv_begin] when it is called (the
-   syntactic test runs), [conv_to_machine] when the syntactic test said no and the machine
+(* A conversion of [PCUICTypeCheckerEta.convert]: [conv_begin t u] when it is called on [t] and
+   [u] (the syntactic test runs; on, it keeps [t] and [u] until the conversion ends, for the
+   heads of the [gc] line), [conv_to_machine] when the syntactic test said no and the machine
    runs, [conv_to_oracle] when the machine said "don't know" and the oracle runs.  It ends with
    one of: [conv_ok] (the current stage decided "convertible"), [conv_refused_fuel t u] (the
    oracle refused for lack of fuel; [t] and [u] were compared), [conv_refused t u t' u'] (the
    oracle refused, [t'] and [u'] being the weak-head normal forms of the message). *)
-val conv_begin : unit -> unit
+val conv_begin : PCUICAst.term -> PCUICAst.term -> unit
 val conv_to_machine : unit -> unit
 val conv_to_oracle : unit -> unit
 val conv_ok : unit -> unit
@@ -55,6 +56,11 @@ val conv_refused :
    [CbnWSteps], [None] otherwise). *)
 val machine_ok : bool -> BinNums.coq_N -> BinNums.coq_N -> unit
 val machine_fail : string -> BinNums.coq_N option -> unit
+
+(* The machine steps of the running conversion so far.  The hook in
+   [PCUICCallByNeedEta.cbn_tick] adds 1 for each step it allows, only when [on]: one test and
+   one increment, no allocation.  [conv_begin] sets it to 0. *)
+val machine_ticks : int ref
 
 (* [machine_stuck kn]: [cbn_delta] answered that [kn] has no body. *)
 val machine_stuck : Kernames.kername -> unit
