@@ -69,6 +69,10 @@ BET-2432's plan v9 fixture K2 reads them.
 
 ## Written by the real writers in each test
 
-The pod reports (`start.json`, `beat.json`, `end.json`) are written by `podreport.Reporter` through the fake transport
-of `conftest.py`; intents by `ledger.intent_doc`; Job records by `ledger.record_job` and `ledger.hand_record`. The
-first T2 build and T3 run give the first real pod reports; keep one pod's three reports here when they exist.
+The pod reports (`start.json`, `beats/<seq>.json`, `end.json`) are written by `podreport.Reporter` through the fake
+transport of `conftest.py`; intents by `ledger.intent_doc`; Job records by `ledger.record_job` and `ledger.hand_record`.
+The legacy rewritten `beat.json` that the first two Jobs left in the bucket
+(`results/BET-2428/pre-drivers/jobs/288cf6cbf394/pods/*/beat.json` and `.../74b4aa05b1f1/pods/*/beat.json`) is
+written in `test_the_legacy_beat_json_of_the_first_two_jobs` with `podreport.beat_doc` and `podreport.dumps`, its
+body's own writer; the captures are not copied (their `end.json` messages hold a service account's address). The
+first T3 run gives the first real pod reports of the new layout; keep one pod's reports here when they exist.

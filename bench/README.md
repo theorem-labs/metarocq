@@ -6,36 +6,54 @@ Plan.md v20, section 5.11. Every bench Job of the issue is known by its intent i
 on the label `theorem.dev/bench-intent` of the Job and its pod template. A report folder `<prefix>` is
 `pre-drivers/` (before the cutover) or `bench/post-cutover/` (after it), below `gs://theorem-build-io/results/BET-2428/`;
 it holds `intent/<id>.json`, `created/<id>.json`, `jobs/<id>.json`, `jobs/<id>/manager-final.json` and
-`jobs/<id>/pods/<pod>/{start,beat,end}.json`. The create lock is `gs://theorem-build-io/in/bet/bet2428/lock`.
+`jobs/<id>/pods/<pod>/{start.json,beats/<seq>.json,end.json}`. The create lock is
+`gs://theorem-build-io/in/bet/bet2428/lock`.
 
 **`bet1402.py`** loads BET-1402's modules (`manifests`, `records`, `runner`, `pins`, `submit`, `grade_stage...`) from
 the grading-tools checkout that `BET2428_GT_E68F` names, after checking it is at
 `e68f6769c57e3d58ca22c2075f5f78eb5aec2145`; it refuses an unset variable, a path that is no directory, a failed git
 call, another commit, and a second root in one process.
 
-**`podreport.py`** (pod side, standard library, Python 3.12) writes the pod's three reports. Inputs: `BET2428_REPORTS`
+**`podreport.py`** (pod side, standard library, Python 3.12) writes the pod's reports. Inputs: `BET2428_REPORTS`
 (`results/BET-2428/pre-drivers/` or `results/BET-2428/bench/post-cutover/`), `BET2428_INTENT` and `BET2428_JOB_NAME`
 (the downward API of the pod's labels `theorem.dev/bench-intent` and `batch.kubernetes.io/job-name`) and `HOSTNAME`;
-an absent or other input stops it before any work (exit 2). `start.json` and `end.json` are create-only, `beat.json` is
-rewritten; each write is tried for at most 20 s through the metadata server's token. `end.json` is BET-1402's exact
-`runner.end_record` shape, with no intent. The `start` command keeps a local copy of `start.json` in
-`/tmp/bet2428-podreport/`, from which `end` takes `started_at`.
+an absent or other input stops it before any work (exit 2). Every object it writes is create-only
+(`ifGenerationMatch=0`): the Job accounts (`builds-bet-jobs@`, `grade-jobs@`) hold only create under `results/`, and a
+rewrite needs delete. Measured: the first build Job, `bet2428-bench-build-66799c56d6f7-9tclr`, failed in all 4 pods
+30 s after start, when the second write of a rewritten `beat.json` got HTTP 403 `storage.objects.delete`
+(`pre-drivers/jobs/288cf6cbf394/pods/*/end.json`, `setup_error` step `beat`). So each beat is a new object,
+`beats/<seq>.json` (`<seq>` the zero-padded `000001`, `000002`, ... within the pod). Each write is tried for at most
+20 s through the metadata server's token. A beat write that fails, an `Exists` answer included (two writers), is logged
+with its time and error; its `<seq>` is skipped, never reused, and the next beat is tried 30 s later. It stops nothing
+(dispatch://BET-2428/comment/066ad4eb-dcb3-461d-b4fa-8612b74584f6): only a failed `start.json` stops a pod at its
+setup, and the work stops only when the beat thread or the `beat-loop` process itself dies. The ledger charges a pod
+with no `end.json` up to its newest written beat plus 60 s (P3, P12). So "a pod's work never runs past its last beat
+plus 60 s" now holds only while its beats are written: a pod whose beat writes fail works on, and if it then ends with
+no `end.json`, it is charged less than it ran. `end.json` is BET-1402's exact `runner.end_record` shape, with no
+intent. The `start` command keeps a local copy of `start.json` in `/tmp/bet2428-podreport/`, from which `end` takes
+`started_at`.
 
 ```sh
 python3 podreport.py start                  # before the first step; exit 1: stop before any work
-python3 podreport.py beat-loop &            # every 30 s; exits 1 at its first failed write
+python3 podreport.py beat-loop &            # a beat every 30 s until killed; a failed write is logged, the loop goes on
 python3 podreport.py end --exit-code N [--setup-error-step S --setup-error-message M]
 ```
 
 From Python (`check_run.py`): `r = podreport.Reporter.from_environ(os.environ)`, `r.start()`,
-`b = r.beater(on_exit=...)`, `b.start()`; `b.failure()` (or `b.exited`, or `on_exit(reason)`) tells the caller that
-a beat failed or the loop ended; `b.stop()`; `r.end(exit_code, setup_error)`.
+`b = r.beater(on_exit=...)`, `b.start()`; `b.failed_writes` and `b.last_error` count the failed beat writes (they stop
+nothing); `b.exited`, `b.failure()` and `on_exit(reason)` tell the caller that the beat thread died; `b.stop()`;
+`r.end(exit_code, setup_error)`.
 
-**`ledger.py`** (host side, Python 3.13) reads the bucket with `gcloud storage` (BET-1402's `submit.Bucket`) and the
-MultiKueue manager with `kubectl` (`grade_stage.kubectl`): namespace `grade` through `$TMPDIR/grade-kubeconfig`,
-namespace `builds-bet` through `$TMPDIR/multikueue-kubeconfig`, both with the context
-`gke_theorem-agent-infra_us-central1_theorem-multikueue`; `gke-gcloud-auth-plugin` must be on `PATH`
-(`$TMPDIR/gke/bin`). Each call has a timeout. Commands (`--help` of each):
+**`ledger.py`** (host side, Python 3.13) reads the bucket with `gcloud storage` (BET-1402's `submit.Bucket` for `ls`,
+`cp` and create-only writes; `gcloud storage rsync` into a scratch directory for a folder) and the MultiKueue manager
+with `kubectl` (`grade_stage.kubectl`): namespace `grade` through `$TMPDIR/grade-kubeconfig`, namespace `builds-bet`
+through `$TMPDIR/multikueue-kubeconfig`, both with the context `gke_theorem-agent-infra_us-central1_theorem-multikueue`;
+`gke-gcloud-auth-plugin` must be on `PATH` (`$TMPDIR/gke/bin`). Each call has a timeout. A snapshot or a record reads
+a pods folder without its beats (`rsync --exclude '.*/beats/[^/]+$'`), then the beats of each pod that has no
+`end.json` alone: `pod_hours` reads no beat beside an `end.json`, and the beats grow by one object every 30 s of each
+pod (`gcloud storage cp -r` copied 615 small objects in 4.8 s here, 2026-12-06). The legacy `beat.json` of the first
+two Jobs (`288cf6cbf394`, `74b4aa05b1f1`), which the issue pod cannot delete, is a known name that gives no hours
+(P8). Commands (`--help` of each):
 
 ```sh
 python3 ledger.py record-job <id> --reports pre-drivers/        # an ended Job: manager-final.json and jobs/<id>.json
@@ -132,10 +150,11 @@ label `theorem.dev/planted: no-end` (`--planted no-end`; the renderer refuses a 
 without its mode and an unknown mode), writes no `end.json` (plan Section 9). Needs bash 5.1 (`wait -n -p`).
 
 **`test_build_end.sh`** sends signals, so it runs in its Job only, never in the issue pod: it runs `reports.sh` with a
-`sleep 3141` body in a child bash, waits for the body and `beat.json`, sends TERM, and passes when the child exits 143,
-the body is gone, the child's log shows one `end.json` write, and the bucket holds this pod's `start.json`, `beat.json`
-and `end.json` (`exit_code` 143, `setup_error` null, start ≤ beat ≤ end). The child's reports are the test pod's own;
-the read-back after `end.json` takes seconds more of the pod.
+`sleep 3141` body in a child bash, waits for the body and the pod's first beat (`beats/000001.json`, or
+`beats/000002.json` when the first write failed), sends TERM, and passes when the child exits 143, the body is gone,
+the child's log shows one `end.json` write, and the bucket holds this pod's `start.json`, its newest beat (the largest
+`<seq>` present below 20) and `end.json` (`exit_code` 143, `setup_error` null, start ≤ newest beat ≤ end). The
+child's reports are the test pod's own; the read-back after `end.json` takes seconds more of the pod.
 
 Tests (BET-1402's Job specs and F's build outputs in `build/fixtures/`, sources in `build/fixtures/SOURCES.md`; the
 real `git archive` of F; the fakes of `conftest.py`):
@@ -249,7 +268,7 @@ a beat thread that ends stops the `rocq` child, leaves that run without `done.js
 with `setup_error` `{step: beat}`. Exit codes: 0, 1 (`start.json` not written, or a run failed without its records),
 2, 3 (an upload failed 3 times: the record is printed to the pod's log, no `done.json`), 4 (an earlier pod
 unreadable), 6; with several, the first of 6, 3, 1, 4. It has no `TERM` handler: a pod deleted during a run leaves
-no `end.json`, and the ledger charges its last beat plus 60 s (P3).
+no `end.json`, and the ledger charges its newest written beat plus 60 s (P3, P12).
 
 **`f_rows.json`** (in the private fixture store) holds F's 60 rows in `objects.json`'s order: run id, Job, pod, F's
 verdict (BET-1402's T1 over the record and the whole output), wall, CPU, `memory.peak`, caps, exit status,

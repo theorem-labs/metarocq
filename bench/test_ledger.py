@@ -1,4 +1,4 @@
-"""Tests of ``ledger.py`` (plan.md v20, 5.11): ``pod_hours`` (rows P1-P11), ``record-job`` (one case per sentence of
+"""Tests of ``ledger.py`` (plan.md v20, 5.11): ``pod_hours`` (rows P1-P12), ``record-job`` (one case per sentence of
 its paragraph, with notes 1, 2, 4, 13 and the architect's note 5), ``budget_snapshot`` (rows 1-24, note 2, the stray
 object), the round trip into BET-1402's readers (note 11), and the submission loop's steps.
 
@@ -13,6 +13,7 @@ import copy
 import hashlib
 import io
 import json
+import re
 from datetime import datetime, timedelta
 
 import pytest
@@ -210,21 +211,24 @@ def test_bet1402_loader_refusals(tmp_path):
         bet1402.load("records", {bet1402.ENV: str(alias)})
 
 
-# --- pod_hours: rows P1 to P11 ------------------------------------------------------------------------------------
+# --- pod_hours: rows P1 to P12 ------------------------------------------------------------------------------------
 
 I, J = "a1b2c3d4e5f6", CHECK_NAME
 P = J + "-x9k2p"
 OTHER = "ffffffffffff"
 
 
+B1, B2, B3 = (podreport.beat_name(seq) for seq in (1, 2, 3))
+
+
 def reports(write, store, intent=I, job=J, pod=P, **kwargs):
-    """The bytes of one pod's reports as ``podreport`` writes them; the objects leave the store again, so each case
-    can write the same pod twice (``pod_hours`` takes the bytes)."""
+    """``(start, beats, end)`` of one pod as ``podreport`` writes them (``ledger.split_pod`` of its objects); the
+    objects leave the store again, so each case can write the same pod twice (``pod_hours`` takes the bytes)."""
     before = set(store)
     got = write(intent, job, pod, **kwargs)
     for name in set(store) - before:
         del store[name]
-    return got.get("start.json"), got.get("beat.json"), got.get("end.json")
+    return ledger.split_pod(got)
 
 
 def _edit(raw: bytes, old: str, new: str) -> bytes:
@@ -236,16 +240,80 @@ def _good_start(r):
     return r(start=T0)[0]
 
 
+def _beat_bytes(seq_at: dict) -> dict:
+    """Beats as ``Reporter.beat`` writes them (``podreport.beat_doc``, ``podreport.dumps``), at seqs a test could not
+    reach by writing them one by one."""
+    pod = podreport.Pod(ROOT + PRE, J, P, I)
+    return {podreport.beat_name(seq): podreport.dumps(podreport.beat_doc(pod, at=at)) for seq, at in seq_at.items()}
+
+
+def _p1(r):
+    start, beats, end = r(start=T0, beats=[at(30)], end=at(45))
+    assert beats == {B1: beats[B1]}
+    return start, beats, end, 3600, PodHours(P, T0, at(45), "runner", 45 / 3600, "theorem-us-central1")
+
+
+def _p3(r):
+    start, beats, end = r(start=T0, beats=[at(30), at(60)])
+    assert sorted(beats) == [B1, B2] and end is None
+    return start, dict(reversed(beats.items())), end, 3600, PodHours(P, T0, at(120), "beat", 120 / 3600, "theorem-us-central1")
+
+
+def _p3_by_number(r):
+    """The newest beat is the largest <seq> as a number: beats/1000000.json comes after beats/999999.json."""
+    beats = _beat_bytes({999999: at(30), 1000000: at(60)})
+    return _good_start(r), beats, None, 3600, PodHours(P, T0, at(120), "beat", 120 / 3600, "theorem-us-central1")
+
+
+def _p8(raw: bytes, reason: str):
+    def case(r):
+        start, beats, _end = r(start=T0, beats=[at(30)])
+        return start, {**beats, B2: raw}, None, 3600, f"pod {P}: {B2}: {reason}"
+
+    return case
+
+
+def _p8_of_another(field: str, value: str, reason: str):
+    def case(r):
+        start = _good_start(r)
+        _s, other, _e = r(**{field: value}, start=T0, beats=[at(30)])
+        return start, other, None, 3600, f"pod {P}: {B1}: {reason}"
+
+    return case
+
+
+def _p8_legacy(r):
+    start, beats, _end = r(start=T0, beats=[at(30)])
+    legacy = podreport.dumps(podreport.beat_doc(podreport.Pod(ROOT + PRE, J, P, I), at=at(30)))
+    reason = f"pod {P}: beat.json: not a beat of the form beats/<seq>.json, so it gives no hours with no end.json"
+    return start, {**beats, podreport.LEGACY_BEAT: legacy}, None, 3600, reason
+
+
 def _p8_beside_end(r):
-    start, _beat, end = r(start=T0, end=at(45))
-    return start, b"", end, 3600, PodHours(P, T0, at(45), "runner", 45 / 3600, "theorem-us-central1")
+    start, beats, end = r(start=T0, beats=[at(30)], end=at(45))
+    legacy = podreport.dumps(podreport.beat_doc(podreport.Pod(ROOT + PRE, J, P, I), at=at(30)))
+    listed = {**beats, B2: b"", podreport.LEGACY_BEAT: legacy}
+    return start, listed, end, 3600, PodHours(P, T0, at(45), "runner", 45 / 3600, "theorem-us-central1")
+
+
+def _p9_earlier_than_before(r):
+    start, beats, end = r(start=T0, beats=[at(60), at(30)])
+    reason = f"pod {P}: {B2}: its beat {at(30)} is earlier than the beat before it, {B1} of {at(60)}"
+    return start, beats, end, 3600, reason
+
+
+def _p9_across_a_gap(r):
+    start, beats, end = r(start=T0, beats=[at(60), at(90), at(30)], failed_beats={2})
+    assert sorted(beats) == [B1, B3]
+    reason = f"pod {P}: {B3}: its beat {at(30)} is earlier than the beat before it, {B1} of {at(60)}"
+    return start, beats, end, 3600, reason
 
 
 def _p10_other_keys(r):
-    start, _beat, end = r(start=T0, end=at(45))
+    start, _beats, end = r(start=T0, end=at(45))
     return (
         start,
-        None,
+        {},
         _edit(end, '"exit_code"', f'"intent": "{I}", "exit_code"'),
         3600,
         f"pod {P}: end.json: not {{ended_at, exit_code, format, job, pod, started_at}}, with or without setup_error",
@@ -253,91 +321,111 @@ def _p10_other_keys(r):
 
 
 def _p10_end_before_start(r):
-    start, _beat, end = r(start=T0, end=at(10))
+    start, _beats, end = r(start=T0, end=at(10))
     reason = f"pod {P}: end.json: it ends at {at(10)}, before start.json's start {at(20)}"
-    return _edit(start, T0, at(20)), None, end, 3600, reason
+    return _edit(start, T0, at(20)), {}, end, 3600, reason
+
+
+def _p12(r):
+    """A beat write failed after the first (its <seq> skipped): the newest beat written counts."""
+    start, beats, end = r(start=T0, beats=[at(30), at(60), at(90)], failed_beats={2})
+    assert sorted(beats) == [B1, B3]
+    return start, beats, end, 3600, PodHours(P, T0, at(150), "beat", 150 / 3600, "theorem-us-central1")
+
+
+def _p12_last_failed(r):
+    start, beats, end = r(start=T0, beats=[at(30), at(60), at(90)], failed_beats={3})
+    assert sorted(beats) == [B1, B2]
+    return start, beats, end, 3600, PodHours(P, T0, at(120), "beat", 120 / 3600, "theorem-us-central1")
 
 
 OTHER_JOB = "bet2428-bench-check-66799c56d6f7-aaaaa"
 POD_CASES = {
-    "P1": lambda r: (*r(start=T0, beats=[at(30)], end=at(45)), 3600, PodHours(P, T0, at(45), "runner", 45 / 3600, "theorem-us-central1")),
+    "P1": _p1,
     "P2": lambda r: (*r(start=T0, end=T0), 3600, PodHours(P, T0, T0, "runner", 0.0, "theorem-us-central1")),
-    "P3": lambda r: (*r(start=T0, beats=[at(30), at(60)]), 3600, PodHours(P, T0, at(120), "beat", 120 / 3600, "theorem-us-central1")),
+    "P3": _p3,
+    "P3 newest by seq number": _p3_by_number,
     "P4": lambda r: (*r(start=T0), 3600, PodHours(P, T0, at(60), "beat", 60 / 3600, "theorem-us-central1")),
-    "P5": lambda r: (None, None, None, 3600, PodHours(P, None, None, "deadline", 1.0, None)),
-    "P5 no deadline": lambda r: (None, None, None, 0, f"pod {P}: the Job's deadline 0 is not a positive whole number of seconds"),
+    "P4 every beat failed": lambda r: (
+        *r(start=T0, beats=[at(30), at(60)], failed_beats={1, 2}), 3600,
+        PodHours(P, T0, at(60), "beat", 60 / 3600, "theorem-us-central1"),
+    ),
+    "P5": lambda r: (None, {}, None, 3600, PodHours(P, None, None, "deadline", 1.0, None)),
+    "P5 no deadline": lambda r: (None, {}, None, 0, f"pod {P}: the Job's deadline 0 is not a positive whole number of seconds"),
     "P6": lambda r: (*r(start=T0, start_lost=True, end=at(45)), 7200, PodHours(P, None, None, "deadline", 2.0, None)),
-    "P7 empty": lambda r: (b"", None, None, 3600, f"pod {P}: start.json: empty"),
-    "P7 unreadable": lambda r: (b"\xff\xfe", None, None, 3600, f"pod {P}: start.json: unreadable (not UTF-8)"),
-    "P7 malformed": lambda r: (b'{"format": 1', None, None, 3600, f"pod {P}: start.json: not JSON"),
+    "P7 empty": lambda r: (b"", {}, None, 3600, f"pod {P}: start.json: empty"),
+    "P7 unreadable": lambda r: (b"\xff\xfe", {}, None, 3600, f"pod {P}: start.json: unreadable (not UTF-8)"),
+    "P7 malformed": lambda r: (b'{"format": 1', {}, None, 3600, f"pod {P}: start.json: not JSON"),
     "P7 other keys": lambda r: (
-        _edit(_good_start(r), '"cluster"', '"worker"'), None, None, 3600,
+        _edit(_good_start(r), '"cluster"', '"worker"'), {}, None, 3600,
         f"pod {P}: start.json: its keys are ['format', 'intent', 'job', 'pod', 'started_at', 'worker'], not "
         "['cluster', 'format', 'intent', 'job', 'pod', 'started_at']",
     ),
     "P7 other intent": lambda r: (
-        r(intent=OTHER, start=T0)[0], None, None, 3600, f"pod {P}: start.json: the report of intent '{OTHER}', not {I}"
+        r(intent=OTHER, start=T0)[0], {}, None, 3600, f"pod {P}: start.json: the report of intent '{OTHER}', not {I}"
     ),
     "P7 other pod": lambda r: (
-        r(pod=J + "-zzzzz", start=T0)[0], None, None, 3600, f"pod {P}: start.json: the report of pod '{J}-zzzzz'"
+        r(pod=J + "-zzzzz", start=T0)[0], {}, None, 3600, f"pod {P}: start.json: the report of pod '{J}-zzzzz'"
     ),
     "P7 other Job": lambda r: (
-        r(job=OTHER_JOB, start=T0)[0], None, None, 3600, f"pod {P}: start.json: the report of Job '{OTHER_JOB}', not {J}"
+        r(job=OTHER_JOB, start=T0)[0], {}, None, 3600, f"pod {P}: start.json: the report of Job '{OTHER_JOB}', not {J}"
     ),
     "P7 no time": lambda r: (
-        _edit(_good_start(r), T0, "2026-13-06T10:00:00Z"), None, None, 3600,
+        _edit(_good_start(r), T0, "2026-13-06T10:00:00Z"), {}, None, 3600,
         f"pod {P}: start.json: started_at '2026-13-06T10:00:00Z' is no time",
     ),
     "P7 bad cluster": lambda r: (
-        _edit(_good_start(r), '"theorem-us-central1"', '""'), None, None, 3600,
+        _edit(_good_start(r), '"theorem-us-central1"', '""'), {}, None, 3600,
         f"pod {P}: start.json: cluster '' is neither null nor a name",
     ),
-    "P8 empty": lambda r: (_good_start(r), b"", None, 3600, f"pod {P}: beat.json: empty"),
-    "P8 unreadable": lambda r: (_good_start(r), b"\x80", None, 3600, f"pod {P}: beat.json: unreadable (not UTF-8)"),
-    "P8 malformed": lambda r: (_good_start(r), b"{]", None, 3600, f"pod {P}: beat.json: not JSON"),
-    "P8 other intent": lambda r: (
-        _good_start(r), r(intent=OTHER, start=T0, beats=[at(30)])[1], None, 3600,
-        f"pod {P}: beat.json: the report of intent '{OTHER}', not {I}",
-    ),
-    "P8 other pod": lambda r: (
-        _good_start(r), r(pod=J + "-zzzzz", start=T0, beats=[at(30)])[1], None, 3600,
-        f"pod {P}: beat.json: the report of pod '{J}-zzzzz'",
-    ),
+    "P8 empty": _p8(b"", "empty"),
+    "P8 unreadable": _p8(b"\x80", "unreadable (not UTF-8)"),
+    "P8 malformed": _p8(b"{]", "not JSON"),
+    "P8 other intent": _p8_of_another("intent", OTHER, f"the report of intent '{OTHER}', not {I}"),
+    "P8 other pod": _p8_of_another("pod", J + "-zzzzz", f"the report of pod '{J}-zzzzz'"),
+    "P8 other Job": _p8_of_another("job", OTHER_JOB, f"the report of Job '{OTHER_JOB}', not {J}"),
+    "P8 legacy beat.json": _p8_legacy,
     "P8 not read beside end.json": _p8_beside_end,
-    "P9": lambda r: (*r(start=T0, beats=[at(-30)]), 3600, f"pod {P}: beat.json: its beat {at(-30)} is before start.json's start {T0}"),
-    "P10 empty": lambda r: (_good_start(r), None, b"", 3600, f"pod {P}: end.json: empty"),
-    "P10 unreadable": lambda r: (_good_start(r), None, b"\xc3\x28", 3600, f"pod {P}: end.json: unreadable (not UTF-8)"),
-    "P10 malformed": lambda r: (_good_start(r), None, b"[1, 2]", 3600, f"pod {P}: end.json: not a JSON object"),
+    "P9 before start": lambda r: (
+        *r(start=T0, beats=[at(-30)]), 3600, f"pod {P}: {B1}: its beat {at(-30)} is before start.json's start {T0}"
+    ),
+    "P9 earlier than the beat before it": _p9_earlier_than_before,
+    "P9 across a gap": _p9_across_a_gap,
+    "P10 empty": lambda r: (_good_start(r), {}, b"", 3600, f"pod {P}: end.json: empty"),
+    "P10 unreadable": lambda r: (_good_start(r), {}, b"\xc3\x28", 3600, f"pod {P}: end.json: unreadable (not UTF-8)"),
+    "P10 malformed": lambda r: (_good_start(r), {}, b"[1, 2]", 3600, f"pod {P}: end.json: not a JSON object"),
     "P10 other keys": _p10_other_keys,
     "P10 other Job": lambda r: (
-        _good_start(r), None, r(job=OTHER_JOB, start=T0, end=at(45))[2], 3600,
+        _good_start(r), {}, r(job=OTHER_JOB, start=T0, end=at(45))[2], 3600,
         f"pod {P}: end.json: the end of pod {P} of Job {OTHER_JOB}",
     ),
     "P10 other pod": lambda r: (
-        _good_start(r), None, r(pod=J + "-zzzzz", start=T0, end=at(45))[2], 3600,
+        _good_start(r), {}, r(pod=J + "-zzzzz", start=T0, end=at(45))[2], 3600,
         f"pod {P}: end.json: the end of pod {J}-zzzzz of Job {J}",
     ),
     "P10 ends before it starts": lambda r: (*r(start=T0, end=at(-10)), 3600, f"pod {P}: end.json: it ends before it starts"),
     "P10 ends before start.json": _p10_end_before_start,
-    "P10 without start.json": lambda r: (None, None, b"", 3600, f"pod {P}: end.json: empty"),
-    "P11 start": lambda r: (Failed(ERR), None, None, 3600, f"pod {P}: the read of start.json failed: {ERR}"),
-    "P11 beat": lambda r: (_good_start(r), Failed(ERR), None, 3600, f"pod {P}: the read of beat.json failed: {ERR}"),
+    "P10 without start.json": lambda r: (None, {}, b"", 3600, f"pod {P}: end.json: empty"),
+    "P11 start": lambda r: (Failed(ERR), {}, None, 3600, f"pod {P}: the read of start.json failed: {ERR}"),
+    "P11 beat": lambda r: (_good_start(r), {B1: Failed(ERR)}, None, 3600, f"pod {P}: the read of {B1} failed: {ERR}"),
     "P11 end timeout": lambda r: (
-        _good_start(r), None, Failed("gcloud cp: no answer in 300 s"), 3600,
+        _good_start(r), {}, Failed("gcloud cp: no answer in 300 s"), 3600,
         f"pod {P}: the read of end.json failed: gcloud cp: no answer in 300 s",
     ),
+    "P12": _p12,
+    "P12 the last beat failed": _p12_last_failed,
 }
 
 
 @pytest.mark.parametrize("row", list(POD_CASES))
 def test_pod_hours_table(row, write_reports, store, bet):
-    start, beat, end, deadline, expected = POD_CASES[row](lambda **kw: reports(write_reports, store, **kw))
+    start, beats, end, deadline, expected = POD_CASES[row](lambda **kw: reports(write_reports, store, **kw))
     if isinstance(expected, str):
         with pytest.raises(ledger.Refused) as refusal:
-            ledger.pod_hours(start, beat, end, deadline, intent=I, pod=P, job=J)
+            ledger.pod_hours(start, beats, end, deadline, intent=I, pod=P, job=J)
         assert str(refusal.value) == expected
     else:
-        assert ledger.pod_hours(start, beat, end, deadline, intent=I, pod=P, job=J) == expected
+        assert ledger.pod_hours(start, beats, end, deadline, intent=I, pod=P, job=J) == expected
 
 
 # --- record-job: one case per sentence of its paragraph -----------------------------------------------------------
@@ -1263,6 +1351,156 @@ def test_gather_refuses_an_object_of_another_form(world):
     assert str(refusal.value) == (
         f"{ROOT}{PRE}jobs/: {ROOT}{PRE}jobs/{CHECK_INTENT}/notes.txt is no Job record, manager-final.json or pod report"
     )
+
+
+def _pod_folder(job, suffix, prefix=PRE):
+    return f"{ledger.pods_folder(prefix, intent_of(job))}{name_of(job)}-{suffix}/"
+
+
+def test_snapshot_reads_beats_only_where_pod_hours_reads_them(world):
+    """One read of jobs/ without its beats, then the beats of each pod with no end.json of a Job that has a record:
+    none of a pod with an end.json, none of a Job with no record (budget_snapshot runs pod_hours on neither). The
+    recorded pod with a gap in its beats (P12) checks against its record."""
+    w = world
+    done = w.job(CHECK, status={"failed": 2, "conditions": [FAILED]})
+    w.pod(done, "aaaaa", start=T0, beats=[at(30)], end=at(45))
+    w.pod(done, "bbbbb", start=at(100), beats=[at(130), at(160)], failed_beats={1})
+    assert w.recorded_and_gone(done)["pods"][1] == entry(f"{CHECK_NAME}-bbbbb", at(100), at(220), "beat", 120 / 3600)
+    running = w.job(BUILD, status=RUNNING)
+    w.pod(running, "a1b2c", start=T0, beats=[at(30)])
+    w.bucket.read_alls.clear()
+    expected = Snapshot(45 / 3600 + 120 / 3600, (Reservation("4b", f"builds-bet/{BUILD_NAME}", BUILD_INTENT, 2.0),),
+                        1.0, PERMIT, ())
+    assert w.snapshot(proposal()) == expected
+    assert w.bucket.read_alls == [
+        (ROOT + PRE + "intent/", False),
+        (ROOT + PRE + "created/", False),
+        (ROOT + PRE + "jobs/", True),
+        (_pod_folder(done, "bbbbb") + "beats/", False),
+    ]
+
+
+def test_a_failed_read_of_beats_refuses(world):
+    """The beats of a pod with no end.json that do not read: record-job, the hand record and the snapshot refuse,
+    preserving the service error (the snapshot by row 19: its pod-report listing failed)."""
+    w = world
+    job = w.job(CHECK)
+    w.pod(job, "bbbbb", start=T0, beats=[at(30)])
+    folder = _pod_folder(job, "bbbbb")
+    w.bucket.fail["read_all"][folder + "beats/"] = ERR
+    with pytest.raises(ledger.Refused) as refusal:
+        w.record(job)
+    assert str(refusal.value) == f"the pod reports of Job {CHECK_NAME} cannot be read: the beats of {folder}: {ERR}"
+    w.manager.remove(job)
+    with pytest.raises(ledger.Refused) as refusal:
+        w.hand(CHECK_INTENT, ledger.RAN)
+    assert str(refusal.value) == f"the pod reports of intent {CHECK_INTENT} cannot be read: the beats of {folder}: {ERR}"
+    del w.bucket.fail["read_all"][folder + "beats/"]
+    w.hand(CHECK_INTENT, ledger.RAN)
+    w.bucket.fail["read_all"][folder + "beats/"] = ERR
+    assert _refusals(w) == (f"row 19: the pod-report listing {ROOT}{PRE}jobs/*/pods/ cannot be read: the beats of {folder}: {ERR}",)
+
+
+def test_an_object_of_another_name_in_a_beats_folder_is_refused(world):
+    w = world
+    job = w.job(CHECK)
+    w.pod(job, "bbbbb", start=T0, beats=[at(30)])
+    odd = _pod_folder(job, "bbbbb") + "beats/0000002.json"
+    w.store[odd] = w.store[_pod_folder(job, "bbbbb") + B1]
+    with pytest.raises(ledger.Refused) as refusal:
+        w.record(job)
+    assert str(refusal.value) == f"the pod reports of {CHECK_INTENT}: {odd} is not a pod's beats/<seq>.json"
+    assert ledger.record_ended(PRE, bucket=w.bucket, manager=w.manager, out=w.out) == 1
+    assert w.out.getvalue() == f"refused: Job records: {odd} is not a pod's start.json, end.json or beats/<seq>.json\n"
+
+
+def test_the_legacy_beat_json_of_the_first_two_jobs(world):
+    """The first two Jobs of the issue (pre-drivers/jobs/288cf6cbf394/ and 74b4aa05b1f1/) left a rewritten beat.json
+    beside each pod's start.json and end.json, which the issue pod cannot delete: the listings take it, the record and
+    the snapshot count those pods by start.json and end.json (P1), and with no end.json it gives no hours (P8)."""
+    w = world
+    job = w.job(BUILD, status={"failed": 1, "conditions": [FAILED]})
+    w.pod(job, "a1b2c", start=T0, end=at(31))
+    pod = podreport.Pod(ROOT + PRE, BUILD_NAME, f"{BUILD_NAME}-a1b2c", BUILD_INTENT)
+    w.store[pod.object(podreport.LEGACY_BEAT)] = podreport.dumps(podreport.beat_doc(pod, at=T0))
+    assert w.recorded_and_gone(job)["pods"] == [entry(f"{BUILD_NAME}-a1b2c", T0, at(31), "runner", 31 / 3600)]
+    assert w.snapshot(proposal()) == Snapshot(31 / 3600, (), 1.0, PERMIT, ())
+    check = w.job(CHECK)
+    w.pod(check, "bbbbb", start=T0)
+    other = podreport.Pod(ROOT + PRE, CHECK_NAME, f"{CHECK_NAME}-bbbbb", CHECK_INTENT)
+    w.store[other.object(podreport.LEGACY_BEAT)] = podreport.dumps(podreport.beat_doc(other, at=at(30)))
+    with pytest.raises(ledger.Refused) as refusal:
+        w.record(check)
+    assert str(refusal.value) == (
+        f"pod {CHECK_NAME}-bbbbb: beat.json: not a beat of the form beats/<seq>.json, so it gives no hours with no end.json"
+    )
+
+
+def test_hand_record_reads_the_beats_of_a_pod_with_no_end_json(world):
+    w = world
+    job = w.job(CHECK, on_manager=False, deadline=60)
+    w.pod(job, "bbbbb", start=T0, beats=[at(30), at(60)])
+    doc = w.hand(CHECK_INTENT, ledger.RAN)
+    assert (doc["pods"], doc["hours"]) == ([entry(f"{CHECK_NAME}-bbbbb", T0, at(120), "beat", 120 / 3600)], 120 / 3600)
+    assert w.bucket.read_alls[-1] == (_pod_folder(job, "bbbbb") + "beats/", False)
+
+
+def test_beats_exclude():
+    """The exclude that read_all gives gcloud storage rsync: no leading ^ (gcloud reads ^DELIM^ as a list's delimiter)
+    and no comma (its list separator); it leaves out the beats below a jobs/ or a pods folder, nothing else."""
+    assert not ledger.BEATS_EXCLUDE.startswith("^") and "," not in ledger.BEATS_EXCLUDE
+    left_out = [f"{CHECK_INTENT}/pods/{P}/beats/000001.json", f"{P}/beats/000012.json", f"{P}/beats/0000002.json"]
+    kept = [f"{CHECK_INTENT}.json", f"{CHECK_INTENT}/manager-final.json", f"{CHECK_INTENT}/pods/{P}/start.json",
+            f"{CHECK_INTENT}/pods/{P}/end.json", f"{CHECK_INTENT}/pods/{P}/beat.json", f"{P}/xbeats/000001.json"]
+    assert [bool(re.match(ledger.BEATS_EXCLUDE, rel)) for rel in left_out + kept] == [True] * 3 + [False] * 6
+
+
+FAKE_GCLOUD = """#!/usr/bin/env python3
+import json, os, re, sys
+args = sys.argv[1:]
+with open({log!r}, "a") as log:
+    log.write(json.dumps(args) + "\\n")
+url, dest = args[-2], args[-1]
+if url.endswith("/absent/"):
+    sys.exit(print(f"ERROR: (gcloud.storage.rsync) Did not find existing container at: {{url}}", file=sys.stderr) or 1)
+if url.endswith("/denied/"):
+    sys.exit(print("ERROR: (gcloud.storage.rsync) HTTPError 403: denied", file=sys.stderr) or 1)
+exclude = args[args.index("--exclude") + 1] if "--exclude" in args else None
+for rel in ("a/pods/p/start.json", "a/pods/p/beats/000001.json", "a.json"):
+    if exclude is None or not re.match(exclude, rel):
+        os.makedirs(os.path.join(dest, os.path.dirname(rel)), exist_ok=True)
+        open(os.path.join(dest, rel), "w").write(rel)
+"""
+
+
+def test_gcloud_bucket_read_all(tmp_path, bet):
+    """GcloudBucket.read_all runs gcloud storage rsync -r (with --exclude BEATS_EXCLUDE without the beats) into a
+    scratch directory: the objects by name; a folder that holds none (rsync's own message) is empty; any other failure
+    is a BucketError with gcloud's last line."""
+    log = tmp_path / "argv.jsonl"
+    gcloud = tmp_path / "gcloud"
+    gcloud.write_text(FAKE_GCLOUD.format(log=str(log)))
+    gcloud.chmod(0o755)
+    bucket = ledger.GcloudBucket(str(gcloud))
+    base = ROOT + PRE + "jobs/"
+    assert bucket.read_all(base, without_beats=True) == {base + "a.json": b"a.json", base + "a/pods/p/start.json": b"a/pods/p/start.json"}
+    assert sorted(bucket.read_all(base, without_beats=False)) == [base + "a.json", base + "a/pods/p/beats/000001.json",
+                                                                  base + "a/pods/p/start.json"]
+    assert bucket.read_all(ROOT + PRE + "absent/", without_beats=False) == {}
+    with pytest.raises(ledger.BucketError) as failed:
+        bucket.read_all(ROOT + PRE + "denied/", without_beats=True)
+    assert str(failed.value) == (
+        f"gcloud storage rsync gs://theorem-build-io/{ROOT}{PRE}denied/ exited 1: ERROR: (gcloud.storage.rsync) "
+        "HTTPError 403: denied"
+    )
+    argvs = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [argv[:-1] for argv in argvs] == [
+        ["storage", "rsync", "-r", "--exclude", ledger.BEATS_EXCLUDE, f"gs://theorem-build-io/{base}"],
+        ["storage", "rsync", "-r", f"gs://theorem-build-io/{base}"],
+        ["storage", "rsync", "-r", f"gs://theorem-build-io/{ROOT}{PRE}absent/"],
+        ["storage", "rsync", "-r", "--exclude", ledger.BEATS_EXCLUDE, f"gs://theorem-build-io/{ROOT}{PRE}denied/"],
+    ]
+
 
 
 # --- the round trip: record-job writes, budget_snapshot and BET-1402's readers read -------------------------------

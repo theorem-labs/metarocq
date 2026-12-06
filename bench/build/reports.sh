@@ -13,8 +13,10 @@
 # reports_run WORK: WORK runs in the background, in a process group of its own, beside the beat loop. Whichever ends
 # first decides:
 # - WORK ends with status N: the beat loop is stopped, end.json is written with exit_code N, and the pod exits N;
-# - the beat loop ends (podreport.py exits at its first failed beat): WORK's group gets TERM, end.json is written with
-#   exit_code 6 and setup_error {step: beat, message: the loop's exit and its last line}, and the pod exits 6.
+# - the beat loop ends (podreport.py beat-loop ends only when its process dies: a failed beat write is logged and the
+#   loop goes on, dispatch://BET-2428/comment/066ad4eb-dcb3-461d-b4fa-8612b74584f6): WORK's group gets TERM, end.json
+#   is written with exit_code 6 and setup_error {step: beat, message: the loop's exit and its last line}, and the pod
+#   exits 6.
 # TERM (the pod is deleted or preempted): WORK's group gets TERM and is waited for, end.json is written with
 # exit_code 143, and the pod exits 143. Any other exit of the script after the traps are set writes end.json with
 # that status and setup_error {step: exit}. end.json is create-only and tried once: a flag file stops a second try.

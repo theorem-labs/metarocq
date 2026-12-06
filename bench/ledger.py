@@ -4,7 +4,8 @@
 Owner functions, each pure over plain data (bytes of objects, the text of manager reads, ``Failed`` for a read that
 failed):
 
-- ``pod_hours(start, beat, end, deadline, *, intent, pod, job)``: one pod's hours from its time reports (rows P1-P11);
+- ``pod_hours(start, beats, end, deadline, *, intent, pod, job)``: one pod's hours from its time reports (rows
+  P1-P12);
 - ``job_record(...)``: the record that ``record-job`` writes (``record_job`` is its I/O), and
   ``hand_record_doc(...)``: a hand record (``written_by: hand``) from the bucket's reports;
 - ``budget_snapshot(job_records, pod_reports, manager_jobs, intent_inventory, created_inventory, canonical_listing,
@@ -16,8 +17,11 @@ each call bounded) and a ``Manager`` (``KubectlManager``: ``grade_stage.kubectl`
 bounded). Every Job of the issue is keyed by its intent id (``theorem.dev/bench-intent``); the objects of a report
 folder ``<prefix>`` (``pre-drivers/`` or ``bench/post-cutover/`` below ``results/BET-2428/``) are
 ``intent/<id>.json``, ``created/<id>.json``, ``jobs/<id>.json``, ``jobs/<id>/manager-final.json`` and
-``jobs/<id>/pods/<pod>/{start,beat,end}.json``. Commands: ``record-job``, ``record-ended``, ``hand-record``,
-``may-create`` and ``create`` (``--help`` of each).
+``jobs/<id>/pods/<pod>/{start.json,end.json,beats/<seq>.json}`` (every pod object create-only: ``podreport.py`` says
+why). A snapshot and a record read every object of a pods folder but the beats, then the beats of each pod that has no
+``end.json`` alone: ``pod_hours`` reads no beat beside an ``end.json``, and the beats grow by one object every 30 s of
+each pod. Commands: ``record-job``, ``record-ended``, ``hand-record``, ``may-create`` and ``create`` (``--help`` of
+each).
 """
 
 from __future__ import annotations
@@ -120,8 +124,13 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _ID_FILE = re.compile(r"([0-9a-f]{12})\.json")
 _JOBS_RECORD = re.compile(r"([0-9a-f]{12})\.json")
 _JOBS_FINAL = re.compile(r"([0-9a-f]{12})/manager-final\.json")
-_JOBS_REPORT = re.compile(r"([0-9a-f]{12})/pods/([^/]+)/([^/]+)")
-_POD_REPORT = re.compile(r"([^/]+)/([^/]+)")
+_JOBS_POD_OBJECT = re.compile(r"([0-9a-f]{12})/pods/([^/]+)/(.+)")
+_POD_OBJECT = re.compile(r"([^/]+)/(.+)")
+#: The objects that ``read_all(..., without_beats=True)`` leaves out: those below a ``beats/`` folder, matched against
+#: their path below the folder read (``gcloud storage rsync --exclude`` takes a Python regex of that relative path).
+#: It must not start with ``^``: gcloud reads a list flag that starts with ``^`` as ``^DELIM^values`` (measured: an
+#: exclude ``^(.*/)?<pod>/[^/]*$`` excluded nothing, ``.*/<pod>/.*`` excluded that pod's objects).
+BEATS_EXCLUDE = r".*/beats/[^/]+$"
 
 ENV_INTENT = {
     "name": podreport.INTENT_ENV,
@@ -165,8 +174,9 @@ class Bucket(Protocol):
     def list(self, prefix: str) -> list[str]:
         """The names of the objects below ``prefix`` (none: an empty list)."""
 
-    def read_all(self, prefix: str) -> dict[str, bytes]:
-        """Every object below ``prefix``, by name, with its bytes (none: an empty dict)."""
+    def read_all(self, prefix: str, *, without_beats: bool) -> dict[str, bytes]:
+        """Every object below ``prefix``, by name, with its bytes (none: an empty dict); with ``without_beats``, no
+        object below a ``beats/`` folder under ``prefix`` (:data:`BEATS_EXCLUDE`)."""
 
     def read(self, name: str) -> bytes | None:
         """The object's bytes, or None when there is no such object."""
@@ -281,21 +291,27 @@ def split_ids(objects: Mapping[str, object], folder: str, what: str) -> dict[str
     return found
 
 
-def _report_of(pod: str, report: str, name: str, what: str) -> None:
-    if not podreport.POD_NAME.fullmatch(pod) or report not in podreport.REPORTS:
-        raise Refused(f"{what}: {name} is not a pod's start.json, beat.json or end.json")
+def pod_object_name(rest: str) -> bool:
+    """Whether ``rest`` names an object of a pod's folder: ``start.json``, ``end.json``, a beat
+    (``podreport.beat_seq``) or the legacy ``beat.json`` (``podreport.LEGACY_BEAT``)."""
+    return rest in (podreport.START, podreport.END, podreport.LEGACY_BEAT) or podreport.beat_seq(rest) is not None
+
+
+def _pod_object(pod: str, rest: str, name: str, what: str) -> None:
+    if not podreport.POD_NAME.fullmatch(pod) or not pod_object_name(rest):
+        raise Refused(f"{what}: {name} is not a pod's start.json, end.json or beats/<seq>.json")
 
 
 def split_pods(objects: Mapping[str, object], folder: str, what: str) -> dict[str, dict[str, object]]:
-    """The objects of one Job's ``pods/`` folder by pod, then by report."""
+    """The objects of one Job's ``pods/`` folder by pod, then by their name in the pod's folder."""
     found: dict[str, dict[str, object]] = {}
     for name, value in objects.items():
-        matched = _POD_REPORT.fullmatch(_rest(name, folder, what))
+        matched = _POD_OBJECT.fullmatch(_rest(name, folder, what))
         if matched is None:
-            raise Refused(f"{what}: {name} is not a pod's start.json, beat.json or end.json")
-        pod, report = matched.groups()
-        _report_of(pod, report, name, what)
-        found.setdefault(pod, {})[report] = value
+            raise Refused(f"{what}: {name} is not a pod's start.json, end.json or beats/<seq>.json")
+        pod, rest = matched.groups()
+        _pod_object(pod, rest, name, what)
+        found.setdefault(pod, {})[rest] = value
     return found
 
 
@@ -306,7 +322,7 @@ class JobsFolder(NamedTuple):
 
 
 def split_jobs(objects: Mapping[str, object], folder: str, what: str) -> JobsFolder:
-    """The objects of ``jobs/``: each Job's record, ``manager-final.json`` and pod reports, by intent id."""
+    """The objects of ``jobs/``: each Job's record, ``manager-final.json`` and pod objects, by intent id."""
     records, finals, reports = {}, {}, {}
     for name, value in objects.items():
         rest = _rest(name, folder, what)
@@ -314,13 +330,20 @@ def split_jobs(objects: Mapping[str, object], folder: str, what: str) -> JobsFol
             records[matched.group(1)] = value
         elif matched := _JOBS_FINAL.fullmatch(rest):
             finals[matched.group(1)] = value
-        elif matched := _JOBS_REPORT.fullmatch(rest):
-            intent_id, pod, report = matched.groups()
-            _report_of(pod, report, name, what)
-            reports.setdefault(intent_id, {}).setdefault(pod, {})[report] = value
+        elif matched := _JOBS_POD_OBJECT.fullmatch(rest):
+            intent_id, pod, pod_rest = matched.groups()
+            _pod_object(pod, pod_rest, name, what)
+            reports.setdefault(intent_id, {}).setdefault(pod, {})[pod_rest] = value
         else:
             raise Refused(f"{what}: {name} is no Job record, manager-final.json or pod report")
     return JobsFolder(records, finals, reports)
+
+
+def split_pod(found: Mapping[str, object]) -> tuple[object, dict, object]:
+    """``(start, beats, end)`` of one pod's objects (by their name in its folder): ``start.json``'s and ``end.json``'s
+    values, None for one absent, and every other object (its beats, and a legacy ``beat.json``) by name."""
+    beats = {name: value for name, value in found.items() if name not in (podreport.START, podreport.END)}
+    return found.get(podreport.START), beats, found.get(podreport.END)
 
 
 # --- the documents ------------------------------------------------------------------------------------------------
@@ -344,7 +367,7 @@ def _document(raw: object, what: str) -> dict:
 
 
 def _report(raw: object, report: str, keys: frozenset, time_key: str, *, intent: str, pod: str, job: str) -> dict:
-    """``start.json`` or ``beat.json`` of the pod: its keys, its intent id (note 12), pod and Job, and its time."""
+    """``start.json`` or a beat of the pod: its keys, its intent id (note 12), pod and Job, and its time."""
     doc = _document(raw, report)
     if set(doc) != keys:
         raise Refused(f"{report}: its keys are {sorted(doc)}, not {sorted(keys)}")
@@ -436,7 +459,7 @@ def _run_ids(job: dict) -> list | None:
     return run_ids
 
 
-# --- one pod's hours (rows P1 to P11) -----------------------------------------------------------------------------
+# --- one pod's hours (rows P1 to P12) -----------------------------------------------------------------------------
 
 
 class PodHours(NamedTuple):
@@ -472,15 +495,33 @@ def unseen_pod(deadline: int) -> PodHours:
     return PodHours(None, None, None, DEADLINE, _deadline(deadline, "an unseen pod") / 3600)
 
 
-def pod_hours(start: object, beat: object, end: object, deadline: object, *, intent: str, pod: str, job: str) -> PodHours:
-    """The hours of pod ``pod`` of Job ``job`` (intent ``intent``) from its three reports, each its object's bytes,
-    None when there is none, or :class:`Failed` for a read that failed; ``deadline`` is the Job's
-    ``activeDeadlineSeconds``. :class:`Refused`, naming the pod, by rows P7 to P11."""
+def pod_hours(
+    start: object, beats: Mapping[str, object], end: object, deadline: object, *, intent: str, pod: str, job: str
+) -> PodHours:
+    """The hours of pod ``pod`` of Job ``job`` (intent ``intent``) from its reports: ``start`` and ``end`` each its
+    object's bytes, None when there is none, or :class:`Failed` for a read that failed; ``beats`` the pod's beats
+    listed, by their name in its folder (``beats/<seq>.json``, ``podreport.beat_name``) to the same; ``deadline`` the
+    Job's ``activeDeadlineSeconds``. The rows, as ``test_pod_hours_table`` runs them:
+
+    - P1, P2: ``start.json`` and ``end.json``: end minus start (no beat is read beside an ``end.json``);
+    - P3: ``start.json``, beats and no ``end.json``: the newest beat by ``<seq>`` plus 60 s minus start;
+    - P4: ``start.json``, no beat at all and no ``end.json``: 60 s;
+    - P5, P6: no ``start.json``: the Job's whole deadline (P5 for an unseen pod is :func:`unseen_pod`);
+    - P7: ``start.json`` empty, unreadable, malformed or of another Job, pod or intent: refused, naming the pod;
+    - P8: with no ``end.json``, any beat empty, unreadable, malformed or of another Job, pod or intent, or of another
+      name than ``beats/<seq>.json`` (the legacy rewritten ``beat.json`` among them): refused, naming the pod;
+    - P9: with no ``end.json``, any beat before ``started_at``, or a beat whose time is earlier than the beat before it
+      by ``<seq>``: refused, naming the pod;
+    - P10: ``end.json`` empty, unreadable, malformed, of another Job or pod, or ending before it starts: refused;
+    - P11: a read of ``start.json``, ``end.json`` or a beat failed: refused, preserving the service error;
+    - P12: beats with a gap in their ``<seq>`` (a beat write that failed after the first): the newest beat written
+      counts, as P3."""
 
     def refuse(reason: str):
         raise Refused(f"pod {pod}: {reason}")
 
-    for report, value in ((podreport.START, start), (podreport.BEAT, beat), (podreport.END, end)):
+    named = [(podreport.START, start), *sorted(beats.items()), (podreport.END, end)]
+    for report, value in named:
         if isinstance(value, Failed):
             refuse(f"the read of {report} failed: {value.error}")  # P11
     started = cluster = started_text = None
@@ -506,20 +547,32 @@ def pod_hours(start: object, beat: object, end: object, deadline: object, *, int
             refuse(str(error))
         if started is not None and end_at < started:
             refuse(f"end.json: it ends at {ended_text}, before start.json's start {started_text}")
-    beat_at = None
-    if end is None and beat is not None:  # P8, P9
-        try:
-            doc = _report(beat, podreport.BEAT, podreport.BEAT_KEYS, "at", intent=intent, pod=pod, job=job)
-        except Refused as refusal:
-            refuse(str(refusal))
-        beat_at = _time(doc["at"], "beat.json: at")
-        if started is not None and beat_at < started:
-            refuse(f"beat.json: its beat {doc['at']} is before start.json's start {started_text}")
+    newest = None
+    if end is None and beats:
+        written = []
+        for name, raw in beats.items():  # P8
+            seq = podreport.beat_seq(name)
+            if seq is None:
+                refuse(f"{name}: not a beat of the form beats/<seq>.json, so it gives no hours with no end.json")
+            try:
+                doc = _report(raw, name, podreport.BEAT_KEYS, "at", intent=intent, pod=pod, job=job)
+            except Refused as refusal:
+                refuse(str(refusal))
+            written.append((seq, name, doc["at"], _time(doc["at"], f"{name}: at")))
+        written.sort()
+        before = None
+        for _seq, name, text, moment in written:  # P9
+            if started is not None and moment < started:
+                refuse(f"{name}: its beat {text} is before start.json's start {started_text}")
+            if before is not None and moment < before[2]:
+                refuse(f"{name}: its beat {text} is earlier than the beat before it, {before[0]} of {before[1]}")
+            before = (name, text, moment)
+        newest = written[-1][3]  # P3, P12
     if started is None:  # P5, P6
         return PodHours(pod, None, None, DEADLINE, _deadline(deadline, f"pod {pod}") / 3600)
     if end_at is not None:  # P1, P2
         return PodHours(pod, started_text, ended_text, RUNNER, (end_at - started).total_seconds() / 3600, cluster)
-    stop = (beat_at or started) + timedelta(seconds=BEAT_GRACE_SECONDS)  # P3, P4
+    stop = (started if newest is None else newest) + timedelta(seconds=BEAT_GRACE_SECONDS)  # P3, P4, P12
     return PodHours(pod, started_text, _format_time(stop), BEAT, (stop - started).total_seconds() / 3600, cluster)
 
 
@@ -615,8 +668,8 @@ def select_job(text: object, intent_id: str, namespace: str) -> dict:
 
 def _pods(reports: Mapping, deadline: int, intent_id: str, job: str) -> list[PodHours]:
     return [
-        pod_hours(r.get(podreport.START), r.get(podreport.BEAT), r.get(podreport.END), deadline, intent=intent_id, pod=pod, job=job)
-        for pod, r in sorted(reports.items())
+        pod_hours(*split_pod(found), deadline, intent=intent_id, pod=pod, job=job)
+        for pod, found in sorted(reports.items())
     ]
 
 
@@ -689,11 +742,31 @@ def _read(bucket: Bucket, name: str, *, required: bool) -> bytes | None:
     return data
 
 
-def _read_tree(bucket: Bucket, folder: str) -> dict | Failed:
+def _read_tree(bucket: Bucket, folder: str, *, without_beats: bool) -> dict | Failed:
     try:
-        return bucket.read_all(folder)
+        return bucket.read_all(folder, without_beats=without_beats)
     except BucketError as error:
         return Failed(str(error))
+
+
+def _add_beats(bucket: Bucket, pods: Mapping[str, dict], what: str) -> Failed | None:
+    """The beats of each pod with no ``end.json``: ``pods`` maps a pod's folder (``.../pods/<pod>/``) to its objects
+    (by their name in the folder), which gain the beats of ``<folder>beats/``, one read each. A pod with an
+    ``end.json`` gets none: ``pod_hours`` reads no beat beside it. A failed read is returned; an object of another name
+    there is :class:`Refused`."""
+    for folder, found in sorted(pods.items()):
+        if podreport.END in found:
+            continue
+        beats_folder = folder + podreport.BEATS_DIR
+        objects = _read_tree(bucket, beats_folder, without_beats=False)
+        if isinstance(objects, Failed):
+            return Failed(f"the beats of {folder}: {objects.error}")
+        for name, value in objects.items():
+            rest = podreport.BEATS_DIR + _rest(name, beats_folder, what)
+            if podreport.beat_seq(rest) is None:
+                raise Refused(f"{what}: {name} is not a pod's beats/<seq>.json")
+            found[rest] = value
+    return None
 
 
 def _create(bucket: Bucket, name: str, data: bytes) -> str:
@@ -715,9 +788,24 @@ def _intent_and_created(bucket: Bucket, prefix: str, intent_id: str) -> tuple[di
 
 
 def _job_reports(bucket: Bucket, prefix: str, intent_id: str) -> dict | Failed:
-    folder = pods_folder(prefix, intent_id)
-    objects = _read_tree(bucket, folder)
-    return objects if isinstance(objects, Failed) else split_pods(objects, folder, f"the pod reports of {intent_id}")
+    """The pod objects of one Job: every object of its pods folder but the beats, then the beats of each pod with no
+    ``end.json`` (:func:`_add_beats`)."""
+    folder, what = pods_folder(prefix, intent_id), f"the pod reports of {intent_id}"
+    objects = _read_tree(bucket, folder, without_beats=True)
+    if isinstance(objects, Failed):
+        return objects
+    reports = split_pods(objects, folder, what)
+    failed = _add_beats(bucket, {f"{folder}{pod}/": found for pod, found in reports.items()}, what)
+    return reports if failed is None else failed
+
+
+def _pod_folders(layout: JobsFolder, prefix: str, intent_ids) -> dict[str, dict]:
+    """The pods of the Jobs ``intent_ids`` in ``layout`` (:func:`split_jobs`), by their folder, for :func:`_add_beats`."""
+    return {
+        f"{pods_folder(prefix, intent_id)}{pod}/": found
+        for intent_id in sorted(intent_ids)
+        for pod, found in layout.reports.get(intent_id, {}).items()
+    }
 
 
 def record_job(intent_id: str, prefix: str, *, bucket: Bucket, manager: Manager, out=None) -> dict:
@@ -868,10 +956,14 @@ def hand_record(
     check_folder(prefix)
     intent, created = _intent_and_created(bucket, prefix, intent_id)
     manager_read = _manager_read(manager, intent["namespace"], f"{INTENT_LABEL}={intent_id}")
-    jobs = _read_tree(bucket, f"{ROOT}{prefix}jobs/")
-    if isinstance(jobs, Failed):
-        raise Refused(f"the Job records of {ROOT}{prefix}jobs/ cannot be read: {jobs.error}")
-    layout = split_jobs(jobs, f"{ROOT}{prefix}jobs/", f"{ROOT}{prefix}jobs/")
+    folder = f"{ROOT}{prefix}jobs/"
+    objects = _read_tree(bucket, folder, without_beats=True)
+    if isinstance(objects, Failed):
+        raise Refused(f"the Job records and pod reports of {folder} cannot be read: {objects.error}")
+    layout = split_jobs(objects, folder, folder)
+    failed = _add_beats(bucket, _pod_folders(layout, prefix, [intent_id]), folder)
+    if failed is not None:
+        raise Refused(f"the pod reports of intent {intent_id} cannot be read: {failed.error}")
     doc = hand_record_doc(
         intent_id,
         how,
@@ -1069,15 +1161,7 @@ def check_record(raw: object, intent_id: str, *, intent: dict | None, created: d
     for entry in named:
         found = reports.get(entry["name"], {})
         try:
-            got = pod_hours(
-                found.get(podreport.START),
-                found.get(podreport.BEAT),
-                found.get(podreport.END),
-                deadline,
-                intent=intent_id,
-                pod=entry["name"],
-                job=doc["job"],
-            ).entry()
+            got = pod_hours(*split_pod(found), deadline, intent=intent_id, pod=entry["name"], job=doc["job"]).entry()
         except Refused as refusal:
             refuse("10", str(refusal))
         if entry != got:
@@ -1254,13 +1338,17 @@ def budget_snapshot(
 
 def gather(bucket: Bucket, manager: Manager) -> dict:
     """The inputs of :func:`budget_snapshot`: the pre-drivers folders ``intent/``, ``created/`` and ``jobs/`` (read
-    whole; an object directly below ``pre-drivers/`` is in none of them), the listing of ``results/BET-2428/jobs/``,
-    and both namespaces read by the issue label. A read that fails is a :class:`Failed`; an object of another form in
-    one of these folders is :class:`Refused`."""
+    whole but the beats; an object directly below ``pre-drivers/`` is in none of them), with the beats of each pod with
+    no ``end.json`` of each Job that has a record (the only beats ``budget_snapshot`` reads: ``check_record`` runs
+    ``pod_hours`` on recorded Jobs alone, and ``pod_hours`` reads no beat beside an ``end.json``), the listing of
+    ``results/BET-2428/jobs/``, and both namespaces read by the issue label. A read that fails is a :class:`Failed`
+    (a failed read of beats fails the pod-report listing, row 19); an object of another form in one of these folders
+    is :class:`Refused`. A pod is seen by its ``start.json`` or ``end.json``: a pod folder holding beats alone, which
+    ``podreport`` never writes (its beats start after ``start.json`` is written), is not seen."""
     folder = ROOT + PRE_DRIVERS
-    intents = _read_tree(bucket, folder + "intent/")
-    created = _read_tree(bucket, folder + "created/")
-    jobs = _read_tree(bucket, folder + "jobs/")
+    intents = _read_tree(bucket, folder + "intent/", without_beats=False)
+    created = _read_tree(bucket, folder + "created/", without_beats=False)
+    jobs = _read_tree(bucket, folder + "jobs/", without_beats=True)
     try:
         canonical = bucket.list(CANONICAL)
     except BucketError as error:
@@ -1274,6 +1362,9 @@ def gather(bucket: Bucket, manager: Manager) -> dict:
     else:
         layout = split_jobs(jobs, folder + "jobs/", f"{folder}jobs/")
         records, reports = layout.records, layout.reports
+        failed = _add_beats(bucket, _pod_folders(layout, PRE_DRIVERS, layout.records), f"{folder}jobs/")
+        if failed is not None:
+            reports = failed
     return {
         "job_records": records,
         "pod_reports": reports,
@@ -1579,8 +1670,9 @@ def _keep_create_output(environ: Mapping[str, str], intent_id: str, text: str, o
 
 class GcloudBucket:
     """The bucket through BET-1402's ``submit.Bucket`` (``gcloud storage ls`` and ``cp``, each bounded by
-    ``submit.GCLOUD_SECONDS``, and create-only writes whose MD5 is read back), and ``gcloud storage rm`` for the
-    lock, bounded the same."""
+    ``submit.GCLOUD_SECONDS``, and create-only writes whose MD5 is read back), ``gcloud storage rsync`` from the bucket
+    into a local scratch directory for :meth:`read_all` (``--exclude`` :data:`BEATS_EXCLUDE` without the beats), and
+    ``gcloud storage rm`` for the lock, both bounded the same."""
 
     def __init__(self, gcloud: str = "gcloud"):
         self._submit = bet1402.load("submit")
@@ -1601,15 +1693,18 @@ class GcloudBucket:
             raise BucketError(f"gcloud ls of {_url(prefix)} printed a line that is no object of gs://{BUCKET}/")
         return [url[len(head) :] for url in urls]
 
-    def read_all(self, prefix: str) -> dict[str, bytes]:
-        base = prefix.rstrip("/")
+    def read_all(self, prefix: str, *, without_beats: bool) -> dict[str, bytes]:
+        url = _url(prefix.rstrip("/") + "/")
+        exclude = ["--exclude", BEATS_EXCLUDE] if without_beats else []
         with tempfile.TemporaryDirectory(prefix="bet2428-ledger-") as scratch:
-            found = self._call(f"cp -r {_url(base)}", lambda: self._bucket.copy(_url(base), Path(scratch), recursive=True))
-            if not found:
-                return {}
-            root = Path(scratch) / base.rsplit("/", 1)[-1]
+            code, stderr = self._gcloud_run("rsync", "-r", *exclude, url, scratch)
+            if code != 0:
+                if f"{_NO_CONTAINER} {url}" in stderr:
+                    return {}
+                raise BucketError(f"gcloud storage rsync {url} exited {code}: {_last_line(stderr)}")
+            root = Path(scratch)
             return self._call(
-                f"the copy of {_url(base)}",
+                f"the copy of {url}",
                 lambda: {
                     prefix + path.relative_to(root).as_posix(): path.read_bytes()
                     for path in sorted(root.rglob("*"))
@@ -1630,19 +1725,37 @@ class GcloudBucket:
             return self._call(f"the create of {_url(name)}", lambda: self._bucket.create(local, _url(name)))
 
     def delete(self, name: str) -> None:
-        argv = [self._gcloud, "storage", "rm", _url(name)]
+        code, stderr = self._gcloud_run("rm", _url(name))
+        if code != 0:
+            raise BucketError(f"gcloud storage rm {_url(name)} exited {code}: {_last_line(stderr)}")
+
+    def _gcloud_run(self, *args: str) -> tuple[int, str]:
+        """One ``gcloud storage <args>`` call bounded by ``submit.GCLOUD_SECONDS``: its exit code and stderr."""
         seconds = self._submit.GCLOUD_SECONDS
         try:
             done = subprocess.run(
-                argv, capture_output=True, text=True, errors="replace", timeout=seconds, stdin=subprocess.DEVNULL
+                [self._gcloud, "storage", *args],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=seconds,
+                stdin=subprocess.DEVNULL,
             )
         except subprocess.TimeoutExpired:
-            raise BucketError(f"gcloud storage rm {_url(name)}: no answer in {seconds} s") from None
+            raise BucketError(f"gcloud storage {' '.join(args)}: no answer in {seconds} s") from None
         except OSError as error:
             raise BucketError(f"gcloud did not run: {error}") from None
-        if done.returncode != 0:
-            lines = [line for line in done.stderr.splitlines() if line.strip()]
-            raise BucketError(f"gcloud storage rm {_url(name)} exited {done.returncode}: {lines[-1] if lines else ''}")
+        return done.returncode, done.stderr
+
+
+#: What ``gcloud storage rsync`` prints, before the URL, for a source folder that holds no object (measured
+#: 2026-12-06, gcloud 594.0.0: exit 1, ``ERROR: (gcloud.storage.rsync) Did not find existing container at: <url>``).
+_NO_CONTAINER = "Did not find existing container at:"
+
+
+def _last_line(text: str) -> str:
+    lines = [line for line in text.splitlines() if line.strip()]
+    return lines[-1] if lines else "no message"
 
 
 class KubectlManager:

@@ -10,6 +10,7 @@ import base64
 import copy
 import hashlib
 import json
+import re
 import urllib.parse
 from pathlib import Path
 
@@ -98,12 +99,14 @@ class FakeTransport:
 
 
 class FakeBucket:
-    """``ledger.Bucket`` over ``store``. ``fail`` maps a method name to ``{name or prefix: gcloud's error}``."""
+    """``ledger.Bucket`` over ``store``. ``fail`` maps a method name to ``{name or prefix: gcloud's error}``;
+    ``read_alls`` lists each ``read_all`` as ``(prefix, without_beats)``."""
 
     def __init__(self, store: dict):
         self.store = store
         self.fail: dict[str, dict[str, str]] = {"list": {}, "read_all": {}, "read": {}, "create": {}, "delete": {}}
         self.calls: list[tuple] = []
+        self.read_alls: list[tuple[str, bool]] = []
 
     def _check(self, method: str, key: str) -> None:
         self.calls.append((method, key))
@@ -114,9 +117,16 @@ class FakeBucket:
         self._check("list", prefix)
         return sorted(name for name in self.store if name.startswith(prefix))
 
-    def read_all(self, prefix: str) -> dict[str, bytes]:
+    def read_all(self, prefix: str, *, without_beats: bool) -> dict[str, bytes]:
+        """As ``GcloudBucket.read_all``: ``--exclude ledger.BEATS_EXCLUDE`` matched against each path below ``prefix``."""
         self._check("read_all", prefix)
-        return {name: data for name, data in sorted(self.store.items()) if name.startswith(prefix)}
+        self.read_alls.append((prefix, without_beats))
+        return {
+            name: data
+            for name, data in sorted(self.store.items())
+            if name.startswith(prefix)
+            and not (without_beats and re.match(ledger.BEATS_EXCLUDE, name[len(prefix) :]))
+        }
 
     def read(self, name: str) -> bytes | None:
         self._check("read", name)
@@ -269,12 +279,13 @@ def fakes():
 def write_reports(store, tmp_path):
     """Write one pod's reports with the real writer (``podreport.Reporter``) into ``store``: ``start`` at its time
     (with ``start_lost`` its upload is refused, as for a pod that could not write it, and only the pod's local copy
-    holds it), each time of ``beats``, and ``end`` (a time or None), in that order; the bytes in ``store``, by
-    report."""
+    holds it), a beat at each time of ``beats`` (the ones whose position, from 1, is in ``failed_beats`` refused, as a
+    beat write that fails: its ``<seq>`` is skipped), and ``end`` (a time or None), in that order; the pod's objects
+    in ``store``, by their name in its folder (``start.json``, ``beats/<seq>.json``, ``end.json``)."""
     counter = iter(range(1_000_000))
 
-    def write(intent, job, pod, *, start, start_lost=False, beats=(), end=None, cluster="theorem-us-central1",
-              prefix=ledger.PRE_DRIVERS, exit_code=0, setup_error=None):
+    def write(intent, job, pod, *, start, start_lost=False, beats=(), failed_beats=(), end=None,
+              cluster="theorem-us-central1", prefix=ledger.PRE_DRIVERS, exit_code=0, setup_error=None):
         times = iter([t for t in (start, *beats, end) if t is not None])
         transport = FakeTransport(store, cluster=cluster)
         client = podreport.Client(transport, monotonic=lambda: 0.0, sleep=lambda s: None)
@@ -290,11 +301,17 @@ def write_reports(store, tmp_path):
                 reporter.start()
         else:
             reporter.start()
-        for _ in beats:
-            reporter.beat()
+        for position, _ in enumerate(beats, 1):
+            if position in failed_beats:
+                transport.refuse[reporter.pod.object(podreport.beat_name(position))] = 403
+                with pytest.raises(podreport.BeatFailed):
+                    reporter.beat()
+            else:
+                reporter.beat()
         if end is not None:
             reporter.end(exit_code, setup_error)
-        return {r: store[reporter.pod.object(r)] for r in podreport.REPORTS if reporter.pod.object(r) in store}
+        folder = reporter.pod.object("")
+        return {name[len(folder) :]: data for name, data in sorted(store.items()) if name.startswith(folder)}
 
     return write
 

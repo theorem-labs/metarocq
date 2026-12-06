@@ -1,30 +1,42 @@
 #!/usr/bin/env python3
 """The pod's own time reports of a BET-2428 bench Job (plan.md v20, section 5.11, "Pod time reports").
 
-Each pod of a bench Job writes three objects under ``<prefix>jobs/<intent>/pods/<pod>/`` of gs://theorem-build-io,
-where ``<prefix>`` (``REPORT_PREFIXES``) is the pod's report folder, given to it as ``BET2428_REPORTS``:
+Each pod of a bench Job writes its reports under ``<prefix>jobs/<intent>/pods/<pod>/`` of gs://theorem-build-io,
+where ``<prefix>`` (``REPORT_PREFIXES``) is the pod's report folder, given to it as ``BET2428_REPORTS``. Every object
+is create-only (``ifGenerationMatch=0``): the Job accounts hold only create under ``results/``, and a rewrite of an
+existing object needs delete (measured: the first build Job, builds-bet/bet2428-bench-build-66799c56d6f7-9tclr, failed
+in all 4 pods at the second write of a rewritten ``beat.json``, HTTP 403 ``storage.objects.delete``):
 
-- ``start.json`` ``{format, job, pod, intent, started_at, cluster}``, create-only, before the pod's first run or
-  build step; ``cluster`` is the metadata server's ``instance/attributes/cluster-name``, null when it does not answer;
-- ``beat.json`` ``{format, job, pod, intent, at}``, rewritten every ``BEAT_SECONDS``;
+- ``start.json`` ``{format, job, pod, intent, started_at, cluster}``, before the pod's first run or build step;
+  ``cluster`` is the metadata server's ``instance/attributes/cluster-name``, null when it does not answer;
+- ``beats/<seq>.json`` ``{format, job, pod, intent, at}``, one new object every ``BEAT_SECONDS``, ``<seq>`` the
+  zero-padded decimal ``000001``, ``000002``, ... counting up within the pod (:func:`beat_name`). A beat whose write
+  fails is logged with its time and error, and its ``<seq>`` is skipped, never reused; the next beat is tried at the
+  next interval. An ``Exists`` answer for a beat is a failure too (two writers of one pod's beats). A failed beat stops
+  nothing (the architect's ruling, dispatch://BET-2428/comment/066ad4eb-dcb3-461d-b4fa-8612b74584f6). The ledger
+  charges a pod with no ``end.json`` up to its newest written beat plus 60 s, which bounds its work only while its
+  beats are written;
 - ``end.json`` in BET-1402's exact shape (``runner.end_record``: ``{format, job, pod, started_at, ended_at, exit_code,
-  setup_error}``, no intent: ``records.runner_end`` refuses any other key), create-only, the pod's last act.
+  setup_error}``, no intent: ``records.runner_end`` refuses any other key), the pod's last act.
 
 Times are in the form ``date -u +%FT%TZ`` gives (``records._RUNNER_TIME``). Each write is tried for at most
 ``WRITE_SECONDS``. The pod's inputs are ``BET2428_REPORTS``, ``BET2428_INTENT`` (12 lower-case hex, the pod's own label
 ``theorem.dev/bench-intent`` by the downward API), ``BET2428_JOB_NAME`` (its label ``batch.kubernetes.io/job-name``)
-and ``HOSTNAME`` (the pod); a pod whose input is absent or of another form stops before any work.
+and ``HOSTNAME`` (the pod); a pod whose input is absent or of another form stops before any work. Only a failed
+``start.json`` stops a pod at its setup.
 
 Python API (``check_run.py``): ``Reporter.from_environ(os.environ)``, then ``start()``, a ``Beater`` from
-``beater()`` (its failure, or its loop's exit, is ``Beater.failure()``, ``Beater.exited`` and ``on_exit``), and
+``beater()`` (it counts its failed writes in ``failed_writes`` with ``last_error`` and goes on; it ends only when
+asked, or when its loop itself dies, which ``Beater.exited``, ``Beater.failure()`` and ``on_exit`` show), and
 ``end(exit_code, setup_error)``. Command line (the shell copies of ``build.sh`` and ``guard.sh``)::
 
     podreport.py start
     podreport.py beat-loop
     podreport.py end --exit-code N [--setup-error-step S --setup-error-message M]
 
-Exit 0: written; 1: a write failed or was refused (``beat-loop``: its first failed write); 2: an input refused
-before any work. Standard library only, for the ``python3`` (3.12) of H1's image.
+Exit 0: written; 1: ``start`` or ``end`` not written or refused; 2: an input refused before any work. ``beat-loop``
+runs until it is killed: it logs each failed beat and goes on, so it ends only when its process dies. Standard library
+only, for the ``python3`` (3.12) of H1's image.
 """
 
 from __future__ import annotations
@@ -34,6 +46,7 @@ import base64
 import datetime
 import hashlib
 import http.client
+import itertools
 import json
 import os
 import re
@@ -64,9 +77,16 @@ INTENT_ID = re.compile(r"[0-9a-f]{12}")
 JOB_NAME = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
 POD_NAME = re.compile(r"(?=.{1,253}$)[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?")
 CLUSTER_NAME = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
-START, BEAT, END = "start.json", "beat.json", "end.json"
-REPORTS = (START, BEAT, END)
-#: The folder of one Job's pod reports, and the object of one report: ``prefix`` is one of ``REPORT_PREFIXES``.
+START, END = "start.json", "end.json"
+#: The pod's beats: ``beats/<seq>.json`` (:func:`beat_name`, :func:`beat_seq`).
+BEATS_DIR = "beats/"
+_BEAT_FILE = re.compile(r"beats/([0-9]{6,})\.json")
+#: The rewritten beat of this module before every report was create-only. The first two Jobs of the issue
+#: (``pre-drivers/jobs/288cf6cbf394/`` and ``74b4aa05b1f1/``) left one in each pod, which the issue pod cannot delete:
+#: the ledger knows the name and reads no hours from it (``ledger.pod_hours``, P8).
+LEGACY_BEAT = "beat.json"
+#: The folder of one Job's pod reports, and the object of one report (``start.json``, ``end.json`` or a beat's
+#: :func:`beat_name`): ``prefix`` is one of ``REPORT_PREFIXES``.
 PODS_FOLDER = "{prefix}jobs/{intent}/pods/"
 POD_REPORT = PODS_FOLDER + "{pod}/{report}"
 START_KEYS = frozenset(("format", "job", "pod", "intent", "started_at", "cluster"))
@@ -107,6 +127,15 @@ class Exists(WriteFailed):
     """A create-only report that is in the bucket already (HTTP 412)."""
 
 
+class BeatFailed(WriteFailed):
+    """A beat that was not written (any :class:`WriteFailed`, :class:`Exists` included): its ``seq``, its time ``at``
+    and the failure."""
+
+    def __init__(self, seq: int, at: str, error: WriteFailed):
+        super().__init__(f"beat {beat_name(seq)} of {at} not written: {error}")
+        self.seq, self.at, self.error = seq, at, error
+
+
 class _Retry(Exception):
     """A failed attempt of a write that may pass when tried again."""
 
@@ -119,6 +148,22 @@ def dumps(doc: dict) -> bytes:
     """The bytes of a report or ledger document: the one serializer of the writer and the reader (``ledger.py``),
     as ``runner._create`` writes ``end.json``."""
     return (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def beat_name(seq: int) -> str:
+    """The name of beat ``seq`` (1, 2, ...) in its pod's folder: ``beats/000001.json``."""
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+        raise ValueError(f"a beat's seq is a whole number from 1, not {seq!r}")
+    return f"{BEATS_DIR}{seq:06d}.json"
+
+
+def beat_seq(name: object) -> int | None:
+    """The seq of a beat's name in its pod's folder (:func:`beat_name`), or None for any other name: not
+    ``beats/<digits>.json``, seq 0, or a seq spelled otherwise than :func:`beat_name` spells it (``beats/0000001.json``)."""
+    matched = _BEAT_FILE.fullmatch(name) if isinstance(name, str) else None
+    if matched is None or int(matched.group(1)) < 1 or beat_name(int(matched.group(1))) != name:
+        return None
+    return int(matched.group(1))
 
 
 class Pod(NamedTuple):
@@ -213,9 +258,9 @@ class HttpTransport:
 
 
 # The bucket client is this module's own, not BET-1402's ``runner._token``/``_request``/``upload``: ``runner.upload``
-# writes create-only alone (``beat.json`` is rewritten), tries each write up to six times with sleeps and 600 s socket
-# timeouts (each report write has 20 s), and importing ``runner`` needs ``setup_gate.py`` staged beside it. The token
-# goes into the request's header only; no message of this module holds a header.
+# tries each write up to six times with sleeps and 600 s socket timeouts (each report write has 20 s), and importing
+# ``runner`` needs ``setup_gate.py`` staged beside it. The token goes into the request's header only; no message of this
+# module holds a header.
 class Client:
     """The writes of the reports through the metadata server's token, each tried for at most ``WRITE_SECONDS``."""
 
@@ -310,10 +355,11 @@ class Client:
 
 
 class Reporter:
-    """The three reports of one pod (module docstring)."""
+    """The reports of one pod (module docstring), each object create-only."""
 
     def __init__(self, pod: Pod, client: Client, *, clock: Callable[[], str] = utc_now, work: str = WORK):
         self.pod, self.client, self._clock, self._work = pod, client, clock, work
+        self._seqs = itertools.count(1)
 
     @classmethod
     def from_environ(cls, environ: Mapping[str, str], transport=None, **kwargs) -> Reporter:
@@ -340,9 +386,15 @@ class Reporter:
         return doc
 
     def beat(self) -> dict:
-        """Rewrite ``beat.json`` with this time; :class:`WriteFailed` when it is not written."""
+        """Write the next beat, ``beats/<seq>.json``, create-only. Its ``<seq>`` is taken before the write, so a beat
+        that fails leaves its ``<seq>`` unused and the next beat takes the next one. :class:`BeatFailed` names the beat,
+        its time and the failure; an :class:`Exists` answer is such a failure (two writers of this pod's beats)."""
+        seq = next(self._seqs)
         doc = beat_doc(self.pod, at=self._clock())
-        self.client.write(self.pod.object(BEAT), dumps(doc), create_only=False)
+        try:
+            self.client.write(self.pod.object(beat_name(seq)), dumps(doc), create_only=True)
+        except WriteFailed as error:
+            raise BeatFailed(seq, doc["at"], error) from None
         return doc
 
     def end(self, exit_code: int, setup_error: dict | None = None) -> dict:
@@ -377,31 +429,56 @@ class Reporter:
         self.client.write(self.pod.object(END), dumps(doc), create_only=True)
         return doc
 
-    def beater(self, interval: float = BEAT_SECONDS, on_exit: Callable[[str | None], None] | None = None) -> Beater:
-        return Beater(self, interval, on_exit)
+    def beater(
+        self,
+        interval: float = BEAT_SECONDS,
+        on_exit: Callable[[str | None], None] | None = None,
+        log: Callable[[str], None] | None = None,
+    ) -> Beater:
+        return Beater(self, interval, on_exit, log)
+
+
+def _log_to_stderr(line: str) -> None:
+    print(f"podreport: {line}", file=sys.stderr, flush=True)
 
 
 class Beater(threading.Thread):
-    """``beat.json`` every ``interval`` seconds, from its start until :meth:`stop`. The caller sees a failed beat,
-    or a loop that exits for any other cause, in :meth:`failure` (also ``exited``, and ``on_exit(reason)`` called
-    from the thread as it ends), and then stops the pod's work and writes ``end.json`` naming the cause."""
+    """A beat (:meth:`Reporter.beat`) every ``interval`` seconds, from its start until :meth:`stop`. A beat that is
+    not written is logged with its time and error (``log``, the pod's stderr by default), counted in
+    ``failed_writes`` with ``last_error``, and the next beat is tried at the next interval: a failed write stops
+    nothing (dispatch://BET-2428/comment/066ad4eb-dcb3-461d-b4fa-8612b74584f6). The thread ends when :meth:`stop`
+    asks, or when its loop itself raises something else; ``exited`` is then set, :meth:`failure` names a death (None
+    after a stop), and ``on_exit(failure())`` is called from the thread as it ends. The caller stops the pod's work
+    when the thread dies."""
 
-    def __init__(self, reporter: Reporter, interval: float, on_exit: Callable[[str | None], None] | None):
+    def __init__(
+        self,
+        reporter: Reporter,
+        interval: float,
+        on_exit: Callable[[str | None], None] | None,
+        log: Callable[[str], None] | None = None,
+    ):
         super().__init__(name="bet2428-beat", daemon=True)
         self._reporter, self._interval, self._on_exit = reporter, interval, on_exit
+        self._log = log or _log_to_stderr
         self._stop_asked = threading.Event()
         self.exited = threading.Event()
+        self.failed_writes = 0
+        self.last_error: str | None = None
         self.error: str | None = None
 
     def run(self) -> None:
         try:
             while True:
-                self._reporter.beat()
+                try:
+                    self._reporter.beat()
+                except WriteFailed as failure:
+                    self.failed_writes += 1
+                    self.last_error = str(failure)
+                    self._log(f"beat thread: {failure}; the next beat is tried in {self._interval:g} s")
                 if self._stop_asked.wait(self._interval):
                     return
-        except WriteFailed as error:
-            self.error = str(error)
-        except Exception as error:  # noqa: BLE001 - any end of the loop is reported, never lost
+        except Exception as error:  # noqa: BLE001 - the death of the loop is reported, never lost
             self.error = f"the beat loop raised {type(error).__name__}: {error}"
         finally:
             self.exited.set()
@@ -413,7 +490,8 @@ class Beater(threading.Thread):
         self.join(timeout)
 
     def failure(self) -> str | None:
-        """Why the beats stopped, or None while they run or after :meth:`stop` ended them."""
+        """Why the beat thread died, or None while it runs or after :meth:`stop` ended it (failed writes are not a
+        death: ``failed_writes`` and ``last_error`` count them)."""
         if self.error is not None:
             return self.error
         if self.exited.is_set() and not self._stop_asked.is_set():
@@ -425,7 +503,10 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="podreport.py", description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("start", help="write start.json (create-only) before the pod's first step")
-    commands.add_parser("beat-loop", help=f"rewrite beat.json every {BEAT_SECONDS} s; exit 1 at the first failed write")
+    commands.add_parser(
+        "beat-loop",
+        help=f"write beats/<seq>.json every {BEAT_SECONDS} s until killed; a failed write is logged and the loop goes on",
+    )
     end = commands.add_parser("end", help="write end.json (create-only) as the pod's last act")
     end.add_argument("--exit-code", type=int, required=True, help="the exit code the pod returns")
     end.add_argument("--setup-error-step", help="the step that stopped the pod's work (with --setup-error-message)")
@@ -472,7 +553,10 @@ def main(
             say(f"wrote {reporter.pod.object(END)}: ended {doc['ended_at']}, exit {doc['exit_code']}")
         else:
             while True:
-                reporter.beat()
+                try:
+                    reporter.beat()
+                except WriteFailed as failure:
+                    say(f"beat-loop: {failure}; the next beat is tried in {BEAT_SECONDS} s")
                 sleep(BEAT_SECONDS)
     except (Refused, WriteFailed) as failure:
         say(f"{args.command}: {failure}")
