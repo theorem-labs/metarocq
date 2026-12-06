@@ -103,6 +103,567 @@ let prim_op_of_kernel (p : CPrimitives.t) : prim_op option =
   | CPrimitives.Stringcompare -> None
   [@@warning "@8"]
 
+(** {6 The implementation view of sealed modules}
+
+    [Quoter.quote_term_rec ~implementation_view:true], which only SafeCheck's
+    [quote_safecheck_program] asks for, gives each constant of a sealed module
+    with its implementation's body and type, after each functor application,
+    and one more declaration [<label>@sig] that SafeCheck checks to show that
+    the implementation meets the signature ([check_declaration]).  An
+    inductive that a signature states stays the signature's, the global
+    environment's.  [resolve_declaration] holds the rule (dispatch://BET-2429,
+    the plan's rule table: rows 1-18 and E1-E24).  Every other caller of the
+    quoter keeps the global environment's declarations.
+
+    A module is sealed when it or a module above it has a signature
+    ([mod_type_alg = Some _]) and an implementation ([Struct] or
+    [Algebraic]), or is the result of applying such a functor.  A declaration
+    belongs to the module of its canonical name.  Outside every sealed module
+    the global environment holds the implementation's declarations (rows 1, 2,
+    3, 13); inside one, the implementation is read from [mod_expr] by the walk
+    below. *)
+module Implementation =
+struct
+  open Mod_declarations
+
+  (* Row 14 and row E14: one fixed text each, naming the declaration.  The test
+     command [MetaRocq Test Quoter Implementation Error] reads these prefixes. *)
+  let unreadable_prefix = "SafeCheck's quoter cannot read the implementation of "
+  let absent_prefix = "SafeCheck's quoter finds "
+  let absent_suffix = " in neither the environment nor any module implementation."
+
+  let unreadable kn =
+    CErrors.user_err Pp.(str unreadable_prefix ++ KerName.print kn ++ str ".")
+
+  let absent kn =
+    CErrors.user_err Pp.(str absent_prefix ++ KerName.print kn ++ str absent_suffix)
+
+  (* Rocq refuses each sealing whose implementation and signature have
+     universe contexts of different sizes, on H1 and on H0 (fact (c):
+     gs://theorem-build-io/results/BET-2429/facts/c-H1/bet2429-probe-h1-2qjc6-vrlc2/summary.tsv
+     and facts/c-H0/bet2429-probe-h0-fkp76-gfl9d/summary.tsv), so this error
+     is a guard, not a case the quoter expects to meet. *)
+  let universe_mismatch kn =
+    CErrors.user_err
+      Pp.(str "SafeCheck's quoter cannot check " ++ KerName.print kn
+          ++ str " against its signature: their universe contexts differ in size.")
+
+  (* A failure while quoting a declaration's body or type, with the
+     declaration's name; [quote_term_rec] raises it as a user error. *)
+  exception Declaration_failure of Pp.t
+
+  let declaration_failure part kn e =
+    match e with
+    | Declaration_failure _ -> raise e
+    | e when CErrors.noncritical e ->
+      raise (Declaration_failure
+               Pp.(str "SafeCheck's quoter failed on the " ++ str part ++ str " of "
+                   ++ KerName.print kn ++ str ": " ++ CErrors.print e))
+    | e -> raise e
+
+  (* Test hook of [MetaRocq Test Quoter Implementation Error]: the next read
+     of the implementation of the module so named (by [ModPath.to_string])
+     finds no field, once. *)
+  let reader_failure : string option ref = ref None
+
+  (* A violated invariant of the implementation walk: row 14. *)
+  exception Unreadable
+
+  type field_index = {
+    constants : constant_body Id.Map.t;
+    minds : mutual_inductive_body Id.Map.t;
+    modules : module_body Id.Map.t;
+  }
+
+  let empty_index =
+    { constants = Id.Map.empty; minds = Id.Map.empty; modules = Id.Map.empty }
+
+  let index_fields (struc : structure_body) =
+    List.fold_left
+      (fun index (label, field) ->
+         match field with
+         | SFBconst cb -> { index with constants = Id.Map.add label cb index.constants }
+         | SFBmind mib -> { index with minds = Id.Map.add label mib index.minds }
+         | SFBmodule mb -> { index with modules = Id.Map.add label mb index.modules }
+         | _ -> index)
+      empty_index struc
+
+  (* The state of one quotation: made by each [quote_term_rec] call and
+     dropped at its end, never global (vernac/assumptions.ml keeps its index
+     in a global, [modcache], so this code does not call it). *)
+  type state = {
+    env : Environ.env;
+    current : ModPath.t;
+    mutable sealed : bool ModPath.Map.t;
+    mutable fields : field_index ModPath.Map.t;
+  }
+
+  let make_state env =
+    { env; current = Global.current_modpath ();
+      sealed = ModPath.Map.empty; fields = ModPath.Map.empty }
+
+  (* What reading an implementation gives: a structure whose fields are named
+     in [w_inner], the substitution that turns it into the implementation of
+     the module read, whether a functor was applied on the way, and the
+     resolver of [w_inner]'s implementation. *)
+  type walk = {
+    w_struct : structure_body;
+    w_inner : ModPath.t;
+    w_subst : Mod_subst.substitution;
+    w_functor : bool;
+    w_delta : Mod_subst.delta_resolver;
+  }
+
+  let own_sealed mb =
+    match mod_type_alg mb, mod_expr mb with
+    | Some _, (Struct _ | Algebraic _) -> true
+    | _ -> false
+
+  let rec head_of_alg = function
+    | MEident mp -> mp
+    | MEapply (e, _) | MEwith (e, _) -> head_of_alg e
+
+  let rec head_of_expression = function
+    | MENoFunctor e -> head_of_alg e
+    | MEMoreFunctor e -> head_of_expression e
+
+  (* [Modops.annotate_module_expression], with row 14 in place of its
+     [assert false]. *)
+  let rec annotate_expression me mty =
+    match me, mty with
+    | MENoFunctor me, (NoFunctor _ | MoreFunctor _) -> NoFunctor me
+    | MEMoreFunctor me, MoreFunctor (mbid, arg, mty) ->
+      MoreFunctor (mbid, arg, annotate_expression me mty)
+    | MEMoreFunctor _, NoFunctor _ -> raise Unreadable
+
+  (* The walk of upstream vernac/assumptions.ml at tag V9.2+rc2
+     ([fields_of_functor], [lookup_module_in_impl], [fields_of_mp],
+     [fields_of_mb], [fields_of_expr], [fields_of_expression]), with these
+     changes:
+     - a functor's parameter is replaced as kernel/mod_typing.ml
+       [translate_apply] does it: by the argument substituted first by the
+       enclosing substitution, with the argument's own resolver
+       ([discr_resolver], local to mod_typing.ml, written again in
+       [bind_argument]) inlined by [Modops.inline_delta_resolver] at level
+       [Some max_int] ([Declarations.inline] is [int option]: every
+       [Parameter Inline] field of the parameter's signature is expanded);
+     - every violated invariant ([assert false], an argument too many or too
+       few, [MEwith], a failed lookup or substitution) is row 14;
+     - [Module M : T := N] reads [N]'s implementation, not its signature, and
+       names its fields in [M] while each reference keeps [N]'s canonical
+       name, as [Modops.strengthen_and_subst_module_body] renames, but without
+       strengthening: a field with no body stays one (row E24);
+     - a module whose parent is sealed is read from the parent's
+       implementation, not from the global environment (row 9).
+     The kernel functions used here exist with these types on H0, H1 and H1vt
+     (fact (b): gs://theorem-build-io/results/BET-2429/facts/bd-H1/bet2429-probe-h1-jzthq-wstkr/,
+     facts/bd-H0/bet2429-probe-h0-vfgpl-jjd6m/, facts/bd-H1vt/bet2429-probe-h1vt-ns5v7-6lzpr/). *)
+  let rec fields_of_functor bind f subst mp args sign functor_applied =
+    match sign with
+    | NoFunctor a -> f subst mp args a functor_applied
+    | MoreFunctor (mbid, mtb, sign) ->
+      match args with
+      | [] -> raise Unreadable
+      | arg :: args ->
+        fields_of_functor bind f (bind subst mbid mtb arg) mp args sign true
+
+  (* The resolver that names the fields of [inner]'s implementation in [mp]
+     while each reference keeps its canonical name: [inner]'s resolver with
+     [inner] renamed [mp], and [mp] an alias of [inner], as
+     [Modops.strengthen_and_subst_module_body] builds it. *)
+  let alias_resolver mp inner delta =
+    let renamed =
+      if Mod_subst.has_root_delta_resolver inner delta then
+        Mod_subst.subst_dom_delta_resolver
+          (Mod_subst.map_mp inner mp (Mod_subst.empty_delta_resolver mp)) delta
+      else Mod_subst.empty_delta_resolver mp
+    in
+    Mod_subst.add_mp_delta_resolver mp (Mod_subst.mp_of_delta delta inner) renamed
+
+  let guarded f =
+    try f () with
+    | Unreadable | Not_found | Assert_failure _ -> raise Unreadable
+    | e when CErrors.noncritical e -> raise Unreadable
+
+  (* Whether [mp] is sealed or below a sealed module.  An open module (the
+     current one or one around it) is in the global environment as it is
+     written, so it is not. *)
+  let rec sealed_of st mp =
+    match ModPath.Map.find_opt mp st.sealed with
+    | Some sealed -> sealed
+    | None ->
+      let sealed =
+        guarded @@ fun () ->
+        match mp with
+        | MPfile _ | MPbound _ -> false
+        | MPdot (parent, _) ->
+          if ModPath.subpath mp st.current then false
+          else
+            let mb = module_in_impl st mp in
+            own_sealed mb || sealed_of st parent
+            || (match mod_expr mb with
+                | Algebraic e -> sealed_of st (head_of_expression e)
+                | Abstract | Struct _ | FullStruct -> false)
+      in
+      st.sealed <- ModPath.Map.add mp sealed st.sealed;
+      sealed
+
+  (* The module body of [mp] as its parent's implementation holds it.  Rocq
+     keeps [mod_expr] of a module that [Require] loads, on H1, H0 and H1vt
+     (fact (a): gs://theorem-build-io/results/BET-2429/facts/a-H1/bet2429-probe-h1-jl5fl-vdjth/print-assumptions.txt,
+     facts/a-H0/bet2429-probe-h0-cq7nz-7hlwx/, facts/a-H1vt/bet2429-probe-h1vt-g858q-v6mw2/),
+     so a compiled library's sealed module is read as one of the current file
+     (row E12). *)
+  and module_in_impl st mp =
+    match mp with
+    | MPfile _ | MPbound _ -> Environ.lookup_module mp st.env
+    | MPdot (parent, label) ->
+      if ModPath.subpath parent st.current || not (sealed_of st parent) then
+        Environ.lookup_module mp st.env
+      else
+        match Id.Map.find_opt label (fields_of st parent).modules with
+        | Some mb -> mb
+        | None -> raise Unreadable
+
+  and fields_of st mp =
+    match ModPath.Map.find_opt mp st.fields with
+    | Some fields -> fields
+    | None ->
+      let fields =
+        match !reader_failure with
+        | Some name when String.equal name (ModPath.to_string mp) ->
+          reader_failure := None;
+          empty_index
+        | _ -> guarded (fun () -> index_fields (implementation_structure st mp))
+      in
+      st.fields <- ModPath.Map.add mp fields st.fields;
+      fields
+
+  and implementation_structure st mp =
+    let mb = module_in_impl st mp in
+    let w = fields_of_mb st Mod_subst.empty_subst mp mb [] false in
+    if ModPath.equal w.w_inner mp then
+      if Mod_subst.is_empty_subst w.w_subst then w.w_struct
+      else Modops.subst_structure w.w_subst mp w.w_struct
+    else
+      (* After a functor application the fields are named in the functor's
+         body, which declares nothing: they take [mp]'s names, by [mp]'s
+         resolver.  Otherwise [mp] is an alias of a module whose fields are
+         declarations: they keep their canonical names. *)
+      let resolver =
+        if w.w_functor then
+          let delta = mod_delta mb in
+          if Mod_subst.has_root_delta_resolver mp delta then delta
+          else Mod_subst.empty_delta_resolver mp
+        else alias_resolver mp w.w_inner w.w_delta
+      in
+      Modops.subst_structure
+        (Mod_subst.join w.w_subst (Mod_subst.map_mp w.w_inner mp resolver))
+        w.w_inner w.w_struct
+
+  and fields_of_mb st subst mp mb args functor_applied =
+    match mod_expr mb with
+    | Algebraic e ->
+      fields_of_functor (bind_argument st) (fields_of_expr st) subst mp args
+        (annotate_expression e (mod_type mb)) functor_applied
+    | Struct (delta, struc) ->
+      fields_of_signature st subst mp args
+        (Modops.annotate_struct_body struc (mod_type mb)) functor_applied delta
+    | Abstract | FullStruct ->
+      fields_of_signature st subst mp args (mod_type mb) functor_applied (mod_delta mb)
+
+  and fields_of_signature st subst mp args sign functor_applied delta =
+    fields_of_functor (bind_argument st)
+      (fun subst mp args struc functor_applied ->
+         if not (CList.is_empty args) then raise Unreadable;
+         { w_struct = struc; w_inner = mp; w_subst = subst;
+           w_functor = functor_applied; w_delta = delta })
+      subst mp args sign functor_applied
+
+  and fields_of_expr st subst mp args expr functor_applied =
+    match expr with
+    | MEident mp' ->
+      let mp' = Mod_subst.subst_mp subst mp' in
+      fields_of_mb st subst mp' (module_in_impl st mp') args functor_applied
+    | MEapply (expr, arg) ->
+      fields_of_expr st subst mp (Mod_subst.subst_mp subst arg :: args) expr functor_applied
+    | MEwith _ -> raise Unreadable
+
+  and bind_argument st subst mbid mtb arg =
+    let farg =
+      if Mod_subst.is_empty_subst subst then mtb
+      else Mod_declarations.subst_modtype Mod_declarations.subst_codom subst (MPbound mbid) mtb
+    in
+    let arg_mb = module_in_impl st arg in
+    let delta =
+      match mod_type arg_mb with
+      | NoFunctor _ -> mod_delta arg_mb
+      | MoreFunctor _ -> Mod_subst.empty_delta_resolver arg
+    in
+    let delta =
+      Modops.inline_delta_resolver (inline_env st arg arg_mb delta farg)
+        (Some max_int) arg mbid farg delta
+    in
+    Mod_subst.join subst (Mod_subst.map_mbid mbid arg delta)
+
+  (* [Modops.inline_delta_resolver] reads the argument's constants in the
+     environment it is given: a sealed or hidden argument's are its
+     implementation's. *)
+  and inline_env st arg arg_mb delta farg =
+    match mod_type arg_mb with
+    | NoFunctor _
+      when not (CList.is_empty (Mod_subst.inline_of_delta (Some max_int) (mod_delta farg)))
+        && sealed_of st arg ->
+      Id.Map.fold
+        (fun label cb env ->
+           Environ.add_constant
+             (Mod_subst.constant_of_delta_kn delta (KerName.make arg label)) cb env)
+        (fields_of st arg).constants st.env
+    | NoFunctor _ | MoreFunctor _ -> st.env
+
+  (** {7 Row 17: an implementation inductive renamed to the signature's} *)
+
+  (* [t] with each reference to the inductive block [from] (by its canonical
+     name) made one to [target]. *)
+  let rec rename_inductive from target t =
+    let rename mind = if KerName.equal (MutInd.canonical mind) from then target else mind in
+    match Constr.kind t with
+    | Constr.Ind ((mind, i), u) ->
+      let mind' = rename mind in
+      if mind' == mind then t else Constr.mkIndU ((mind', i), u)
+    | Constr.Construct (((mind, i), j), u) ->
+      let mind' = rename mind in
+      if mind' == mind then t else Constr.mkConstructU (((mind', i), j), u)
+    | Constr.Case (ci, _, _, _, _, _, _) ->
+      let t' = Constr.map (rename_inductive from target) t in
+      let mind = fst ci.Constr.ci_ind in
+      let mind' = rename mind in
+      if mind' == mind then t'
+      else begin match Constr.kind t' with
+        | Constr.Case (ci, u, pms, p, iv, c, bl) ->
+          Constr.mkCase ({ ci with Constr.ci_ind = (mind', snd ci.Constr.ci_ind) }, u, pms, p, iv, c, bl)
+        | _ -> t'
+      end
+    | Constr.Proj (p, r, c) ->
+      let mind = fst (Projection.inductive p) in
+      let mind' = rename mind in
+      let c' = rename_inductive from target c in
+      let p' = if mind' == mind then p else Projection.map (fun _ -> mind') p in
+      if p' == p && c' == c then t else Constr.mkProj (p', r, c')
+    | _ -> Constr.map (rename_inductive from target) t
+
+  (* Syntactic equality of two declarations' terms: [Constr.equal] compares
+     names by their canonical part and never converts; binder names are
+     not compared, the relevance of a context's declaration is. *)
+  let equal_rel_context rename ctx1 ctx2 =
+    let open Context.Rel.Declaration in
+    CList.equal
+      (fun d1 d2 ->
+         match d1, d2 with
+         | LocalAssum (n1, t1), LocalAssum (n2, t2) ->
+           Sorts.relevance_equal n1.Context.binder_relevance n2.Context.binder_relevance
+           && Constr.equal (rename t1) t2
+         | LocalDef (n1, b1, t1), LocalDef (n2, b2, t2) ->
+           Sorts.relevance_equal n1.Context.binder_relevance n2.Context.binder_relevance
+           && Constr.equal (rename b1) b2 && Constr.equal (rename t1) t2
+         | (LocalAssum _ | LocalDef _), _ -> false)
+      ctx1 ctx2
+
+  let equal_abstract_context a1 a2 =
+    let q1, u1 = UVars.AbstractContext.size a1 and q2, u2 = UVars.AbstractContext.size a2 in
+    Int.equal q1 q2 && Int.equal u1 u2
+    && PConstraints.equal
+      (UVars.UContext.constraints (UVars.AbstractContext.repr a1))
+      (UVars.UContext.constraints (UVars.AbstractContext.repr a2))
+
+  let equal_universes u1 u2 =
+    match u1, u2 with
+    | Monomorphic, Monomorphic -> true
+    | Polymorphic a1, Polymorphic a2 -> equal_abstract_context a1 a2
+    | (Monomorphic | Polymorphic _), _ -> false
+
+  let equal_record rename r1 r2 =
+    match r1, r2 with
+    | NotRecord, NotRecord | FakeRecord, FakeRecord -> true
+    | PrimRecord p1, PrimRecord p2 ->
+      Id.equal p1.id p2.id
+      && CArray.equal Id.equal p1.projections p2.projections
+      && CArray.equal Sorts.relevance_equal p1.relevances p2.relevances
+      && CArray.equal (fun t1 t2 -> Constr.equal (rename t1) t2) p1.tys p2.tys
+      && p1.has_eta = p2.has_eta
+    | (NotRecord | FakeRecord | PrimRecord _), _ -> false
+
+  (* [=] below compares fields of plain data whose OCaml type is not the same
+     on every host (F's quoter.ml destructures [mind_variance] as a pair, the
+     Rocq 9.2+rc2 source declares an array).  On two different values it is
+     false; on two equal ones it can be false too (a set built in another
+     order), which only keeps the two blocks apart. *)
+  let equal_packet rename p1 p2 =
+    Id.equal p1.mind_typename p2.mind_typename
+    && CArray.equal Id.equal p1.mind_consnames p2.mind_consnames
+    && equal_rel_context rename p1.mind_arity_ctxt p2.mind_arity_ctxt
+    && Constr.equal (rename p1.mind_user_arity) p2.mind_user_arity
+    && Sorts.equal p1.mind_sort p2.mind_sort
+    && Int.equal p1.mind_nrealargs p2.mind_nrealargs
+    && Int.equal p1.mind_nrealdecls p2.mind_nrealdecls
+    && p1.mind_squashed = p2.mind_squashed
+    && CArray.equal
+      (fun (ctx1, t1) (ctx2, t2) -> equal_rel_context rename ctx1 ctx2 && Constr.equal (rename t1) t2)
+      p1.mind_nf_lc p2.mind_nf_lc
+    && CArray.equal (fun t1 t2 -> Constr.equal (rename t1) t2) p1.mind_user_lc p2.mind_user_lc
+    && CArray.equal Int.equal p1.mind_consnrealargs p2.mind_consnrealargs
+    && CArray.equal Int.equal p1.mind_consnrealdecls p2.mind_consnrealdecls
+    && equal_record rename p1.mind_record p2.mind_record
+    && Sorts.relevance_equal p1.mind_relevance p2.mind_relevance
+
+  (* The two whole mutual blocks are syntactically equal once each reference
+     of [source] to itself (its constructors name the block, see
+     [mind_user_lc]) is renamed [target]: names, parameters, arities,
+     constructors, universes, variance.  No conversion, nothing the kernel
+     decided. *)
+  let equal_blocks source_kn target source target_mib =
+    let rename = rename_inductive source_kn target in
+    source.mind_finite = target_mib.mind_finite
+    && Int.equal source.mind_nparams target_mib.mind_nparams
+    && Int.equal source.mind_nparams_rec target_mib.mind_nparams_rec
+    && CList.is_empty source.mind_hyps && CList.is_empty target_mib.mind_hyps
+    && equal_rel_context rename source.mind_params_ctxt target_mib.mind_params_ctxt
+    && equal_universes source.mind_universes target_mib.mind_universes
+    && source.mind_template = target_mib.mind_template
+    && source.mind_variance = target_mib.mind_variance
+    && CArray.equal (equal_packet rename) source.mind_packets target_mib.mind_packets
+
+  (** {7 The rule} *)
+
+  type reference =
+    | Constant_reference of KerName.t  (** a constant, by its canonical name *)
+    | Inductive_reference of MutInd.t  (** an inductive block, as a term names it *)
+
+  type resolution =
+    | From_environment
+    (** The global environment's declaration: rows 1, 2, 3, 13, and an
+        inductive that a signature states (row 12). *)
+    | From_implementation of { impl : constant_body; signature : constant_body }
+    (** A constant that a signature states (rows 4-7, 9-11, 15, 16): the
+        program gives [impl], and [check_declaration] checks it against
+        [signature]. *)
+    | Hidden_constant of constant_body
+    | Hidden_inductive of mutual_inductive_body
+    (** A declaration that only an implementation holds (rows 8, 15). *)
+    | Renamed_inductive of MutInd.t
+    (** Row 17: a reference [N.t] that stands for the signature's [M.t] (its
+        user name, as module substitution and [Include] name it), whose block
+        is syntactically equal to [M.t]'s after the renaming. *)
+
+  (* Raises the row-14 error where a sealed module's implementation cannot be
+     read or lacks a field that the signature states, and the row-E14 error
+     where a declaration is in neither the environment nor an
+     implementation. *)
+  let rec resolve_declaration st reference =
+    match reference with
+    | Constant_reference kn ->
+      let in_env = Environ.mem_constant (Constant.make1 kn) st.env in
+      begin match sealed_of st (KerName.modpath kn) with
+        | exception Unreadable -> if in_env then unreadable kn else absent kn
+        | false -> if in_env then From_environment else absent kn
+        | true ->
+          match fields_of st (KerName.modpath kn) with
+          | exception Unreadable -> unreadable kn
+          | fields ->
+            match Id.Map.find_opt (KerName.label kn) fields.constants, in_env with
+            | Some impl, true ->
+              From_implementation
+                { impl; signature = Environ.lookup_constant (Constant.make1 kn) st.env }
+            | Some impl, false -> Hidden_constant impl
+            | None, true -> unreadable kn
+            | None, false -> absent kn
+      end
+    | Inductive_reference mind ->
+      let kn = MutInd.canonical mind and user = MutInd.user mind in
+      match (if KerName.equal user kn then None else renamed_inductive st user kn) with
+      | Some target -> Renamed_inductive target
+      | None ->
+        let in_env = Environ.mem_mind (MutInd.make1 kn) st.env in
+        match sealed_of st (KerName.modpath kn) with
+        | exception Unreadable -> if in_env then unreadable kn else absent kn
+        | false -> if in_env then From_environment else absent kn
+        | true when in_env -> From_environment
+        | true ->
+          match fields_of st (KerName.modpath kn) with
+          | exception Unreadable -> unreadable kn
+          | fields ->
+            match Id.Map.find_opt (KerName.label kn) fields.minds with
+            | Some mib -> Hidden_inductive mib
+            | None -> absent kn
+
+  and renamed_inductive st user kn =
+    let target = MutInd.make1 user in
+    let stated =
+      Environ.mem_mind target st.env
+      && (try sealed_of st (KerName.modpath user) with Unreadable -> false)
+    in
+    if not stated then None
+    else
+      let source =
+        match resolve_declaration st (Inductive_reference (MutInd.make1 kn)) with
+        | Hidden_inductive mib -> mib
+        | From_environment | From_implementation _ | Hidden_constant _
+        | Renamed_inductive _ ->
+          Environ.lookup_mind (MutInd.make1 kn) st.env
+      in
+      if equal_blocks kn target source (Environ.lookup_mind target st.env) then Some target
+      else None
+
+  (** {7 The check declarations} *)
+
+  (* [<label>@sig] in the constant's module.  [@] is no character of a Rocq
+     identifier ([Id.of_string] refuses it, [Id.of_string_soft] does not), so
+     no user declaration has this name. *)
+  let check_name kn =
+    KerName.make (KerName.modpath kn)
+      (Id.of_string_soft (Id.to_string (KerName.label kn) ^ "@sig"))
+
+  (* The type, body, relevance and universes of [kn]'s check declaration:
+     - the signature gives no body, or a [Qed] one (as [Subtyping] reads it):
+       [<signature's type> := kn];
+     - a transparent body [b]:
+       [forall P : <signature's type> -> Prop, P b -> P kn := fun P p => p];
+     - universe-polymorphic: the signature's universe context, [kn] at that
+       context's bound instance. *)
+  let check_declaration kn impl signature =
+    let instance =
+      match signature.const_universes, impl.const_universes with
+      | Monomorphic, Monomorphic -> UVars.Instance.empty
+      | Polymorphic sig_ctx, Polymorphic impl_ctx ->
+        let q1, u1 = UVars.AbstractContext.size sig_ctx
+        and q2, u2 = UVars.AbstractContext.size impl_ctx in
+        if Int.equal q1 q2 && Int.equal u1 u2 then UVars.make_abstract_instance sig_ctx
+        else universe_mismatch kn
+      | (Monomorphic | Polymorphic _), _ -> universe_mismatch kn
+    in
+    let constant = Constr.mkConstU (Constant.make1 kn, instance) in
+    match signature.const_body with
+    | Def b ->
+      let predicate =
+        Constr.mkProd (Context.make_annot Anonymous signature.const_relevance,
+                       signature.const_type, Constr.mkProp)
+      in
+      let p = Context.make_annot (Name (Id.of_string "P")) Sorts.Relevant in
+      let h = Context.make_annot (Name (Id.of_string "p")) Sorts.Relevant in
+      let ty =
+        Constr.mkProd (p, predicate,
+                       Constr.mkProd (h, Constr.mkApp (Constr.mkRel 1, [| b |]),
+                                      Constr.mkApp (Constr.mkRel 2, [| constant |])))
+      in
+      let body =
+        Constr.mkLambda (p, predicate,
+                         Constr.mkLambda (h, Constr.mkApp (Constr.mkRel 1, [| b |]), Constr.mkRel 1))
+      in
+      ty, body, Sorts.Relevant, signature.const_universes
+    | Undef _ | OpaqueDef _ | Primitive _ | Symbol _ ->
+      signature.const_type, constant, signature.const_relevance, signature.const_universes
+end
+
 module type BaseQuoter =
 sig
   include Reification
@@ -1175,6 +1736,7 @@ struct
       ?(on_cache_hit = fun _ -> ())
       ?(on_cache_candidate = fun _ _ -> ())
       ?(on_cache_store = fun _ _ -> ())
+      ?(rename_mind = fun mind -> mind)
       (add_constant : KerName.t -> 'a -> 'a)
       (add_inductive : Names.inductive -> Declarations.mutual_inductive_body -> 'a -> 'a) =
     (* Kernel terms are hash-consed DAGs; quoting them as trees duplicates every
@@ -1219,6 +1781,14 @@ struct
        on large objects. The arrays start filled with the first entry, which is
        a valid entry in every slot, and double up to [max_quote_cache_size] as
        entries are added. *)
+    (* [rename_mind] gives the name under which the program declares an
+       inductive block: the identity, except for SafeCheck's implementation
+       view, where it renames row 17's implementation inductives to the
+       signature's ([Implementation.Renamed_inductive]). *)
+    let rename_inductive ((mind, i) as ind) =
+      let mind' = rename_mind mind in
+      if mind' == mind then ind else (mind', i)
+    in
     let cache_keys = ref [||] and cache_values = ref [||] and cache_adds = ref 0 in
     let cache_slot keys trm = bounded_constr_hash 4 trm land (Array.length keys - 1) in
     let cache_find trm =
@@ -1342,6 +1912,7 @@ struct
         begin match Constr.kind f with
         | Constr.Ind (mind, pu) ->
           let () = remember_instance pu in
+          let mind = rename_inductive mind in
           let mib = Environ.lookup_mind (fst mind) (snd env) in
           let acc = add_inductive mind mib acc in
           let pu = template_instance ?universe_context env sigma mind xs pu in
@@ -1356,6 +1927,7 @@ struct
            acc)
         | Constr.Construct ((mind, c), pu) ->
           let () = remember_instance pu in
+          let mind = rename_inductive mind in
           let mib = Environ.lookup_mind (fst mind) (snd env) in
           let acc = add_inductive mind mib acc in
           let pu = template_instance ?universe_context env sigma mind xs pu in
@@ -1389,6 +1961,7 @@ struct
 
       | Constr.Construct ((mind,c),pu) ->
         let () = remember_instance pu in
+        let mind = rename_inductive mind in
         let mib = Environ.lookup_mind (fst mind) (snd env) in
         let acc = add_inductive mind mib acc in
         let pu =
@@ -1405,6 +1978,7 @@ struct
 
       | Constr.Ind (mind,pu) ->
         let () = remember_instance pu in
+        let mind = rename_inductive mind in
         let mib = Environ.lookup_mind (fst mind) (snd env) in
         let acc = add_inductive mind mib acc in
         let pu =
@@ -1418,7 +1992,7 @@ struct
 
       | Constr.Case (ci,u,pars, ((predctx, pred), relevance), iv, discr, brs) ->
         let () = remember_instance u in
-        let mind = ci.Constr.ci_ind in
+        let mind = rename_inductive ci.Constr.ci_ind in
         let mib = Environ.lookup_mind (fst mind) (snd env) in
         let acc = add_inductive mind mib acc in
         let ind = Q.quote_inductive (Q.quote_kn (Names.MutInd.canonical (fst mind)),
@@ -1465,6 +2039,11 @@ struct
       | Constr.Fix fp -> quote_fixpoint acc env sigma fp
       | Constr.CoFix fp -> quote_cofixpoint acc env sigma fp
       | Constr.Proj (p,_,c) ->
+         let p =
+           let mind = fst (Projection.inductive p) in
+           let mind' = rename_mind mind in
+           if mind' == mind then p else Projection.map (fun _ -> mind') p
+         in
          let ind = quote_inductive' (Projection.inductive p) in
          let pars = Q.quote_int (Projection.npars p) in
          let arg  = Q.quote_int (Projection.arg p)   in
@@ -1812,12 +2391,310 @@ struct
            univs oib.mind_nf_lc)
       univs mib.mind_packets
 
+  (* A constant of the program that SafeCheck checks in the implementation
+     view: its declaration (as the quoting environment holds it, each name in
+     its terms canonical), the body the program gives it (its [Def], or with
+     [~bypass:true] its opaque proof), and for a constant that a signature
+     states, the signature's declaration that its check declaration uses. *)
+  type prepared_constant = {
+    pc_decl : constant_body;
+    pc_body : Constr.t option;
+    pc_signature : constant_body option;
+  }
+
+  type implementation_program = {
+    ip_env : Environ.env;
+    ip_sigma : Evd.evar_map;
+    ip_root : Constr.t;
+    mutable ip_constants : prepared_constant KerName.Map.t;
+    ip_renames : MutInd.t KerName.Map.t;
+  }
+
+  (* The first walk of the implementation view: from [trm], every declaration
+     that a term to be quoted reaches, each by [Implementation.resolve_declaration],
+     and the environment that the quotation then reads.
+
+     The quotation reads declarations through the kernel ([Retyping],
+     [Reduction.whd_all], [Inductive.check_fix], [CaseCompat], template
+     instances), which looks them up in the [Environ.env] it is given, by the
+     user part of each name ([Cmap_env], [Mindmap_env]).  An [Environ.env] is
+     immutable and the quotation passes snapshots of it down, so it must be
+     complete before the first term is quoted.  This walk makes it so:
+     - each term that the quotation will quote (the root, each declaration's
+       type and body, each check declaration's type and body, each inductive's
+       terms) is first walked here, with each name made its canonical name
+       ([norm]).  A sealed constant's implementation names a field by a user
+       name whose global declaration is the signature's ([Include N] inside
+       [Module M : T] names [N.t] as user [M.t], canonical [N.t], fact (d):
+       names.txt in gs://theorem-build-io/results/BET-2429/facts/bd-H1/bet2429-probe-h1-jzthq-wstkr/),
+       so the kernel must not read the user part;
+     - each canonical name met is resolved, and its declaration walked in its
+       turn, until no new name is met;
+     - the environment holds, under each canonical name, the declaration the
+       program gives that name: the implementation's for a sealed constant,
+       the signature's for an inductive that a signature states, each hidden
+       declaration (none of which the global environment holds, so none
+       replaces one), and each declaration whose terms [norm] changed.
+     So every name in a term the quotation quotes, and every name the kernel
+     meets while it reads one (in a body it unfolds, or an inductive's
+     constructor types), is a canonical name walked here, which the
+     environment answers as the program does. *)
+  let prepare_implementation_view ~bypass ~opaque_access env trm =
+    let st = Implementation.make_state env in
+    let quoting_env = ref env in
+    let constants = ref KerName.Map.empty in
+    let renames = ref KerName.Map.empty in
+    let seen_constants = ref KerName.Set.empty in
+    let seen_minds = ref KerName.Set.empty in
+    let seen_users = ref KerName.Set.empty in
+    let pending = ref [] in
+    let note_constant kn =
+      if not (KerName.Set.mem kn !seen_constants) then begin
+        seen_constants := KerName.Set.add kn !seen_constants;
+        pending := `Constant kn :: !pending
+      end
+    in
+    let note_block kn =
+      if not (KerName.Set.mem kn !seen_minds) then begin
+        seen_minds := KerName.Set.add kn !seen_minds;
+        pending := `Block kn :: !pending
+      end
+    in
+    (* A reference [N.t] whose user name is another block's ([M.t]) can stand
+       for it (row 17): [resolve_declaration] decides, once per user name. *)
+    let note_mind mind =
+      let kn = MutInd.canonical mind and user = MutInd.user mind in
+      note_block kn;
+      if not (KerName.equal user kn || KerName.Set.mem user !seen_users) then begin
+        seen_users := KerName.Set.add user !seen_users;
+        if not (KerName.Map.mem kn !renames) then
+          match Implementation.resolve_declaration st (Implementation.Inductive_reference mind) with
+          | Implementation.Renamed_inductive target ->
+            renames := KerName.Map.add kn target !renames;
+            note_block (MutInd.canonical target)
+          | Implementation.From_environment | Implementation.From_implementation _
+          | Implementation.Hidden_constant _ | Implementation.Hidden_inductive _ -> ()
+      end
+    in
+    let canonical_mind mind =
+      let kn = MutInd.canonical mind in
+      if KerName.equal (MutInd.user mind) kn then mind else MutInd.make1 kn
+    in
+    (* [norm] memoizes by physical equality in a direct-mapped cache, as
+       [quote_term_remember] does: kernel terms are DAGs. *)
+    let cache_keys = ref [||] and cache_values = ref [||] and cache_adds = ref 0 in
+    let cache_slot keys t = bounded_constr_hash 4 t land (Array.length keys - 1) in
+    let cache_find t =
+      let keys = !cache_keys in
+      if Array.length keys = 0 then None
+      else
+        let slot = cache_slot keys t in
+        if Array.unsafe_get keys slot == t then Some (Array.unsafe_get !cache_values slot)
+        else None
+    in
+    let cache_store keys values t t' =
+      let slot = cache_slot keys t in
+      Array.unsafe_set keys slot t;
+      Array.unsafe_set values slot t'
+    in
+    let cache_add t t' =
+      let size = Array.length !cache_keys in
+      if size = 0 then begin
+        cache_keys := Array.make initial_quote_cache_size t;
+        cache_values := Array.make initial_quote_cache_size t'
+      end else begin
+        if !cache_adds >= 2 * size && size < max_quote_cache_size then begin
+          let keys = Array.make (2 * size) t and values = Array.make (2 * size) t' in
+          let old_values = !cache_values in
+          Array.iteri (fun slot key -> cache_store keys values key (Array.unsafe_get old_values slot)) !cache_keys;
+          cache_keys := keys;
+          cache_values := values;
+          cache_adds := 0
+        end;
+        incr cache_adds;
+        cache_store !cache_keys !cache_values t t'
+      end
+    in
+    let rec norm t =
+      match cache_find t with
+      | Some t' -> t'
+      | None ->
+        let t' =
+          match Constr.kind t with
+          | Constr.Const (c, u) ->
+            let kn = Constant.canonical c in
+            note_constant kn;
+            if KerName.equal (Constant.user c) kn then t
+            else Constr.mkConstU (Constant.make1 kn, u)
+          | Constr.Ind ((mind, i), u) ->
+            note_mind mind;
+            let mind' = canonical_mind mind in
+            if mind' == mind then t else Constr.mkIndU ((mind', i), u)
+          | Constr.Construct (((mind, i), j), u) ->
+            note_mind mind;
+            let mind' = canonical_mind mind in
+            if mind' == mind then t else Constr.mkConstructU (((mind', i), j), u)
+          | Constr.Case (ci, _, _, _, _, _, _) ->
+            let mind = fst ci.Constr.ci_ind in
+            note_mind mind;
+            let mind' = canonical_mind mind in
+            let t' = Constr.map norm t in
+            if mind' == mind then t'
+            else begin match Constr.kind t' with
+              | Constr.Case (ci, u, pms, p, iv, c, bl) ->
+                Constr.mkCase
+                  ({ ci with Constr.ci_ind = (mind', snd ci.Constr.ci_ind) }, u, pms, p, iv, c, bl)
+              | _ -> t'
+            end
+          | Constr.Proj (p, r, c) ->
+            let mind = fst (Projection.inductive p) in
+            note_mind mind;
+            let mind' = canonical_mind mind in
+            let c' = norm c in
+            let p' = if mind' == mind then p else Projection.map (fun _ -> mind') p in
+            if p' == p && c' == c then t else Constr.mkProj (p', r, c')
+          | _ -> Constr.map norm t
+        in
+        cache_add t t';
+        t'
+    in
+    let norm_context ctx = Context.Rel.map norm ctx in
+    let norm_mib mib =
+      let norm_packet p =
+        let mind_arity_ctxt = norm_context p.mind_arity_ctxt in
+        let mind_user_arity = norm p.mind_user_arity in
+        let mind_nf_lc =
+          CArray.Smart.map
+            (fun ((ctx, t) as lc) ->
+               let ctx' = norm_context ctx and t' = norm t in
+               if ctx' == ctx && t' == t then lc else (ctx', t'))
+            p.mind_nf_lc
+        in
+        let mind_user_lc = CArray.Smart.map norm p.mind_user_lc in
+        let mind_record =
+          match p.mind_record with
+          | PrimRecord r ->
+            let tys = CArray.Smart.map norm r.tys in
+            if tys == r.tys then p.mind_record else PrimRecord { r with tys }
+          | NotRecord | FakeRecord -> p.mind_record
+        in
+        if mind_arity_ctxt == p.mind_arity_ctxt && mind_user_arity == p.mind_user_arity
+           && mind_nf_lc == p.mind_nf_lc && mind_user_lc == p.mind_user_lc
+           && mind_record == p.mind_record
+        then p
+        else { p with mind_arity_ctxt; mind_user_arity; mind_nf_lc; mind_user_lc; mind_record }
+      in
+      let mind_params_ctxt = norm_context mib.mind_params_ctxt in
+      let mind_packets = CArray.Smart.map norm_packet mib.mind_packets in
+      if mind_params_ctxt == mib.mind_params_ctxt && mind_packets == mib.mind_packets then mib
+      else { mib with mind_params_ctxt; mind_packets }
+    in
+    (* As [quote_term_rec] reads an opaque body with [~bypass:true]. *)
+    let force_opaque lc =
+      let c, univs = Global.force_proof opaque_access lc in
+      (match univs with
+       | Opaqueproof.PrivateMonomorphic () -> ()
+       | Opaqueproof.PrivatePolymorphic csts ->
+         if not (Univ.ContextSet.is_empty csts) then
+           warn_ignoring_private_polymorphic_universes ());
+      c
+    in
+    let norm_constant ~read_opaque cb =
+      let const_type = norm cb.const_type in
+      let const_body, body =
+        match cb.const_body with
+        | Def b ->
+          let b' = norm b in
+          (if b' == b then cb.const_body else Def b'), Some b'
+        | OpaqueDef lc when read_opaque -> cb.const_body, Some (norm (force_opaque lc))
+        | (Undef _ | OpaqueDef _ | Primitive _ | Symbol _) as d -> d, None
+      in
+      (if const_type == cb.const_type && const_body == cb.const_body then cb
+       else { cb with const_type; const_body }),
+      body
+    in
+    let process_constant kn =
+      let resolution =
+        Implementation.resolve_declaration st (Implementation.Constant_reference kn)
+      in
+      let cb, signature =
+        match resolution with
+        | Implementation.From_implementation { impl; signature } -> impl, Some signature
+        | Implementation.Hidden_constant cb -> cb, None
+        | Implementation.From_environment | Implementation.Hidden_inductive _
+        | Implementation.Renamed_inductive _ ->
+          Environ.lookup_constant (Constant.make1 kn) env, None
+      in
+      let decl, body = norm_constant ~read_opaque:bypass cb in
+      let signature = Option.map (fun s -> fst (norm_constant ~read_opaque:false s)) signature in
+      (match resolution with
+       | Implementation.From_environment when decl == cb -> ()
+       | _ ->
+         (* The program quotes a symbol as an axiom (see [quote_term_rec]),
+            and an environment refuses a symbol where rewrite rules are not
+            allowed: the kernel gets the axiom. *)
+         let kernel_decl =
+           match decl.const_body with
+           | Symbol _ -> { decl with const_body = Undef None }
+           | Undef _ | Def _ | OpaqueDef _ | Primitive _ -> decl
+         in
+         quoting_env := Environ.add_constant (Constant.make1 kn) kernel_decl !quoting_env);
+      constants :=
+        KerName.Map.add kn { pc_decl = decl; pc_body = body; pc_signature = signature } !constants
+    in
+    let process_block kn =
+      let mib, hidden =
+        match Implementation.resolve_declaration st
+                (Implementation.Inductive_reference (MutInd.make1 kn)) with
+        | Implementation.Hidden_inductive mib -> mib, true
+        | Implementation.From_environment | Implementation.From_implementation _
+        | Implementation.Hidden_constant _ | Implementation.Renamed_inductive _ ->
+          Environ.lookup_mind (MutInd.make1 kn) env, false
+      in
+      let mib' = norm_mib mib in
+      if hidden || mib' != mib then
+        quoting_env := Environ.add_mind (MutInd.make1 kn) mib' !quoting_env
+    in
+    let root = norm trm in
+    let rec drain () =
+      match !pending with
+      | [] -> ()
+      | item :: rest ->
+        pending := rest;
+        (match item with
+         | `Constant kn -> process_constant kn
+         | `Block kn -> process_block kn);
+        drain ()
+    in
+    drain ();
+    { ip_env = !quoting_env; ip_sigma = Evd.from_env !quoting_env; ip_root = root;
+      ip_constants = !constants; ip_renames = !renames }
+
   (* [~translate_template:true] gives PCUIC a universe-polymorphic inductive in
      place of each template-polymorphic one (see [quote_term_remember]), as
      SafeCheck needs.  By default the program is the kernel's own syntax, which
      [tmQuoteRec], [MetaRocq Quote Recursively] and the erasure plugin return
-     and which unquoting expects. *)
-  let quote_term_rec ?after_declaration_state ?(translate_template = false) ~bypass ~opaque_access ?(with_universes=true) ?(with_restriction=true) env sigma trm =
+     and which unquoting expects.
+
+     [~implementation_view:true], SafeCheck's only, gives each sealed
+     module's constants with their implementation and a check declaration
+     each ([Implementation]).  By default the program gives the global
+     environment's declarations. *)
+  let quote_term_rec ?after_declaration_state ?(translate_template = false) ?(implementation_view = false) ~bypass ~opaque_access ?(with_universes=true) ?(with_restriction=true) env sigma trm =
+    (* The implementation view's first walk resolves every declaration the
+       term reaches and makes the one environment every term is then quoted
+       over (see [prepare_implementation_view]).  Without it, the term is
+       quoted over [env] and each declaration over the global environment. *)
+    let implementation =
+      if implementation_view then
+        Some (prepare_implementation_view ~bypass ~opaque_access env trm)
+      else None
+    in
+    let quoting_env, trm =
+      match implementation with
+      | None -> env, trm
+      | Some ip -> ip.ip_env, ip.ip_root
+    in
     let visited_terms = ref Names.KNset.empty in
     let visited_types = ref Mindset.empty in
     let universes = ref Univ.Level.Set.empty in
@@ -1864,6 +2741,93 @@ struct
     in
     let run_after_declaration_state () =
       Option.iter (fun f -> f ()) after_declaration_state
+    in
+    let declaration_env () =
+      match implementation with
+      | None -> let env = Global.env () in env, Evd.from_env env
+      | Some ip -> ip.ip_env, ip.ip_sigma
+    in
+    let quote_failure part kn e =
+      match implementation with
+      | None ->
+        Feedback.msg_debug (str "Exception raised while checking " ++ str part ++ str " of " ++ KerName.print kn);
+        raise e
+      | Some _ -> Implementation.declaration_failure part kn e
+    in
+    let constant_scope = function
+      | Declarations.Polymorphic auctx ->
+        Some { ls_n_orig = snd (UVars.AbstractContext.size auctx);
+               ls_memo = Univ.Universe.Map.empty;
+               ls_definitions = [||];
+               ls_exprs = [];
+               ls_constraints = Univ.UnivConstraints.empty;
+               ls_next = 0 }
+      | Declarations.Monomorphic -> None
+    in
+    let quoted_constant_universes const_universes =
+      match const_universes, read_local_scope () with
+      | Declarations.Polymorphic auctx, Some scope when scope.ls_next > 0 ->
+        (* Extend this declaration's abstract universe context with the
+           fresh bound levels introduced for its algebraic template
+           instances, and their lower-bound constraints. *)
+        let repr = UVars.AbstractContext.repr auctx in
+        let { UVars.quals; UVars.univs } =
+          UVars.AbstractContext.names auctx
+        in
+        let extra =
+          Array.init scope.ls_next
+            (fun k ->
+               Names.Name
+                 (Names.Id.of_string ("template_alg" ^ string_of_int k)))
+        in
+        let new_univs = Array.append univs extra in
+        let new_pcon =
+          Univ.UnivConstraints.fold
+            (fun cstr pcon -> PConstraints.add_univ cstr pcon)
+            scope.ls_constraints
+            (UVars.UContext.constraints repr)
+        in
+        let new_auctx =
+          UVars.AbstractContext.make
+            { UVars.quals; UVars.univs = new_univs } new_pcon
+        in
+        Q.mkPolymorphic_ctx
+          (Q.quote_abstract_univ_context (constrain new_auctx))
+      | Declarations.Polymorphic auctx, _ ->
+        Q.mkPolymorphic_ctx
+          (Q.quote_abstract_univ_context (constrain auctx))
+      | _ -> quote_universes_decl const_universes None
+    in
+    (* The check declaration of a constant [kn] that a signature states
+       ([Implementation.check_declaration]), added to the program after [kn]
+       and after each declaration that its type and body name. *)
+    let quote_check_declaration quote_term kn impl signature =
+      let check_kn = Implementation.check_name kn in
+      quote_declaration check_kn @@ fun () ->
+      let ty, body, relevance, check_universes =
+        Implementation.check_declaration kn impl signature
+      in
+      let state = !current_declaration_state in
+      current_declaration_state :=
+        { state with
+          ds_name = Pp.string_of_ppcmds (KerName.print check_kn);
+          ds_scope = constant_scope check_universes };
+      universes :=
+        Univ.Level.Set.union (Vars.universes_of_constr ty)
+          (Univ.Level.Set.union (Vars.universes_of_constr body) !universes);
+      let denv, dsigma = declaration_env () in
+      let qty, () =
+        try quote_term () denv dsigma ty with e -> quote_failure "type" check_kn e
+      in
+      let qbody, () =
+        try quote_term () denv dsigma body with e -> quote_failure "body" check_kn e
+      in
+      let uctx = quoted_constant_universes check_universes in
+      let decl =
+        Q.mk_constant_decl
+          (Q.mk_constant_body qty (Some qbody) uctx (Q.quote_relevance relevance))
+      in
+      constants := (Q.quote_kn check_kn, decl) :: !constants
     in
     let add quote_term quote_type trm acc =
       match trm with
@@ -1914,7 +2878,7 @@ struct
                 defaults
             end;
             let (kn,d,acc) =
-              try quote_type acc env sigma mi mib
+              try quote_type acc quoting_env sigma mi mib
               with e ->
                 Feedback.msg_debug (str"Exception raised while checking " ++ MutInd.print mi);
                 raise e
@@ -1927,18 +2891,19 @@ struct
           begin
             visited_terms := Names.KNset.add kn !visited_terms;
             let c = Names.Constant.make kn kn in
-            let cd = Environ.lookup_constant c env in
-            let scope =
-              match cd.const_universes with
-              | Declarations.Polymorphic auctx ->
-                Some { ls_n_orig = snd (UVars.AbstractContext.size auctx);
-                       ls_memo = Univ.Universe.Map.empty;
-                       ls_definitions = [||];
-                       ls_exprs = [];
-                       ls_constraints = Univ.UnivConstraints.empty;
-                       ls_next = 0 }
-              | Declarations.Monomorphic -> None
+            let cd, prepared =
+              match implementation with
+              | None -> Environ.lookup_constant c env, None
+              | Some ip ->
+                match KerName.Map.find_opt kn ip.ip_constants with
+                | Some pc ->
+                  (* Each declaration is quoted once: its prepared body is not
+                     kept past this point. *)
+                  ip.ip_constants <- KerName.Map.remove kn ip.ip_constants;
+                  pc.pc_decl, Some pc
+                | None -> Implementation.absent kn
             in
+            let scope = constant_scope cd.const_universes in
             let state = !current_declaration_state in
             current_declaration_state :=
               { state with
@@ -1958,16 +2923,19 @@ struct
                   None
               | Def cs -> Some cs
               | OpaqueDef lc ->
-                if bypass then
-                  let c, univs = Global.force_proof opaque_access lc in
-                  match univs with
-                  | Opaqueproof.PrivateMonomorphic () -> Some c
-                  | Opaqueproof.PrivatePolymorphic csts ->
-                    let () =
-                      if not (Univ.ContextSet.is_empty csts) then
-                        warn_ignoring_private_polymorphic_universes ()
-                    in Some c
-                else None
+                match prepared with
+                | Some pc -> pc.pc_body
+                | None ->
+                  if bypass then
+                    let c, univs = Global.force_proof opaque_access lc in
+                    match univs with
+                    | Opaqueproof.PrivateMonomorphic () -> Some c
+                    | Opaqueproof.PrivatePolymorphic csts ->
+                      let () =
+                        if not (Univ.ContextSet.is_empty csts) then
+                          warn_ignoring_private_polymorphic_universes ()
+                      in Some c
+                  else None
             in
             let tm, acc =
               match body with
@@ -1975,11 +2943,10 @@ struct
               | Some tm ->
                 let univs = Vars.universes_of_constr tm in
                 let () = universes := Univ.Level.Set.union univs !universes in
-                try let (tm, acc) = quote_term acc (Global.env ()) (Evd.from_env @@ Global.env ()) tm in
+                let denv, dsigma = declaration_env () in
+                try let (tm, acc) = quote_term acc denv dsigma tm in
                   (Some tm, acc)
-                with e ->
-                  Feedback.msg_debug (str"Exception raised while checking body of " ++ KerName.print kn);
-                  raise e
+                with e -> quote_failure "body" kn e
             in
             let ty, acc =
               (* The declaration's own type, as the kernel stores it: neither a
@@ -1997,46 +2964,12 @@ struct
               let ty = cd.const_type in
               let univs = Vars.universes_of_constr ty in
               let () = universes := Univ.Level.Set.union univs !universes in
-              (try quote_term acc (Global.env ()) (Evd.from_env @@ Global.env ()) ty
-                with e ->
-                  Feedback.msg_debug (str"Exception raised while checking type of " ++ KerName.print kn);
-                  raise e)
+              let denv, dsigma = declaration_env () in
+              (try quote_term acc denv dsigma ty
+                with e -> quote_failure "type" kn e)
             in
             let rel = Q.quote_relevance cd.const_relevance in
-            let uctx =
-              match cd.const_universes, read_local_scope () with
-              | Declarations.Polymorphic auctx, Some scope when scope.ls_next > 0 ->
-                (* Extend this declaration's abstract universe context with the
-                   fresh bound levels introduced for its algebraic template
-                   instances, and their lower-bound constraints. *)
-                let repr = UVars.AbstractContext.repr auctx in
-                let { UVars.quals; UVars.univs } =
-                  UVars.AbstractContext.names auctx
-                in
-                let extra =
-                  Array.init scope.ls_next
-                    (fun k ->
-                       Names.Name
-                         (Names.Id.of_string ("template_alg" ^ string_of_int k)))
-                in
-                let new_univs = Array.append univs extra in
-                let new_pcon =
-                  Univ.UnivConstraints.fold
-                    (fun cstr pcon -> PConstraints.add_univ cstr pcon)
-                    scope.ls_constraints
-                    (UVars.UContext.constraints repr)
-                in
-                let new_auctx =
-                  UVars.AbstractContext.make
-                    { UVars.quals; UVars.univs = new_univs } new_pcon
-                in
-                Q.mkPolymorphic_ctx
-                  (Q.quote_abstract_univ_context (constrain new_auctx))
-              | Declarations.Polymorphic auctx, _ ->
-                Q.mkPolymorphic_ctx
-                  (Q.quote_abstract_univ_context (constrain auctx))
-              | _ -> quote_universes_decl cd.const_universes None
-            in
+            let uctx = quoted_constant_universes cd.const_universes in
             let () =
               match read_local_scope () with
               | Some scope when scope.ls_next > 0 ->
@@ -2047,7 +2980,11 @@ struct
             in
             let cst_bdy = Q.mk_constant_body ty tm uctx rel in
             let decl = Q.mk_constant_decl cst_bdy in
-            constants := (Q.quote_kn kn, decl) :: !constants
+            constants := (Q.quote_kn kn, decl) :: !constants;
+            match prepared with
+            | Some { pc_signature = Some signature; _ } ->
+              quote_check_declaration quote_term kn cd signature
+            | Some { pc_signature = None; _ } | None -> ()
           end
     in
     let (quote_rem,quote_typ) =
@@ -2055,6 +2992,13 @@ struct
       let b = ref (fun _ _ _ -> assert false) in
       let (x,y) =
 	      quote_term_remember ?universe_context
+          ?rename_mind:(match implementation with
+              | Some ip when not (KerName.Map.is_empty ip.ip_renames) ->
+                Some (fun mind ->
+                    match KerName.Map.find_opt (MutInd.canonical mind) ip.ip_renames with
+                    | Some target -> target
+                    | None -> mind)
+              | Some _ | None -> None)
           ~remember_universe_levels:(fun levels ->
             universes := Univ.Level.Set.union levels !universes)
           (fun x () -> add !a !b (Const x) ())
@@ -2064,7 +3008,10 @@ struct
       b := y ;
       (x,y)
     in
-    let (tm, _) = quote_rem () env sigma trm in
+    let (tm, _) =
+      try quote_rem () quoting_env sigma trm
+      with Implementation.Declaration_failure message -> CErrors.user_err message
+    in
     let decls = List.fold_right (fun (kn, d) acc -> Q.add_global_decl kn d acc) !constants (Q.empty_global_declarations ()) in
     let univs =
       if with_universes then

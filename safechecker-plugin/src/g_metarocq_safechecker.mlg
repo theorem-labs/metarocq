@@ -26,8 +26,9 @@ let safecheck_env env evm poly =
     Environ.push_qualities ~rigid:true (qs, qcst) env
 
 (* SafeCheck's only call of the quoter.  Every command of this plugin that
-   quotes a program goes through it, and it has no [bypass] parameter, so no
-   caller can choose the opacity mode.
+   quotes a program goes through it, and it has no [bypass] or
+   [implementation_view] parameter, so no caller can choose the opacity mode
+   or the view.
 
    [~bypass:true] makes the quoter read the body of every opaque constant the
    term depends on, and fail with the quoter's error ("Cannot access opaque
@@ -36,13 +37,23 @@ let safecheck_env env evm poly =
    checks the statement and never the proof, and accepts a constant whose proof
    it was not given.  That is a wrong accept.
 
+   [~implementation_view:true] makes the quoter give each constant of a sealed
+   module with its implementation's body and type, after each functor
+   application, and a check declaration that shows that the implementation
+   meets the signature ([Quoter.Implementation]).  Without it the quoter gives
+   the signature's declaration, often with no body: SafeCheck then never
+   checks the implementation, and accepts the Rocq #22387 proof of [False]
+   (dispatch://BET-2429).  That is a wrong accept too.
+
    [check_bypass_pin.sh] (run by the [plugin] target of this directory's
    Makefile) fails the build if [quote_term_rec] is called anywhere else in
-   src/, or with anything other than [~bypass:true].  The test-suite's
-   [check_opaque_unreadable.sh] checks the behaviour: SafeCheck on a constant
-   whose opaque body is unreadable aborts with the quoter's error. *)
+   src/, or with anything other than [~bypass:true] and
+   [~implementation_view:true].  The test-suite's
+   [check_opaque_unreadable.sh] checks the opacity behaviour: SafeCheck on a
+   constant whose opaque body is unreadable aborts with the quoter's error;
+   [safechecker_implementation.v] checks the view. *)
 let quote_safecheck_program ~opaque_access env evm term =
-  Ast_quoter.quote_term_rec ~translate_template:true ~bypass:true ~opaque_access ~with_universes:true env evm term
+  Ast_quoter.quote_term_rec ~translate_template:true ~implementation_view:true ~bypass:true ~opaque_access ~with_universes:true env evm term
 
 (* The translation memo ([trans_memo.ml]) is emptied when the translation
    ends.  Every command that runs the checker or the translation also empties
@@ -303,6 +314,109 @@ let test_safecheck_aborts ~opaque_access env evm poly reason c =
         (str "SafeCheck aborted, but not for the expected reason."
          ++ fnl () ++ str "expected a message containing: " ++ str reason
          ++ fnl () ++ str "got: " ++ str message)
+
+(* The program that [MetaRocq SafeCheck] checks for [c], without checking it:
+   the exporter and the test commands below read it. *)
+let safecheck_quotation ~opaque_access env evm poly c =
+  let env = safecheck_env env evm poly in
+  quote_safecheck_program ~opaque_access env evm (EConstr.to_constr evm c)
+
+let kername_string kn = caml_string_of_bytestring (Kernames.string_of_kername kn)
+
+(* The [string_of_kername] of each constant of the program with no body, and
+   of each declaration of the program, in the program's order. *)
+let bodyless_constants ((genv, _) : Ast0.Env.program) =
+  List.filter_map (fun (kn, decl) ->
+      match decl with
+      | Ast0.Env.ConstantDecl { Ast0.Env.cst_body = None; _ } -> Some (kername_string kn)
+      | _ -> None)
+    genv.Ast0.Env.declarations
+
+let declared_names ((genv, _) : Ast0.Env.program) =
+  List.map (fun (kn, _) -> kername_string kn) genv.Ast0.Env.declarations
+
+(* [MetaRocq SafeCheck Bodyless c]: the constants with no body of the program
+   that SafeCheck checks for [c], printed as Rocq prints the value of an
+   [Eval] of a [list ident] ([     = [...]%list] then [     : list ident]),
+   the form that grading-tools' [axioms.closure_reading] reads.  It runs no
+   checker.  A quotation that fails raises its error, so the command fails
+   and prints no list. *)
+let print_bodyless ~opaque_access env evm poly c =
+  let names = bodyless_constants (safecheck_quotation ~opaque_access env evm poly c) in
+  Feedback.msg_notice
+    (str "     = ["
+     ++ prlist_with_sep (fun () -> str "; ") (fun name -> str "\"" ++ str name ++ str "\"%bs") names
+     ++ str "]%list" ++ fnl () ++ str "     : list ident")
+
+(* The names of a comma-separated list; the empty string is the empty list. *)
+let split_names names =
+  List.filter (fun name -> not (String.equal name ""))
+    (List.map String.trim (String.split_on_char ',' names))
+
+let mem_name name names = List.exists (String.equal name) names
+
+let pr_names names = str "[" ++ prlist_with_sep (fun () -> str ", ") str names ++ str "]"
+
+(* [MetaRocq Test SafeCheck Bodyless "<names>" c]: the program's constants
+   with no body are exactly [names]. *)
+let test_bodyless ~opaque_access env evm poly expected c =
+  let actual = bodyless_constants (safecheck_quotation ~opaque_access env evm poly c) in
+  let expected = split_names expected in
+  let missing = List.filter (fun name -> not (mem_name name actual)) expected in
+  let unexpected = List.filter (fun name -> not (mem_name name expected)) actual in
+  if CList.is_empty missing && CList.is_empty unexpected then
+    Feedback.msg_info (str "Bodyless test passed: " ++ pr_names actual ++ str ".")
+  else
+    CErrors.user_err
+      (str "The program's constants with no body are not the expected ones."
+       ++ fnl () ++ str "expected but with a body or absent: " ++ pr_names missing
+       ++ fnl () ++ str "with no body but not expected: " ++ pr_names unexpected)
+
+(* [MetaRocq Test SafeCheck Declares "<present>" "<absent>" c]: the program
+   declares each name of [present] and none of [absent]. *)
+let test_declares ~opaque_access env evm poly present absent c =
+  let declared = declared_names (safecheck_quotation ~opaque_access env evm poly c) in
+  let missing = List.filter (fun name -> not (mem_name name declared)) (split_names present) in
+  let forbidden = List.filter (fun name -> mem_name name declared) (split_names absent) in
+  if CList.is_empty missing && CList.is_empty forbidden then
+    Feedback.msg_info (str "Declares test passed.")
+  else
+    CErrors.user_err
+      (str "The program's declarations are not the expected ones."
+       ++ fnl () ++ str "required but not declared: " ++ pr_names missing
+       ++ fnl () ++ str "declared but forbidden: " ++ pr_names forbidden)
+
+(* [MetaRocq Test Quoter Implementation Error "<module>" c]: the reader of the
+   implementation of [module] finds no field, once, then SafeCheck's quotation
+   of [c] runs.  It passes when the quotation fails with the quoter's row-14
+   error (the implementation does not give a field that the signature states)
+   or its row-E14 error (a declaration in neither the environment nor an
+   implementation), naming a field of [module]. *)
+let test_implementation_error ~opaque_access env evm poly module_name c =
+  Quoter.Implementation.reader_failure := Some module_name;
+  let failure =
+    Fun.protect ~finally:(fun () -> Quoter.Implementation.reader_failure := None)
+      (fun () ->
+         match safecheck_quotation ~opaque_access env evm poly c with
+         | _ -> None
+         | exception e when CErrors.noncritical e -> Some (Pp.string_of_ppcmds (CErrors.print e)))
+  in
+  let names_field prefix message =
+    string_contains ~where:message ~what:(prefix ^ module_name ^ ".")
+  in
+  match failure with
+  | None ->
+    CErrors.user_err
+      (str "The quotation succeeded; expected the quoter's implementation error naming a field of "
+       ++ str module_name ++ str ".")
+  | Some message
+    when names_field Quoter.Implementation.unreadable_prefix message
+      || names_field Quoter.Implementation.absent_prefix message ->
+    Feedback.msg_info (str "Quoter implementation error test passed: " ++ str message)
+  | Some message ->
+    CErrors.user_err
+      (str "The quotation failed, but not with the quoter's implementation error naming a field of "
+       ++ str module_name ++ str ":" ++ fnl () ++ str message)
 
 (* A polymorphic declaration whose body is
    [fun (X : Type@{max(Set+1, u)}) => (X : Type@{u})], with a real kernel
@@ -597,6 +711,39 @@ VERNAC COMMAND EXTEND MetaRocqSafeCheck CLASSIFIED AS QUERY STATE opaque_access
     let evm = Evd.from_env env in
     let c = Constrintern.interp_constr env evm c in
     check env evm poly c
+  }
+END
+
+VERNAC COMMAND EXTEND MetaRocqSafeCheckBodyless CLASSIFIED AS QUERY STATE opaque_access
+| #[ poly = polymorphic ] [ "MetaRocq" "SafeCheck" "Bodyless" constr(c) ] -> {
+    let env = Global.env () in
+    let evm = Evd.from_env env in
+    let c, _ = Constrintern.interp_constr env evm c in
+    print_bodyless env evm poly c
+  }
+END
+
+VERNAC COMMAND EXTEND MetaRocqTestSafeCheckProgram CLASSIFIED AS QUERY STATE opaque_access
+| #[ poly = polymorphic ] [ "MetaRocq" "Test" "SafeCheck" "Bodyless" string(names) constr(c) ] -> {
+    let env = Global.env () in
+    let evm = Evd.from_env env in
+    let c, _ = Constrintern.interp_constr env evm c in
+    test_bodyless env evm poly names c
+  }
+| #[ poly = polymorphic ] [ "MetaRocq" "Test" "SafeCheck" "Declares" string(present) string(absent) constr(c) ] -> {
+    let env = Global.env () in
+    let evm = Evd.from_env env in
+    let c, _ = Constrintern.interp_constr env evm c in
+    test_declares env evm poly present absent c
+  }
+END
+
+VERNAC COMMAND EXTEND MetaRocqTestQuoterImplementationError CLASSIFIED AS QUERY STATE opaque_access
+| #[ poly = polymorphic ] [ "MetaRocq" "Test" "Quoter" "Implementation" "Error" string(module_name) constr(c) ] -> {
+    let env = Global.env () in
+    let evm = Evd.from_env env in
+    let c, _ = Constrintern.interp_constr env evm c in
+    test_implementation_error env evm poly module_name c
   }
 END
 
