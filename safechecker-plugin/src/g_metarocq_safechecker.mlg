@@ -361,83 +361,12 @@ let write_program_file ~opaque_access env evm poly path c =
       (try Sys.remove path with Sys_error _ -> ());
       failed message
 
-(* The names of a comma-separated list; the empty string is the empty list. *)
-let split_names names =
-  List.filter (fun name -> not (String.equal name ""))
-    (List.map String.trim (String.split_on_char ',' names))
-
-let pr_names names = str "[" ++ prlist_with_sep (fun () -> str ", ") str names ++ str "]"
-
-(* [MetaRocq Test SafeCheck Program c]: the program file that
-   [MetaRocq SafeCheck Program] writes for [c], built in memory by the same
-   writer, lists as [nobody] exactly [bodyless_constants]' names in their
-   order, and none of its names holds an [@] or comes twice. *)
-let test_program ~opaque_access env evm poly c =
-  let prog = safecheck_quotation ~opaque_access env evm poly c in
-  let buffer = Buffer.create 4096 in
-  Program_record.write_program (Buffer.add_string buffer) prog;
-  let fields = List.map (String.split_on_char '\t') (String.split_on_char '\n' (Buffer.contents buffer)) in
-  let root = List.concat_map (function "root" :: name :: _ :: _ -> [name] | _ -> []) fields in
-  let decls = List.concat_map (function ["decl"; _; name; flag; _] -> [name, flag] | _ -> []) fields in
-  let names = root @ List.map fst decls in
-  let nobody = List.filter_map (fun (name, flag) -> if String.equal flag "nobody" then Some name else None) decls in
-  let bodyless = Program_record.bodyless_constants prog in
-  let with_at = List.filter (fun name -> String.contains name '@') names in
-  let _, twice =
-    List.fold_left
-      (fun (seen, twice) name ->
-         if CString.Set.mem name seen then seen, CString.Set.add name twice
-         else CString.Set.add name seen, twice)
-      (CString.Set.empty, CString.Set.empty) (List.map fst decls)
-  in
-  let twice = CString.Set.elements twice in
-  if CList.equal String.equal nobody bodyless && CList.is_empty with_at && CList.is_empty twice then
-    Feedback.msg_info (str "Program test passed: " ++ Pp.int (List.length decls) ++ str " declarations, nobody "
-                       ++ pr_names nobody ++ str ".")
-  else
-    CErrors.user_err
-      (str "The program file is not the expected one."
-       ++ fnl () ++ str "nobody in the file: " ++ pr_names nobody
-       ++ fnl () ++ str "bodyless_constants: " ++ pr_names bodyless
-       ++ fnl () ++ str "names with an @: " ++ pr_names with_at
-       ++ fnl () ++ str "names written twice: " ++ pr_names twice)
-
-(* [MetaRocq Test SafeCheck Bodyless "<names>" c]: the program's constants
-   with no body are exactly [names]. *)
-let test_bodyless ~opaque_access env evm poly expected c =
-  let actual = Program_record.bodyless_constants (safecheck_quotation ~opaque_access env evm poly c) in
-  let expected = split_names expected in
-  let missing = CList.subtract String.equal expected actual in
-  let unexpected = CList.subtract String.equal actual expected in
-  if CList.is_empty missing && CList.is_empty unexpected then
-    Feedback.msg_info (str "Bodyless test passed: " ++ pr_names actual ++ str ".")
-  else
-    CErrors.user_err
-      (str "The program's constants with no body are not the expected ones."
-       ++ fnl () ++ str "expected but with a body or absent: " ++ pr_names missing
-       ++ fnl () ++ str "with no body but not expected: " ++ pr_names unexpected)
-
-(* [MetaRocq Test SafeCheck Declares "<present>" "<absent>" c]: the program
-   declares each name of [present] and none of [absent]. *)
-let test_declares ~opaque_access env evm poly present absent c =
-  let declared = Program_record.declared_names (safecheck_quotation ~opaque_access env evm poly c) in
-  let missing = CList.subtract String.equal (split_names present) declared in
-  let forbidden = CList.intersect String.equal (split_names absent) declared in
-  if CList.is_empty missing && CList.is_empty forbidden then
-    Feedback.msg_info (str "Declares test passed.")
-  else
-    CErrors.user_err
-      (str "The program's declarations are not the expected ones."
-       ++ fnl () ++ str "required but not declared: " ++ pr_names missing
-       ++ fnl () ++ str "declared but forbidden: " ++ pr_names forbidden)
-
-(* [MetaRocq Test SafeCheck Renamings c]: what the implementation view's
-   preparation decides for row 17 on the program of [c]
-   ([Quoter.View.trace]): the block that each reference carrying a user name
-   stands for, each region's renamings, each copy, and each declaration of a
-   region that reaches a copy.  Where the quotation stops, its error comes
-   after them; the command itself succeeds. *)
-let test_renamings ~opaque_access env evm poly c =
+(* [MetaRocq Test SafeCheck Renamings "<lines>" c]: assert each expected
+   [|]-separated line of the implementation view's trace.  The current
+   library prefix is stripped from the printed names, including copy suffixes,
+   so the same assertions apply in a compiled file and in [rocq repl].
+   A stopped quotation's error is included in the trace. *)
+let test_renamings ~opaque_access env evm poly expected c =
   let lines = ref [] in
   let stop =
     Fun.protect ~finally:(fun () -> Quoter.View.trace := None) (fun () ->
@@ -446,8 +375,8 @@ let test_renamings ~opaque_access env evm poly c =
       | _ -> []
       | exception e when CErrors.noncritical e -> [str "the quotation stops: " ++ CErrors.print e])
   in
-  Feedback.msg_info
-    (str "Renamings:" ++ fnl () ++ prlist_with_sep fnl (fun line -> line) (List.rev_append !lines stop))
+  Program_record.test_renamings (Names.DirPath.to_string (Lib.library_dp ()) ^ ".") expected
+    (List.rev_append !lines stop)
 
 (* A quoted universe level and a quoted universe constraint, as text. *)
 let pr_quoted_level = function
@@ -855,25 +784,25 @@ VERNAC COMMAND EXTEND MetaRocqTestSafeCheckProgram CLASSIFIED AS QUERY STATE opa
     let env = Global.env () in
     let evm = Evd.from_env env in
     let c, _ = Constrintern.interp_constr env evm c in
-    test_program env evm poly c
+    fun ~opaque_access -> Program_record.test_program (safecheck_quotation ~opaque_access env evm poly c)
   }
 | #[ poly = polymorphic ] [ "MetaRocq" "Test" "SafeCheck" "Bodyless" string(names) constr(c) ] -> {
     let env = Global.env () in
     let evm = Evd.from_env env in
     let c, _ = Constrintern.interp_constr env evm c in
-    test_bodyless env evm poly names c
+    fun ~opaque_access -> Program_record.test_bodyless (safecheck_quotation ~opaque_access env evm poly c) names
   }
 | #[ poly = polymorphic ] [ "MetaRocq" "Test" "SafeCheck" "Declares" string(present) string(absent) constr(c) ] -> {
     let env = Global.env () in
     let evm = Evd.from_env env in
     let c, _ = Constrintern.interp_constr env evm c in
-    test_declares env evm poly present absent c
+    fun ~opaque_access -> Program_record.test_declares (safecheck_quotation ~opaque_access env evm poly c) present absent
   }
-| #[ poly = polymorphic ] [ "MetaRocq" "Test" "SafeCheck" "Renamings" constr(c) ] -> {
+| #[ poly = polymorphic ] [ "MetaRocq" "Test" "SafeCheck" "Renamings" string(expected) constr(c) ] -> {
     let env = Global.env () in
     let evm = Evd.from_env env in
     let c, _ = Constrintern.interp_constr env evm c in
-    test_renamings env evm poly c
+    test_renamings env evm poly expected c
   }
 | #[ poly = polymorphic ] [ "MetaRocq" "Test" "SafeCheck" "Universe" "Equal" string(u) string(v) constr(c) ] -> {
     let env = Global.env () in

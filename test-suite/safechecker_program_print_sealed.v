@@ -13,6 +13,7 @@
 From MetaRocq.Template Require Import Loader.
 From MetaRocq.SafeCheckerPlugin Require Import Loader.
 
+(* rowShapes: row17-program-print *)
 Module Row17ProgramPrint.
   Module Type T.
     Inductive t := c.

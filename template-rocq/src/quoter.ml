@@ -263,7 +263,7 @@ let universes_of_mib mib =
     inductive that a signature states stays the signature's, the global
     environment's.  [resolve_constant] and [resolve_inductive] hold the rule,
     and [renamed_inductive] and [resolver_renamings] its row 17 (the rule
-    table of dispatch://BET-2429's spec: rows 1-23 and E1-E24).  A row-17
+    table of dispatch://BET-2429's spec: rows 1-26 and E1-E24).  A row-17
     renaming of an implementation inductive [N.t] to the signature's [M.t]
     holds inside [M]'s implementation only: a declaration that names [N.t] and
     that [M]'s implementation reaches is given there as a renamed copy, under
@@ -451,6 +451,18 @@ struct
     | Unreadable | Not_found | Assert_failure _ -> raise Unreadable
     | e when CErrors.noncritical e -> raise Unreadable
 
+  (* Whether [mb] applies a functor satisfying [sealed_head].  An alias
+     [Module M := N] is not an application. *)
+  let applies_functor sealed_head mb =
+    let rec application = function
+      | MENoFunctor (MEapply _) -> true
+      | MENoFunctor (MEident _ | MEwith _) -> false
+      | MEMoreFunctor e -> application e
+    in
+    match mod_expr mb with
+    | Algebraic e -> application e && sealed_head (head_of_expression e)
+    | Abstract | Struct _ | FullStruct -> false
+
   (* Whether [mp] is sealed or below a sealed module: it or a module above it
      has a signature ([own_sealed]), or it is the result of applying a sealed
      functor ([applies_sealed_functor]).  An open module (the current one or
@@ -477,22 +489,14 @@ struct
      (or a functor so defined, [Module G (X : S) := F X]): its fields are
      named in [M] by the functor's signature.  An alias, [Module M := N], is
      not: its fields are [N]'s, under [N]'s canonical names, and a reference
-     through it names [N]'s blocks.  [region_of_target] and [stated_block]
-     use the same test. *)
-  and applies_sealed_functor st mb =
-    let rec application = function
-      | MENoFunctor (MEapply _) -> true
-      | MENoFunctor (MEident _ | MEwith _) -> false
-      | MEMoreFunctor e -> application e
-    in
-    match mod_expr mb with
-    | Algebraic e -> application e && sealed_or_alias st (head_of_expression e)
-    | Abstract | Struct _ | FullStruct -> false
+     through it names [N]'s blocks.  Sealing points use the narrower
+     [functor_has_signature] head test; reading retains this broad one. *)
+  and applies_sealed_functor st mb = applies_functor (sealed_or_alias st) mb
 
   (* Whether [mp] is sealed ([sealed_of]), or defined by a module expression
-     whose head is ([Module G := F], [Module H (X : S) := F],
-     [Module N := S]): applying [G] or [H] applies the sealed functor [F], and
-     the fields of an alias of a sealed module [S] are [S]'s. *)
+     whose head is sealed or such an alias ([Module G := F],
+     [Module H (X : S) := F], [Module N := S]).  Reading implementations needs
+     this broad test, including modules sealed only by an ancestor. *)
   and sealed_or_alias st mp =
     sealed_of st mp
     || match mp with
@@ -893,15 +897,27 @@ struct
     | Some false -> Some Univ.Level.Set.empty
     | Some true -> Some (Univ.Level.Set.union (block_levels source) (block_levels target_mib))
 
-  (* The nearest module around [mp], itself included, that is a sealing
-     point: sealed by a signature of its own ([own_sealed]) or the result of
-     applying a sealed functor ([applies_sealed_functor]).  Every term outside
-     it reads what lies below it through its signature. *)
+  (* A sealing point's functor head must have its own signature, or apply or
+     alias a functor that does.  Merely lying below a sealed module makes a
+     functor's implementation need reading ([sealed_of]), but does not seal
+     an application made inside that same module. *)
+  let rec functor_has_signature st mp =
+    let mb = module_in_impl st mp in
+    own_sealed mb
+    || match mod_expr mb with
+       | Algebraic e -> functor_has_signature st (head_of_expression e)
+       | Abstract | Struct _ | FullStruct -> false
+
+  (* The nearest sealing point around [mp], itself included.  A strengthened
+     submodule retains its declared type but its resolver maps its path to
+     the original module: [Include N] makes [P.Sub] an alias of [N.Sub], not
+     a new sealing point.  Reading still uses [sealed_of]. *)
   let sealing_point st mp =
     let is_sealing_point mp =
       try
         let mb = module_in_impl st mp in
-        own_sealed mb || applies_sealed_functor st mb
+        ModPath.equal (Mod_subst.mp_of_delta (mod_delta mb) mp) mp
+        && (own_sealed mb || applies_functor (functor_has_signature st) mb)
       with e when CErrors.noncritical e -> false
     in
     let rec nearest mp =
@@ -1101,11 +1117,11 @@ end
     regions and makes the renamed copies. *)
 module View =
 struct
-  (* Test hook of [MetaRocq Test SafeCheck Renamings]: when set, the
-     preparation reports each decision of row 17, one line each, in order:
-     the block that each reference carrying a user name stands for, each
-     region's renamings, each copy, and each declaration of a region that
-     reaches a copy. *)
+  (* Test hook of [MetaRocq Test SafeCheck Renamings]: one report per
+     reference decision, per target added to a region, and per copy made.
+     For multi-target sources it also reports the declarations reaching a
+     copy, their owners and deepest targets, and each first-owner veto that
+     passes.  The test command asserts expected normalized lines. *)
   let trace : (Pp.t -> unit) option ref = ref None
 
   let report line = match !trace with Some f -> f (line ()) | None -> ()
@@ -1193,6 +1209,9 @@ struct
      renamed as [walk] decides, before the renamings by region. *)
   type walked = {
     wk_program : program;
+    wk_constant_order : KerName.t list;
+    (* The walk's processing order: a copy's first requester must be decided
+       in that same order, not by the ordering of kernel names in a map. *)
     wk_hidden_blocks : mutual_inductive_body KerName.Map.t;
     wk_regions : MutInd.t list KerName.Map.t ModPath.Map.t;
     (* region -> canonical name of [N.t] -> each target, in the order the
@@ -1240,10 +1259,9 @@ struct
     let st = Implementation.make_state env in
     let quoting_env = ref env in
     let constants = ref KerName.Map.empty in
+    let constant_order = ref [] in
     let hidden_blocks = ref KerName.Map.empty in
     let regions = ref ModPath.Map.empty in
-    (* target's canonical name -> the sources renamed to it *)
-    let recorded = ref KerName.Map.empty in
     let seen_constants = ref KerName.Set.empty in
     let seen_minds = ref KerName.Set.empty in
     let pending = ref [] in
@@ -1261,9 +1279,16 @@ struct
       end
     in
     let known kn target =
-      match KerName.Map.find_opt (MutInd.canonical target) !recorded with
-      | Some sources -> KerName.Set.mem kn sources
+      let region = Implementation.region_of_target st target in
+      match ModPath.Map.find_opt region !regions with
       | None -> false
+      | Some renames ->
+        match KerName.Map.find_opt kn renames with
+        | None -> false
+        | Some targets ->
+          List.exists
+            (fun t -> KerName.equal (MutInd.canonical t) (MutInd.canonical target))
+            targets
     in
     (* Row 17: the renaming of [kn] to [target] in its region, after the
        region's earlier targets for [kn] (row 26).  A renaming that
@@ -1276,16 +1301,13 @@ struct
        (dispatch://BET-2429/comment/6956bf3a-c31f-4340-95b0-330eb7e35015). *)
     let record_rename kn target block_levels =
       if not (known kn target) then begin
-        let target_kn = MutInd.canonical target in
-        recorded :=
-          KerName.Map.add target_kn
-            (KerName.Set.add kn
-               (Option.default KerName.Set.empty (KerName.Map.find_opt target_kn !recorded)))
-            !recorded;
         let region = Implementation.region_of_target st target in
         let renames = Option.default KerName.Map.empty (ModPath.Map.find_opt region !regions) in
         let targets = Option.default [] (KerName.Map.find_opt kn renames) in
         regions := ModPath.Map.add region (KerName.Map.add kn (targets @ [target]) renames) !regions;
+        report (fun () ->
+            Pp.(str "region " ++ ModPath.print region ++ str " renames "
+                ++ KerName.print kn ++ str " to " ++ KerName.print (MutInd.canonical target)));
         levels := Univ.Level.Set.union block_levels !levels
       end;
       note_block (MutInd.canonical target)
@@ -1333,6 +1355,7 @@ struct
       decl, body
     in
     let process_constant kn =
+      constant_order := kn :: !constant_order;
       let resolution = Implementation.resolve_constant st kn in
       let cb, signature =
         match resolution with
@@ -1384,27 +1407,25 @@ struct
     in
     saturate ();
     { wk_program = { env = !quoting_env; root; constants = !constants; levels = !levels };
+      wk_constant_order = List.rev !constant_order;
       wk_hidden_blocks = !hidden_blocks; wk_regions = !regions }
 
-  (* The blocks of a region's renamings that have two or more targets
-     (row 26). *)
-  let multi_targets renames =
-    KerName.Map.filter (fun _ targets -> match targets with _ :: _ :: _ -> true | _ -> false) renames
+  let two_targets renames source =
+    match KerName.Map.find_opt source renames with
+    | Some (_ :: _ :: _) -> true
+    | Some _ | None -> false
 
-  (* [f] called on the canonical name of each block ([mind]) and constant
-     ([const]) that [terms] name, each shared subterm visited once. *)
+  let has_two_targets renames = KerName.Map.exists (fun source _ -> two_targets renames source) renames
+
+  (* The visitor uses exactly the reference kinds that rewriting uses, and
+     returns each term unchanged.  Each shared subterm is visited once. *)
   let iter_names ~mind ~const terms =
-    let visit =
-      memoize_constr (fun self t ->
-          (match Constr.kind t with
-           | Constr.Const (c, _) -> const (Constant.canonical c)
-           | Constr.Ind ((m, _), _) | Constr.Construct (((m, _), _), _) -> mind (MutInd.canonical m)
-           | Constr.Case (ci, _, _, _, _, _, _) -> mind (MutInd.canonical (fst ci.Constr.ci_ind))
-           | Constr.Proj (p, _, _) -> mind (MutInd.canonical (fst (Projection.inductive p)))
-           | _ -> ());
-          Constr.iter self t)
+    let visit = memoize_constr
+        (Implementation.rewrite_names
+           ~mind:(fun m -> mind (MutInd.canonical m); m)
+           ~const:(fun c -> const (Constant.canonical c); c))
     in
-    List.iter visit terms
+    List.iter (fun t -> ignore (visit t)) terms
 
   let constant_terms pc = pc.pc_decl.const_type :: Option.List.cons pc.pc_body []
 
@@ -1413,22 +1434,142 @@ struct
     ignore (map_mind_terms (fun t -> terms := t :: !terms; t) mib);
     !terms
 
-  (* The target among [targets] whose module is the nearest around [mp]. *)
-  let own_target mp targets =
-    let module_of t = KerName.modpath (MutInd.canonical t) in
-    List.fold_left
-      (fun nearest t ->
-         if not (ModPath.subpath (module_of t) mp) then nearest
-         else match nearest with
-           | Some n when ModPath.subpath (module_of t) (module_of n) -> nearest
-           | Some _ | None -> Some t)
-      None targets
+  type deepest_target = No_target | Unique of KerName.t | Tie of KerName.t * KerName.t
 
-  let refuse_copy_reuse kn made_for used_for =
+  (* Enclosing module paths form a chain.  Different targets in the same
+     deepest module tie; a target in a stricter submodule supersedes a tie. *)
+  let deepest_target owner targets =
+    let selected = function No_target -> None | Unique t | Tie (t, _) -> Some t in
+    List.fold_left
+      (fun deepest target ->
+         let target = MutInd.canonical target in
+         let mp = KerName.modpath target in
+         if not (ModPath.subpath mp owner) then deepest
+         else match selected deepest with
+           | None -> Unique target
+           | Some old when ModPath.equal mp (KerName.modpath old) ->
+             if KerName.equal target old then deepest else Tie (old, target)
+           | Some old when ModPath.subpath (KerName.modpath old) mp -> Unique target
+           | Some _ -> deepest)
+      No_target targets
+
+  let pr_deepest = function
+    | No_target -> Pp.str "none"
+    | Unique target -> KerName.print target
+    | Tie (a, b) -> Pp.(str "tie between " ++ KerName.print a ++ str " and " ++ KerName.print b)
+
+  let agrees proposed = function
+    | Unique target -> KerName.equal proposed target
+    | No_target | Tie _ -> false
+
+  let refuse_rewrite kn owner source proposed deepest =
+    CErrors.user_err
+      Pp.(str "SafeCheck's quoter would rewrite " ++ KerName.print kn
+          ++ str " (owner " ++ ModPath.print owner ++ str ") from " ++ KerName.print source
+          ++ str " to " ++ KerName.print proposed ++ str "; deepest enclosing target: "
+          ++ pr_deepest deepest ++ str ".")
+
+  let refuse_copy_reuse kn owner source recorded deepest =
     CErrors.user_err
       Pp.(str "SafeCheck's quoter would reuse the copy of " ++ KerName.print kn
-          ++ str " made for " ++ KerName.print (MutInd.canonical made_for)
-          ++ str " for " ++ KerName.print (MutInd.canonical used_for) ++ str ".")
+          ++ str " made for " ++ KerName.print recorded ++ str " for "
+          ++ pr_deepest deepest ++ str ". Owner: " ++ ModPath.print owner
+          ++ str "; source: " ++ KerName.print source ++ str ".")
+
+  (* One veto for both in-place proposals and copies: never choose a different
+     target to repair a proposal.  No enclosing target and a same-depth tie
+     both refuse.  A copy's owners are its requesting region declarations:
+     the outside original's module does not determine which sealed view is
+     requested.  The first owner must pass this veto; later owners must
+     agree with the copy's recorded provenance, even after its text no longer
+     names the source. *)
+  let check_proposal kn owner source proposed targets =
+    let deepest = deepest_target owner targets in
+    if not (agrees proposed deepest) then refuse_rewrite kn owner source proposed deepest;
+    deepest
+
+  let check_in_place kn renames terms =
+    if has_two_targets renames then
+      iter_names terms ~const:(fun _ -> ())
+        ~mind:(fun source ->
+            match KerName.Map.find_opt source renames with
+            | Some (proposed :: _ :: _ as targets) ->
+              ignore (check_proposal kn (KerName.modpath kn) source (MutInd.canonical proposed) targets)
+            | Some _ | None -> ())
+
+  (* Provenance records original source -> actual targets, not the rewritten
+     text.  Sets preserve conflicting dependencies instead of dropping one. *)
+  type provenance = KerName.Set.t KerName.Map.t
+
+  let merge_provenance a b =
+    KerName.Map.union (fun _ x y -> Some (KerName.Set.union x y)) a b
+
+  type made_copy = {
+    copy_region : ModPath.t;
+    copy_original : KerName.t;
+    copy_provenance : provenance;
+  }
+
+  let blocks_involved origins renames before after inherited =
+    let involved = ref inherited in
+    iter_names before ~const:(fun _ -> ())
+      ~mind:(fun source ->
+          match KerName.Map.find_opt source renames with
+          | Some (target :: _ :: _) ->
+            let targets = Option.default KerName.Set.empty (KerName.Map.find_opt source !involved) in
+            involved := KerName.Map.add source (KerName.Set.add (MutInd.canonical target) targets) !involved
+          | Some _ | None -> ());
+    iter_names after ~mind:(fun _ -> ())
+      ~const:(fun c ->
+          match KerName.Map.find_opt c origins with
+          | Some p -> involved := merge_provenance !involved p
+          | None -> ());
+    !involved
+
+  let check_copy_reuse ~region_of made requesters =
+    let used = ref KerName.Map.empty in
+    List.iter
+      (fun (requester, terms) ->
+         match region_of (KerName.modpath requester) with
+         | None -> ()
+         | Some (region, renames) when has_two_targets renames ->
+           let reached = ref KerName.Set.empty in
+           iter_names terms ~mind:(fun _ -> ())
+             ~const:(fun c ->
+                 match KerName.Map.find_opt c made with
+                 | Some copy when ModPath.equal copy.copy_region region ->
+                   reached := KerName.Set.add c !reached
+                 | Some _ | None -> ());
+           KerName.Set.iter
+             (fun name ->
+                let copy = KerName.Map.find name made in
+                let owner = KerName.modpath requester in
+                report (fun () -> Pp.(KerName.print requester ++ str " reaches " ++ KerName.print name));
+                KerName.Map.iter
+                  (fun source proposals ->
+                     match KerName.Map.find_opt source renames with
+                     | Some (_ :: _ :: _ as targets) ->
+                       let deepest = deepest_target owner targets in
+                       KerName.Set.iter
+                         (fun proposed ->
+                            report (fun () ->
+                                Pp.(str "owner " ++ ModPath.print owner ++ str " for "
+                                    ++ KerName.print source ++ str " in " ++ KerName.print name
+                                    ++ str "; deepest target: " ++ pr_deepest deepest));
+                            if KerName.Map.mem name !used then begin
+                              if not (agrees proposed deepest) then
+                                refuse_copy_reuse copy.copy_original owner source proposed deepest
+                            end else begin
+                              ignore (check_proposal copy.copy_original owner source proposed targets);
+                              report (fun () -> Pp.(str "copy veto passed for owner " ++ ModPath.print owner))
+                            end)
+                         proposals
+                     | Some _ | None -> ())
+                  copy.copy_provenance;
+                used := KerName.Map.add name () !used)
+             !reached
+         | Some _ -> ())
+      requesters
 
   (* The second phase: row 17's renamings by region, for the references that
      name [N.t] by its own path (the walk has already given each reference
@@ -1477,15 +1618,16 @@ struct
        no implementation to read, so [G]'s fields are constants with no
        body, as with [Declare Module];
      - a region renames every reference by [N.t]'s own path in its
-       constants, to one target (row 25): inside [Module P : PT] whose
-       submodule [Inner] includes [N], a constant of [P] whose signature
-       names [N.t] by its own path ([Parameter g : N.t -> nat]) gets
-       [P.Inner.t] in its type, which its check declaration refuses;
-     - a region renames each block to its first target (row 26): where two
-       submodules of one region each include [N], the region's copy of a
-       constant outside it that names [N.t] is made for the first target,
-       and the quoter stops where that copy reaches a declaration of the
-       other submodule ([refuse_copy_reuse]);
+       constants, to one target (row 25): [P], or a submodule of [P],
+       includes [N], and [P]'s signature names [N.t] by its own path
+       ([Parameter g : N.t -> nat]).  [P.g]'s implementation type gets the
+       region's target, and its check declaration refuses;
+     - a region still proposes each block's first target (row 26).  Before
+       an in-place rewrite, the proposal must be the unique deepest target
+       enclosing the declaration's owner.  Copies are owned by their region
+       requesters: the first must pass that same veto and fixes provenance;
+       a later requester with another deepest target, none or a tie is
+       refused by [check_copy_reuse], even after the source name disappeared;
      - an implementation that reaches a declaration that SafeCheck refuses
        on its own is refused (row 24): the implementation of Stdlib's sealed
        [Rdefinitions.RbaseSymbolsImpl] reaches
@@ -1496,17 +1638,6 @@ struct
     if ModPath.Map.is_empty wk.wk_regions then wk.wk_program
     else begin
       let quoting_env = ref wk.wk_program.env in
-      ModPath.Map.iter
-        (fun region renames ->
-           KerName.Map.iter
-             (fun source targets ->
-                report (fun () ->
-                    Pp.(str "region " ++ ModPath.print region ++ str " renames "
-                        ++ KerName.print source ++ str " to "
-                        ++ prlist_with_sep (fun () -> str ", ")
-                          (fun t -> KerName.print (MutInd.canonical t)) targets)))
-             renames)
-        wk.wk_regions;
       (* The innermost region around [mp], with the renamings of every region
          around it, the innermost winning, except an outer renaming of a block
          that lies in that innermost region. *)
@@ -1539,9 +1670,9 @@ struct
       let finals = ref KerName.Map.empty in
       let computing = ref KerName.Set.empty in
       let rewriters = ref ModPath.Map.empty in
-      (* Each copy: its region, its original, and the blocks with two or more
-         targets in that region that its making renamed ([involved]). *)
       let made = ref KerName.Map.empty in
+      let origins = ref KerName.Map.empty in
+      let track_origins = ModPath.Map.exists (fun _ renames -> has_two_targets renames) wk.wk_regions in
       let rec final kn =
         match KerName.Map.find_opt kn !finals with
         | Some pc -> pc
@@ -1552,6 +1683,8 @@ struct
           | Some _ when KerName.Set.mem kn !computing -> pc
           | Some region ->
             computing := KerName.Set.add kn !computing;
+            check_in_place kn (snd region) (constant_terms pc);
+            let before = pc in
             (* The signature keeps its own terms: it states [M.t]. *)
             let rewrite = rewriter region in
             let decl = map_constant_terms rewrite pc.pc_decl in
@@ -1565,6 +1698,7 @@ struct
             in
             computing := KerName.Set.remove kn !computing;
             finals := KerName.Map.add kn pc !finals;
+            remember_origins kn (snd region) before pc KerName.Map.empty;
             pc
       and rewriter ((region, renames) as key) =
         match ModPath.Map.find_opt region !rewriters with
@@ -1617,112 +1751,62 @@ struct
           let mind m =
             match KerName.Map.find_opt (MutInd.canonical m) renames with
             | Some (target :: _) -> target
-            | Some [] | None -> m
+            | _ -> m
           in
           let rewrite = memoize_constr (Implementation.rewrite_names ~mind ~const) in
           rewrite_ref := rewrite;
           rewriters := ModPath.Map.add region rewrite !rewriters;
           rewrite
+      and remember_origins kn renames before after inherited =
+        if track_origins then begin
+          let terms = constant_terms after in
+          iter_names terms ~mind:(fun _ -> ())
+            ~const:(fun c ->
+                if KerName.Map.mem c wk.wk_program.constants then ignore (final c));
+          origins := KerName.Map.add kn
+              (blocks_involved !origins renames (constant_terms before) terms inherited) !origins
+        end
       and make_copy ((region, renames) as key) kn copy =
         let pc = final kn and rewrite = rewriter key in
         let decl = map_constant_terms rewrite pc.pc_decl in
-        let body = Option.map rewrite pc.pc_body in
+        let copied =
+          { pc_decl = decl; pc_body = Option.map rewrite pc.pc_body;
+            pc_signature = Option.map (map_constant_terms rewrite) pc.pc_signature }
+        in
         quoting_env := add_kernel_constant copy decl !quoting_env;
-        finals :=
-          KerName.Map.add copy
-            { pc_decl = decl; pc_body = body;
-              pc_signature = Option.map (map_constant_terms rewrite) pc.pc_signature }
-            !finals;
+        finals := KerName.Map.add copy copied !finals;
+        let inherited = Option.default KerName.Map.empty (KerName.Map.find_opt kn !origins) in
+        remember_origins copy renames pc copied inherited;
+        let provenance = Option.default KerName.Map.empty (KerName.Map.find_opt copy !origins) in
+        made := KerName.Map.add copy
+            { copy_region = region; copy_original = kn; copy_provenance = provenance } !made;
         report (fun () ->
             Pp.(str "region " ++ ModPath.print region ++ str " copies " ++ KerName.print kn
-                ++ str " as " ++ KerName.print copy));
-        let multi = multi_targets renames in
-        let involved =
-          if KerName.Map.is_empty multi then KerName.Set.empty
-          else begin
-            let involved = ref KerName.Set.empty in
-            iter_names (constant_terms pc)
-              ~mind:(fun m -> if KerName.Map.mem m multi then involved := KerName.Set.add m !involved)
-              ~const:(fun _ -> ());
-            iter_names (decl.const_type :: Option.List.cons body [])
-              ~mind:(fun _ -> ())
-              ~const:(fun c ->
-                  match KerName.Map.find_opt c !made with
-                  | Some (_, _, inner) -> involved := KerName.Set.union inner !involved
-                  | None -> ());
-            !involved
-          end
-        in
-        made := KerName.Map.add copy (region, kn, involved) !made
+                ++ str " as " ++ KerName.print copy))
       in
-      KerName.Map.iter (fun kn _ -> ignore (final kn)) wk.wk_program.constants;
+      List.iter (fun kn -> ignore (final kn)) wk.wk_constant_order;
       let hidden =
         KerName.Map.mapi
           (fun kn mib ->
              match region_of (KerName.modpath kn) with
              | None -> mib
              | Some region ->
+               check_in_place kn (snd region) (mind_terms mib);
                let mib' = map_mind_terms (rewriter region) mib in
                if mib' != mib then
                  quoting_env := Environ.add_mind (MutInd.make1 kn) mib' !quoting_env;
                mib')
           wk.wk_hidden_blocks
       in
-      (* Row 26: in one region, a copy made for one target of a block is never
-         used for another target of that block.  A region holds two targets
-         for one block [N.t] where two of its submodules each include [N]
-         ([P.Inner1.t] and [P.Inner2.t]); its rewrite renames [N.t] to the
-         first, so a copy of a constant outside it that names [N.t] is made
-         for that first target.  A declaration of the region belongs to the
-         target whose module is the nearest around it; where a copy that
-         renamed such a block reaches a declaration that belongs to another
-         target, or to none, the quoter stops, before anything is quoted.  The
-         rule only refuses, so it cannot make SafeCheck accept more: it keeps
-         the program from reading the two targets, which Rocq keeps apart
-         outside the region, as one block through a copy, whose body-only
-         dependencies no check declaration compares. *)
-      let tracing = Option.has_some !trace in
-      let reaches = ref [] in
-      let note_reaches requester terms =
-        match region_of (KerName.modpath requester) with
-        | None -> ()
-        | Some (region, renames) ->
-          if tracing || not (KerName.Map.is_empty (multi_targets renames)) then begin
-            let reached = ref KerName.Set.empty in
-            iter_names terms ~mind:(fun _ -> ())
-              ~const:(fun c ->
-                  match KerName.Map.find_opt c !made with
-                  | Some (r, _, _) when ModPath.equal r region -> reached := KerName.Set.add c !reached
-                  | Some _ | None -> ());
-            KerName.Set.iter
-              (fun copy ->
-                 report (fun () ->
-                     Pp.(KerName.print requester ++ str " reaches " ++ KerName.print copy));
-                 reaches := (requester, renames, copy) :: !reaches)
-              !reached
-          end
-      in
-      KerName.Map.iter (fun kn _ -> note_reaches kn (constant_terms (final kn)))
-        wk.wk_program.constants;
-      KerName.Map.iter (fun kn mib -> note_reaches kn (mind_terms mib)) hidden;
-      List.iter
-        (fun (requester, renames, copy) ->
-           let _, original, involved = KerName.Map.find copy !made in
-           KerName.Set.iter
-             (fun source ->
-                match KerName.Map.find_opt source renames with
-                | Some (made_for :: _ as targets) ->
-                  let same t = KerName.equal (MutInd.canonical t) (MutInd.canonical made_for) in
-                  (match own_target (KerName.modpath requester) targets with
-                   | Some t when same t -> ()
-                   | Some t -> refuse_copy_reuse original made_for t
-                   | None ->
-                     match List.find_opt (fun t -> not (same t)) targets with
-                     | Some t -> refuse_copy_reuse original made_for t
-                     | None -> ())
-                | Some [] | None -> ())
-             involved)
-        (List.rev !reaches);
+      if track_origins then begin
+        let requesters =
+          List.map (fun kn -> kn, constant_terms (final kn)) wk.wk_constant_order
+        in
+        let requesters =
+          KerName.Map.fold (fun kn mib acc -> (kn, mind_terms mib) :: acc) hidden requesters
+        in
+        check_copy_reuse ~region_of !made requesters
+      end;
       { wk.wk_program with env = !quoting_env; constants = !finals }
     end
 

@@ -16,6 +16,7 @@ From MetaRocq.Template Require Import Loader.
 From MetaRocq.SafeCheckerPlugin Require Import Loader.
 From Stdlib Require Import Reals.
 
+(* rowShapes: row24-reals *)
 (* expect: not convertible *)
 (* expect: Corelib.Classes.CMorphisms.subrelation_proper *)
 Fail MetaRocq SafeCheck Rplus_comm.
