@@ -14,7 +14,9 @@ the annotation ``theorem.dev/omp-session-title`` on both; no queue label (the bu
 ``ttlSecondsAfterFinished`` 86,400; ``podReplacementPolicy: Failed``; ``activeDeadlineSeconds`` on the Job and the pod;
 the container's script is ``reports.sh`` followed by ``build.sh``, ``guard.sh`` or ``workbench.sh`` (whose marker line
 ``WORKBENCH_MARKER`` becomes build.sh's GCS client block); the test's is build.sh's GCS client block followed by
-``test_build_end.sh``, with ``reports.sh`` in ``BET2428_REPORTS_SH``.
+``test_build_end.sh``, with ``reports.sh`` in ``BET2428_REPORTS_SH``. ``--with-test-suite`` makes the build k3's build of
+one tree (Verification document v4, k3; ``build.sh``'s ``k3_build``), with ``ADDED_TESTS``: the ``--added-test``
+targets, each refused unless the inventory helper's ``targets_refusal`` (``bench/k3.py``, ``k3.helper()``) passes it.
 
 The manifest is stamped with a fresh intent id (``ledger.new_intent_id``, ``ledger.stamp_intent``: the intent label,
 ``BET2428_INTENT`` and ``BET2428_JOB_NAME`` from the downward API, ``BET2428_REPORTS``) and written as JSON to
@@ -44,6 +46,7 @@ if __name__ == "__main__":  # run as a script: ledger.py and podreport.py are in
 
 import bet1402  # noqa: E402
 import h1  # noqa: E402
+import k3  # noqa: E402
 import ledger  # noqa: E402
 import podreport  # noqa: E402
 import workbench  # noqa: E402
@@ -291,12 +294,13 @@ def _container(name: str, script: str, env: list, cpu: str, memory: str, ephemer
 
 _COUNT_DISRUPTION = {"action": "Count", "onPodConditions": [{"type": "DisruptionTarget"}]}
 #: The exit codes of build.sh's ``main`` that fail the same way on any pod (a sha256 that is not the pinned one, a
-#: compile or install error, a smoke check that does not pass), and 2 (an input of the Job refused): a new pod would
-#: repeat the failure, so the Job fails at once. Not here, so a new pod tries again: 10 (a download failed), 3 (the
-#: output folder could not be read), 4 (an upload failed), 6 (the beat loop died) and 143 (TERM). Measured on
+#: compile or install error, a smoke check that does not pass; with the test-suite, 36: the eight required targets
+#: fail, 37: k3's inventory is not written), and 2 (an input of the Job refused): a new pod would repeat the failure,
+#: so the Job fails at once. Not here, so a new pod tries again: 10 (a download failed), 3 (the output folder could not
+#: be read), 4 (an upload failed), 6 (the beat loop died) and 143 (TERM). Measured on
 #: builds-bet/bet2428-bench-build-cd5d0867a126-lcw62 (2026-12-06): a syntax error of the probe stopped the compile at
 #: exit 33, and with BET-1402's rules alone the Job made a new pod to compile it again.
-BUILD_DETERMINISTIC_EXITS = [2, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 40, 41, 50, 51, 60, 61]
+BUILD_DETERMINISTIC_EXITS = [2, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 36, 37, 40, 41, 50, 51, 60, 61]
 _FAIL_BUILD = {
     "action": "FailJob",
     "onExitCodes": {"containerName": "build", "operator": "In", "values": BUILD_DETERMINISTIC_EXITS},
@@ -306,8 +310,9 @@ BUILD_RESOURCES = ("16", "64Gi", "64Gi")
 BUILD_SCRATCH = "48Gi"
 
 
-def _build_env(commit: str, *, with_test_suite: bool, source_sha256: str) -> list:
-    """The build's variables before the pod reports' (H1-F.yaml's, with ``WITH_TEST_SUITE``, ``IN`` and ``DEST``)."""
+def _build_env(commit: str, *, with_test_suite: bool, source_sha256: str, added_tests: tuple[str, ...] = ()) -> list:
+    """The build's variables before the pod reports' (H1-F.yaml's, with ``WITH_TEST_SUITE``, ``IN`` and ``DEST``, and
+    with the test-suite ``ADDED_TESTS``, the added targets space-separated, empty for none)."""
     return [
         _value("BASH_ENV", ""),
         _value("HOST", HOST),
@@ -321,6 +326,7 @@ def _build_env(commit: str, *, with_test_suite: bool, source_sha256: str) -> lis
         _value("WITH_TEST_SUITE", "1" if with_test_suite else "0"),
         _value("IN", gs(BUILD_INPUTS.rstrip("/"))),
         _value("DEST", gs(build_output(commit, with_test_suite))),
+        *([_value("ADDED_TESTS", " ".join(added_tests))] if with_test_suite else []),
     ]
 
 
@@ -333,10 +339,13 @@ def build_manifest(
     session: str,
     planted: str | None,
     suspend: bool,
+    added_tests: tuple[str, ...] = (),
 ) -> dict:
     """The build Job of ``commit`` (H1-F.yaml's shape), before its intent stamp."""
+    if added_tests and not with_test_suite:
+        raise Refused("added tests are built only by a build with the test-suite")
     env = [
-        *_build_env(commit, with_test_suite=with_test_suite, source_sha256=source_sha256),
+        *_build_env(commit, with_test_suite=with_test_suite, source_sha256=source_sha256, added_tests=added_tests),
         *_reports_env(podreport_sha256, planted),
     ]
     return _job(
@@ -547,6 +556,9 @@ def _parser() -> argparse.ArgumentParser:
                        help="the workbench: --commit built once, then the requests of bench/workbench.py compiled")
     parser.add_argument("--commit", help="the commit to build (40 hex), or whose build the guard reads")
     parser.add_argument("--with-test-suite", action="store_true", help="the build with the test-suite (its own folder)")
+    parser.add_argument("--added-test", action="append", default=[], metavar="TARGET",
+                        help="with --with-test-suite: a .vo target of test-suite/ that the change adds, built on its own "
+                             "after the keep-going suite (k3); once for each")
     parser.add_argument("--reports", choices=sorted(REPORTS), required=True, help="the pods' report folder")
     parser.add_argument("--session", required=True, help="the omp session id that makes the Job (the label's value)")
     parser.add_argument("--planted", help=f"a planted mode, with its label: one of {', '.join(PLANTED_MODES)}")
@@ -584,7 +596,7 @@ def main(
         objects = [(podreport_object(podreport_sha256), podreport_bytes)]
         if kind == TEST:
             given = [flag for flag, on in (("--commit", args.commit), ("--with-test-suite", args.with_test_suite),
-                                           ("--planted", args.planted)) if on]
+                                           ("--planted", args.planted), ("--added-test", args.added_test)) if on]
             if given:
                 raise Refused(f"--test-build-end takes no {', '.join(given)}: it builds nothing and reads back its end.json")
             manifest = end_test_manifest(podreport_sha256=podreport_sha256, session=args.session, suspend=suspend)
@@ -592,10 +604,18 @@ def main(
         else:
             if kind == WORKBENCH:
                 given = [flag for flag, on in (("--with-test-suite", args.with_test_suite),
-                                               ("--planted", args.planted is not None)) if on]
+                                               ("--planted", args.planted is not None),
+                                               ("--added-test", args.added_test)) if on]
                 if given:
                     raise Refused(f"--workbench takes no {', '.join(given)}: it builds --commit once with make all, "
                                   "then compiles the requests it is sent")
+            if kind == GUARD and args.added_test:
+                raise Refused("--guard takes no --added-test: it reads the build's tarball, and the build ran the tests")
+            if args.added_test and not args.with_test_suite:
+                raise Refused("--added-test needs --with-test-suite: only k3's build runs the added tests")
+            why = k3.helper().targets_refusal(args.added_test)
+            if why is not None:
+                raise Refused(f"--added-test {why}")
             if args.commit is None or not _COMMIT.fullmatch(args.commit):
                 raise Refused(f"--commit {args.commit!r} is not 40 lower-case hex")
             source = git_archive(args.commit, repo)
@@ -604,8 +624,10 @@ def main(
             common = dict(with_test_suite=args.with_test_suite, source_sha256=source_sha256,
                           podreport_sha256=podreport_sha256, session=args.session, planted=planted, suspend=suspend)
             if kind == BUILD:
-                manifest = build_manifest(args.commit, **common)
+                manifest = build_manifest(args.commit, added_tests=tuple(args.added_test), **common)
                 line = f"outputs {gs(build_output(args.commit, args.with_test_suite))}/"
+                if args.with_test_suite:
+                    line += f", ADDED_TESTS {' '.join(args.added_test) or '(none)'}"
             elif kind == WORKBENCH:
                 manifest = workbench_manifest(args.commit, source_sha256=source_sha256,
                                               podreport_sha256=podreport_sha256, session=args.session, suspend=suspend)
@@ -626,7 +648,7 @@ def main(
         if args.stage:
             stage(bucket or ledger.GcloudBucket(), objects, say)
         write_out(args.out, data)
-    except (Refused, ledger.Refused, bet1402.Refused, h1.Refused) as refusal:
+    except (Refused, ledger.Refused, bet1402.Refused, h1.Refused, k3.Refused) as refusal:
         say(f"refused: {refusal}")
         return 1
     deadline = manifest["spec"]["activeDeadlineSeconds"]

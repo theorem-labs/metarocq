@@ -98,8 +98,10 @@ Plan.md v20, T2 and 5.11. Four Jobs in namespace `builds-bet` on the MultiKueue 
 | TERM test of the pod reports | `--test-build-end` | `bet2428-bench-build` | `bet2428-bench-build-end-test-` | build.sh's GCS block + `test_build_end.sh` | | its own pod reports |
 | workbench of one commit (below, "The workbench") | `--workbench` | `bet2428-bench-build` | `bet2428-bench-workbench-<12 hex>-` | `reports.sh` + `workbench.sh` | `in/bet/bet2428/build-inputs/`, `in/bet/bet2428/workbench/<intent>/` | `results/BET-2428/bench/workbench/<intent>/` |
 
-`--with-test-suite` builds `all test-suite` into `build-outputs/<commit>-test-suite/` (and makes a guard read that
-build into `guard-axioms/<commit>-test-suite/`). Each Job has the shape of BET-1402's (`w4-builds/jobs/H1-F.yaml`,
+`--with-test-suite` makes the build k3's build of one tree (below, "k3's build") into
+`build-outputs/<commit>-test-suite/` (and makes a guard read that build into `guard-axioms/<commit>-test-suite/`);
+`--added-test <target>.vo` (repeated, only with `--with-test-suite`) gives it `ADDED_TESTS`. Each Job has the shape of
+BET-1402's (`w4-builds/jobs/H1-F.yaml`,
 `guard-F-H1-r2.yaml`; their JSON copies are in `build/fixtures/`, and `test_render_build.py` pins every field that
 differs): H1's image, the Spot compute class, 16 CPUs and 64 GiB for a build (2 and 16 GiB for a guard read, 1 and
 1 GiB for the test), `podReplacementPolicy: Failed`, `ttlSecondsAfterFinished` 86,400, `activeDeadlineSeconds` 14,400
@@ -117,7 +119,8 @@ with the variable unset or of another form is refused.
 
 ```sh
 python3 bench/build/render_build.py --commit <40 hex> --reports pre-drivers --session <omp session id> \
-  [--with-test-suite] [--guard | --test-build-end | --workbench] [--planted no-end] [--stage] --out job.json
+  [--with-test-suite [--added-test <target>.vo]...] [--guard | --test-build-end | --workbench] [--planted no-end] \
+  [--stage] --out job.json
 ```
 
 It draws an intent id, stamps the manifest (`ledger.stamp_intent`), writes it as JSON to `--out` (never over a file:
@@ -132,12 +135,51 @@ guard render reads the build's `build.json` (it must name the commit) and `metar
 
 **`build.sh`** and **`guard.sh`** are BET-1402's `w4-builds/build.sh` and `guard.sh` with these changes: their input
 and output folders come from the Job (`IN`, `DEST`, and `BUILD` for the guard); BET-1402's done check, `main` and
-uploads run as the function `work`; with `WITH_TEST_SUITE=1` the build's compile line is
-`make -j"$JOBS" all test-suite TIMED=1` (rocq makefile prints each file's time, the test-suite's too, into
-`build.log`; it needs GNU time, else the build stops at exit 35), and the install loop keeps the seven directories;
-the build uploads `extracted-src.tar.gz`, a tar of `safechecker-plugin/src/` after the build, on success (required)
-and on failure. A build's `build.json` names checker `F` (BET-1402's `build_record.py` takes only its checkers), and
-its `commit` is the commit built.
+uploads run as the function `work`; with `WITH_TEST_SUITE=1` the compile step is k3's build (below; it needs GNU time
+for `TIMED=1`, else the build stops at exit 35), and the install loop keeps the seven directories; the build uploads
+`extracted-src.tar.gz`, a tar of `safechecker-plugin/src/` after the build, on success (required) and on failure. A
+build's `build.json` names checker `F` (BET-1402's `build_record.py` takes only its checkers), and its `commit` is the
+commit built.
+
+**k3's build** (Verification document v4, k3; plan.md v25, T6; the architect's target set,
+dispatch://BET-2428/comment/38c670de-5bfb-492d-ac43-d1fc05db8500), build.sh's `k3_build`, after `configure.sh local`,
+in a subshell whose `OCAMLPATH` is this tree's `template-rocq/`, `safechecker-plugin/src` and `erasure-plugin/src`,
+then the inherited toolchain `OCAMLPATH` (set from that value alone; unset gives an empty last entry, as the root
+Makefile's own form). Each command runs through `k3_run`: its whole output goes to `k3/<name>.log`, whose first line
+is `OCAMLPATH=<value>`, and its exit to `k3/commands.tsv` and to `build.log` (`k3 <name> exit <rc>`):
+
+1. `required`: `make -j$JOBS utils common template-rocq pcuic safechecker template-pcuic safechecker-plugin quotation
+   TIMED=1`; a nonzero exit ends the build at exit 36 (nothing more runs, no inventory);
+2. keep-going, none of them failing the build: `erasure` (`make -k -j$JOBS -C erasure TIMED=1`), `erasure-plugin`
+   (the same `-C erasure-plugin`), `test-suite-makefile` (`make -C test-suite Makefile.rocq`), `test-suite`
+   (`make -k -j$JOBS -C test-suite -f Makefile.rocq TIMED=1`), then `check-1` ... `check-9`, `K3_CHECKS`, each alone
+   in `test-suite/`: `bugs`' eight shell checks and `all`'s `make -C plugin-demo`, as F's `test-suite/Makefile` lists
+   them (`test_render_build.py` holds the list equal to F's Makefile), then `added-1`, ... (`make -C test-suite -f
+   Makefile.rocq TIMED=1 <target>`, each target of `ADDED_TESTS`);
+3. `k3-inventory.json` by the inventory helper (`/scratch/k3-inventory.py`, build.sh's heredoc; standard library);
+   a helper that refuses (an unreadable log or project file, ...) ends the build at exit 37.
+
+The install, pack, cmxs, smoke and record steps then run as in the plain build, with the inherited `OCAMLPATH`. The
+build uploads `k3-inventory.json` and every file of `k3/` beside `build.json` (before it), and on failure what it has
+below `failed/<pod>/`. `ADDED_TESTS` is checked before any work, by the helper's `targets_refusal` (the renderer and
+`k3.py` call the same function through `k3.helper()`): each word a `.vo` target below `test-suite/` (segments of
+letters, digits, `_` and `-`), none twice; unset with the test-suite, or set without it, exits 2. Exits 36 and 37 are
+in `BUILD_DETERMINISTIC_EXITS`. A second build of the same commit finds `build.json` there and does nothing, whatever
+its `ADDED_TESTS`: `k3.py compare` then refuses a head build whose `ADDED_TESTS` are not `--added`.
+
+The inventory (format 1; the helper's `inventory_problem` is the one check of its form, for the writer and for
+`k3.py`): the commit; `ocamlpath` and `ocamlpath_inherited` (null: unset); each command's text and exit; for each
+`.v` file that `erasure/_RocqProject.in`, `erasure-plugin/_RocqProject.in` and `_PluginProject.in`, and
+`test-suite/_RocqProject.in` list, `compiled` (its `.vo` exists: the tree is fresh), `failed` (its project's log, or
+an added target's for the test-suite, holds a Rocq error located in it: `File "./<path>", line ...` then `Error:`;
+the message is kept) or `blocked` (neither); for each added target, `compiled`, `failed`, `blocked` or `missing` (no
+`.v` source); `makefile_checks`, the tree's own `test-suite/Makefile` checks, or `{refused: <why>}`; and
+`tool_errors` (at most 50 of `tool_errors_total`): an exit 126 or 127, a shell's or make's "not found" / "No such
+file or directory", `Findlib error`, `ocamlfind: Package ... not found`, a missing logical path or library, `Dynlink
+error`, inconsistent assumptions, coqdep's library "not found in the loadpath", make's "No rule to make target" for
+anything but a `.vo` whose source exists (that one is a dependency block) or an added target itself (its state says
+it), and a `.vo` recipe of a keep-going build or an added target that failed with no Rocq error located in its file.
+A make line's path is read against the directory its make level entered, or the nearest level above that entered one.
 
 **`reports.sh`** (definitions only) writes the pod's reports through `podreport.py`'s command line. `reports_begin`,
 before any work: `podreport.py` downloaded and its sha256 checked, `start` (a pod that cannot write `start.json`
@@ -163,6 +205,69 @@ real `git archive` of F; the fakes of `conftest.py`):
 ```sh
 cd "$LEGION_WORKSPACE" && BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/gt-e68f \
   uv run --with pytest --no-project pytest -p no:cacheprovider bench/build/test_render_build.py -q
+```
+
+## Check k3: `k3.py`
+
+Verification document v4, k3 (and so T6 and k8's build comparison), host side, Python 3.13; the module docstring is
+the contract. One owner function per rule, each with its table in `test_k3.py`:
+
+```sh
+python3 bench/k3.py compare --base <BASE k3-inventory.json> --base-commit <40 hex> \
+  --head <head k3-inventory.json> --head-commit <40 hex> [--added <target>.vo ...]
+python3 bench/k3.py negative-control --base <inventory> --base-commit <hex> --head <inventory> --head-commit <hex>
+python3 bench/k3.py audit --base <40 hex> --head <40 hex> --repo <jj repository>
+python3 bench/k3.py assumptions --base <BASE guard.sh output folder> --head <head guard.sh output folder>
+```
+
+Exit 0: passed; 1: refused or failed (`refused: <reason>` when no verdict can be made); 2: a usage error.
+
+- `compare_builds(base, head, added, *, base_commit, head_commit)`: no comparison (`refused:`), in this order, for a
+  claimed commit not 40 hex or an `--added` target of another form; an inventory absent, empty, unreadable or of
+  another form; one of another commit than claimed; the eight targets not exiting 0 at BASE or HEAD; a tool,
+  configuration or missing-package error line at either tree; BASE's `makefile_checks` other than the checks it ran,
+  or a head that ran other checks. Then each refusal names its item: a file compiled at BASE that is missing, failed
+  or blocked at HEAD; a check passing at BASE that does not at HEAD; a check of HEAD's `test-suite/Makefile` that was
+  not run, or that Makefile not read; an `--added` target the head build did not attempt, or attempted and not
+  compiled; a target the head build attempted that `--added` does not name; a `test-suite/` file new at HEAD that is
+  not compiled. BASE's own failed and blocked files and failing checks are printed with their state at HEAD, and
+  refuse nothing.
+- `negative_control(base, head, *, base_commit, head_commit)`: k3's negative control. Copy 1 removes the first file
+  (projects in order, paths sorted) compiled at BASE and HEAD from HEAD's inventory; copy 2 makes the first check
+  passing at both exit 1 at HEAD. Each copy, written by the helper's serializer, goes through `compare_builds` with
+  the head build's own `ADDED_TESTS`; the control passes when each adds to the real comparison exactly the refusal
+  naming its item, and BASE's and HEAD's keep-going exits (erasure, erasure-plugin, test-suite) are not all 0 in
+  each copy. The inventories are read, never written.
+- `audit_source(diff_text, head_tree)`: k3's source audit. `x4_record.diff_rules` gives the added `Admitted`,
+  `admit`, `Axiom(s)`, `Parameter(s)` and `Conjecture(s)` lines and every changed line of `quoter.ml` (each a
+  refusal) and the added extraction directives (printed for the record's trusted-code list, 5.7 rows 18 and 19).
+  `x4_record.head_changes` gives each changed file's changed lines at the head; `read_proofs` reads each changed `.v`
+  file whole at the head: its sentences (Rocq's lexer: a `.` and a blank, out of nested comments and strings), and
+  each declaration with its span and closing: `Lemma`, `Theorem` and the other theorem keywords, `Goal`,
+  `Definition`, `Fixpoint`, `CoFixpoint`, `Let`, `Instance`, `Function`, `Coercion` (a proof unless a `:=` out of
+  brackets and of `let`s gives a body; `Function ... {measure}` and `Equations?` are proofs), Program definitions,
+  `Equations`, `Derive ... for`, `MetaRocq Run` (their obligations follow: `Next Obligation`, `Obligation <n>`, `Final
+  Obligation`, `Admit Obligations`), past attributes, `Local`/`Global`/`Program`/... and `Time`/`Timeout`/`Redirect`;
+  `Fail` and `Succeed` change nothing. A proof is touched when its span holds an added line or a removal right
+  after one of its lines; the obligations of a touched declaration are touched too. Each touched one is printed with
+  its closing; anything but `Qed`, `Defined`, `Proof <term>` or a body (`:=`) is refused: `Admitted`, `Abort`, `Save`,
+  an obligation or proof left open (a declaration begins first, or the file ends), `Admit Obligations`, also when the
+  closing line is unchanged. A closer or `Proof` with no proof open, or an obligation of no declaration, refuses its
+  file as not read. Over F's 838 `.v` files the reader reads all but `erasure/theories/EGlobalFragment.v` (an
+  `Abort.Lemma` with no blank, in no project), and finds no unclosed proof in utils, common, template-rocq,
+  template-pcuic, safechecker or safechecker-plugin (`test_read_proofs_over_every_v_file_of_f`).
+- `audit` reads `jj --ignore-working-copy diff --git --from BASE --to HEAD` and each changed `.v` file with `jj file
+  list` (empty: no such file) then `jj file show`, each call bounded by 120 s.
+- `assumptions` prints `x4_record.compare_assumptions` over two `guard.sh` folders (5.8): F's read against U's gives
+  the five names only U's has and `PrimInt63.leb`, only F's.
+
+Tests (inventories written by build.sh's real `k3_build` and its helper over trees of F's files, with make and the
+check scripts as bash fakes; F's real erasure errors from workbench `da8f74685bed`'s `base/log.txt`; diffs made by git
+of F's files in a scratch repository, and one real jj repository for the command line):
+
+```sh
+cd "$LEGION_WORKSPACE" && BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/gt-e68f \
+  uv run --with pytest --no-project pytest -p no:cacheprovider bench/test_k3.py -q
 ```
 
 ## The workbench: `build/workbench.sh`, `workbench.py`
@@ -537,7 +642,9 @@ Plan.md v20, 5.5 to 5.9, T9 and k3, k6, k7: pure functions over plain data, no c
   `ExtrOcaml`/`ExtrOCaml` library (`added_extractions`; a directive inside a comment too), the added lines of `.v`
   files holding `Admitted`, `admit`, `Axiom(s)`, `Parameter(s)` or `Conjecture(s)`, each changed line and header line
   (rename, deletion, mode) of `template-rocq/src/quoter.ml`, and the files the diff adds; any line not of git's diff
-  form is refused. `directive_refusals` holds 5.7 rows 18 and 19; `rocq_project_files` reads `_RocqProject.in`.
+  form is refused. `head_changes(diff_text)`, from the same reader of the diff: each file the head holds with its
+  added lines and the head lines after which lines were removed (k3's touched-proof audit). `directive_refusals`
+  holds 5.7 rows 18 and 19; `rocq_project_files` reads `_RocqProject.in`.
 - `compare_assumptions(base_out, head_out)` over two `guard.sh` output folders (`print-assumptions.out`, `.exit`,
   `roots.txt`), read by BET-1402's `axioms.py`: the same roots and the same assumption names, or the names each lacks.
 - `check_forged(inventory, f_reads, head_reads)`: the 111 H1 runs of `forged_cases.json` (`forged_inventory` checks

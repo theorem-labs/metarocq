@@ -3,7 +3,8 @@ table as its test in ``test_x4_record.py``.
 
 - :func:`l2_margin` and :func:`packed_seconds`, :func:`machine_note` (5.6): the facts for the price.
 - :func:`diff_rules` and :func:`added_extractions` (5.7, last paragraph; 5.8): k3's line checks over ``git diff
-  BASE..HEAD``.
+  BASE..HEAD``; :func:`head_changes`: the changed lines of each file at the head, for k3's touched-proof audit
+  (``bench/k3.py``).
 - :func:`compare_assumptions` (5.8): ``Print Assumptions`` of the checker's roots, two ``guard.sh`` outputs, read by
   BET-1402's own reader (``axioms.py`` through ``bench/bet1402.py``).
 - :func:`check_forged` (5.9): the 111 forged cases that F checked on H1, F's reads against the head's.
@@ -230,22 +231,36 @@ def _git_line_path(rest: str) -> str | None:
     return path if length > 0 and rest == f"a/{path} b/{path}" else None
 
 
-def diff_rules(diff_text: object) -> DiffRules:
-    """5.7's last paragraph, k3's line checks over a unified diff as ``git diff`` prints it: the added lines of each
-    ``.v`` file that hold an extraction directive (:data:`_EXTRACT`, :data:`_EXTRACT_LIBRARY`; also inside a comment:
-    the reviewer reads it), the added lines of each ``.v`` file that hold a hole (:data:`_HOLE`), each changed line of
-    ``template-rocq/src/quoter.ml`` (and each header line of a change of that file: a rename, a copy, a deletion, a
-    mode or a binary change), and the files the diff adds. An empty text (the diff of a commit against itself) gives
-    four empty lists. :class:`Refused`, naming the line, for any line that is not of git's diff form."""
+class _Event(NamedTuple):
+    """One line of a file's change that :func:`_walk` reads: a hunk line (``sign`` ``+`` or ``-``) or an extended
+    header line (``sign`` ``h``, ``word`` its header word). ``path`` is the file (its new name, its old one for a
+    deletion); on a hunk line ``head`` is its name at the head, None when the diff deletes it (``+++ /dev/null``);
+    ``names`` every name the change gives it. ``old_no``/``new_no`` count the old and new file's lines read so far (a
+    ``-`` line sits after head line ``new_no``)."""
+
+    path: str | None
+    head: str | None
+    names: frozenset
+    sign: str
+    word: str | None
+    old_no: int
+    new_no: int
+    text: str
+
+
+def _walk(diff_text: object):
+    """The changed lines and header lines of a unified diff as ``git diff`` prints it (``jj diff --git`` prints the
+    same form), in order; the one reader of that form that :func:`diff_rules` and :func:`head_changes` share.
+    :class:`Refused`, naming the line, for any line that is not of git's diff form."""
     if not isinstance(diff_text, str):
         raise Refused("the diff is not text")
-    extractions, holes, quoter, new_files = [], [], [], []
     lines = diff_text.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
     path: str | None = None
+    head: str | None = None
     old: str | None = None
-    names: set[str] = set()
+    names: frozenset = frozenset()
     old_left = new_left = old_no = new_no = 0
     in_file = False
     for number, line in enumerate(lines, 1):
@@ -259,22 +274,14 @@ def diff_rules(diff_text: object) -> DiffRules:
                 old_left, old_no = old_left - 1, old_no + 1
             if sign != "-":
                 new_left, new_no = new_left - 1, new_no + 1
-            if sign == " ":
-                continue
-            entry = DiffLine(path or "", sign, new_no if sign == "+" else old_no, text)
-            if QUOTER in names:
-                quoter.append(entry)
-            if sign == "+" and path is not None and path.endswith(".v"):
-                if _EXTRACT.search(text) or _EXTRACT_LIBRARY.search(text):
-                    extractions.append(entry)
-                if _HOLE.search(text):
-                    holes.append(entry)
+            if sign != " ":
+                yield _Event(path, head, names, sign, None, old_no, new_no, text)
             continue
         if line.startswith("\\"):
             continue
         if line.startswith("diff --git "):
-            path = _git_line_path(line[len("diff --git ") :])
-            names, old, in_file = ({path} if path is not None else set()), None, True
+            path = head = _git_line_path(line[len("diff --git ") :])
+            names, old, in_file = (frozenset({path}) if path is not None else frozenset()), None, True
             continue
         if not in_file:
             raise Refused(f"diff line {number} comes before any 'diff --git' line: {line[:200]}")
@@ -286,6 +293,7 @@ def diff_rules(diff_text: object) -> DiffRules:
             new = _side(line[4:], "b/")
             names |= {new} - {None}
             path = new if new is not None else old
+            head = new
             continue
         match = _HUNK.fullmatch(line)
         if match:
@@ -298,19 +306,67 @@ def diff_rules(diff_text: object) -> DiffRules:
         if word is None:
             raise Refused(f"diff line {number} is not of git's diff form: {line[:200]}")
         if word in ("rename from ", "copy from "):
-            names.add(_unquote(line[len(word) :]))
+            names |= {_unquote(line[len(word) :])}
         elif word in ("rename to ", "copy to "):
-            path = _unquote(line[len(word) :])
-            names.add(path)
-        elif word == "new file mode ":
-            if path is None:
-                raise Refused(f"diff line {number}: a new file whose name the 'diff --git' line does not give")
-            new_files.append(path)
-        if QUOTER in names and word != "index ":
-            quoter.append(DiffLine(QUOTER, "h", 0, line))
+            path = head = _unquote(line[len(word) :])
+            names |= {path}
+        elif word == "new file mode " and path is None:
+            raise Refused(f"diff line {number}: a new file whose name the 'diff --git' line does not give")
+        yield _Event(path, head, names, "h", word, 0, 0, line)
     if old_left > 0 or new_left > 0:
         raise Refused("the diff ends inside a hunk")
+
+
+def diff_rules(diff_text: object) -> DiffRules:
+    """5.7's last paragraph, k3's line checks over a unified diff as ``git diff`` prints it: the added lines of each
+    ``.v`` file that hold an extraction directive (:data:`_EXTRACT`, :data:`_EXTRACT_LIBRARY`; also inside a comment:
+    the reviewer reads it), the added lines of each ``.v`` file that hold a hole (:data:`_HOLE`), each changed line of
+    ``template-rocq/src/quoter.ml`` (and each header line of a change of that file: a rename, a copy, a deletion, a
+    mode or a binary change), and the files the diff adds. An empty text (the diff of a commit against itself) gives
+    four empty lists. :class:`Refused`, naming the line, for any line that is not of git's diff form."""
+    extractions, holes, quoter, new_files = [], [], [], []
+    for event in _walk(diff_text):
+        if event.sign == "h":
+            if event.word == "new file mode ":
+                new_files.append(event.path)
+            if QUOTER in event.names and event.word != "index ":
+                quoter.append(DiffLine(QUOTER, "h", 0, event.text))
+            continue
+        entry = DiffLine(event.path or "", event.sign, event.new_no if event.sign == "+" else event.old_no, event.text)
+        if QUOTER in event.names:
+            quoter.append(entry)
+        if event.sign == "+" and event.path is not None and event.path.endswith(".v"):
+            if _EXTRACT.search(event.text) or _EXTRACT_LIBRARY.search(event.text):
+                extractions.append(entry)
+            if _HOLE.search(event.text):
+                holes.append(entry)
     return DiffRules(tuple(extractions), tuple(holes), tuple(quoter), tuple(new_files))
+
+
+class HeadChanges(NamedTuple):
+    """The lines a diff changes in one file, by the head's line numbers: ``added`` holds each added line's number;
+    ``removed_after`` each head line after which the diff removes lines (0: before the first line)."""
+
+    added: frozenset
+    removed_after: frozenset
+
+
+def head_changes(diff_text: object) -> dict[str, HeadChanges]:
+    """Each file that the diff changes a line of and the head holds (a file the diff deletes is left out), with its
+    changed lines at the head (:class:`HeadChanges`): k3's touched-proof audit (``bench/k3.py``) reads each proof of
+    the head that holds one. Read by :func:`_walk`, so :class:`Refused` as :func:`diff_rules`."""
+    added: dict[str, set] = {}
+    removed: dict[str, set] = {}
+    for event in _walk(diff_text):
+        if event.sign == "h" or event.head is None:
+            continue
+        added.setdefault(event.head, set())
+        removed.setdefault(event.head, set())
+        if event.sign == "+":
+            added[event.head].add(event.new_no)
+        else:
+            removed[event.head].add(event.new_no)
+    return {path: HeadChanges(frozenset(added[path]), frozenset(removed[path])) for path in added}
 
 
 def added_extractions(diff_text: object) -> tuple[DiffLine, ...]:

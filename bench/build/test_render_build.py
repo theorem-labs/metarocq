@@ -1,9 +1,11 @@
-"""Tests of ``render_build.py``, BET-2428's builds-bet Jobs (plan.md v20, T2 and 5.11).
+"""Tests of ``render_build.py``, BET-2428's builds-bet Jobs (plan.md v20, T2 and 5.11), and of build.sh's k3 steps
+(Verification document v4, k3; plan.md v25, T6) as bash runs them.
 
 Inputs as production makes them: BET-1402's real Job specs and F's real build outputs (``fixtures/``, with their
 sources in ``fixtures/SOURCES.md``), the real ``git archive`` of F from this repository, the real scripts of this
 directory and the fake bucket and manager of ``bench/conftest.py``. No test reaches gs:// or a cluster, and none runs
-reports.sh (it sends signals: ``test_build_end.sh`` runs it in a Job).
+reports.sh (it sends signals: ``test_build_end.sh`` runs it in a Job). build.sh's k3 steps run with make, the check
+scripts and the bucket client replaced by bash functions; ``test_k3.py`` runs them with the real inventory helper.
 """
 
 from __future__ import annotations
@@ -14,12 +16,15 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
 
+import k3
 import ledger
 import render_build as rb
 
@@ -144,11 +149,12 @@ def test_build_job_is_h1f_with_the_listed_changes(tmp_path):
         {"action": "Count", "onPodConditions": [{"type": "DisruptionTarget"}]},
         {"action": "FailJob", "onExitCodes": {"containerName": "build", "operator": "In",
                                                "values": [2, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35,
-                                                          40, 41, 50, 51, 60, 61]}},
+                                                          36, 37, 40, 41, 50, 51, 60, 61]}},
     ]
-    # build.sh's shell returns (its GCS client's Python is left out) are exactly these codes besides 10, a download,
-    # which a new pod tries again; 2 is the script's own refusal of an input (`exit 2`).
-    shell = script("build.sh").replace(rb.gcs_block(script("build.sh")), "")
+    # build.sh's shell returns (its GCS client's and its k3 inventory helper's Python left out) are exactly these codes
+    # besides 10, a download, which a new pod tries again; 2 is the script's own refusal of an input (`exit 2`).
+    text = script("build.sh")
+    shell = text.replace(rb.gcs_block(text), "").replace(k3.helper_source(text), "")
     codes = {int(c) for c in re.findall(r"return (\d+)", shell)} - {10}
     assert codes == set(rb.BUILD_DETERMINISTIC_EXITS) - {2}
     assert re.search(r"exit 2\b", shell)
@@ -181,11 +187,55 @@ def test_build_job_is_h1f_with_the_listed_changes(tmp_path):
 def test_build_with_the_test_suite(tmp_path):
     code, _, plain, _ = render(tmp_path, "--commit", F, "--reports", "pre-drivers", name="plain.json")
     assert code == 0
-    code, _, suite, _ = render(tmp_path, "--commit", F, "--reports", "pre-drivers", "--with-test-suite", name="ts.json")
+    code, lines, suite, _ = render(tmp_path, "--commit", F, "--reports", "pre-drivers", "--with-test-suite", name="ts.json")
     assert code == 0
-    assert changes(suite, plain) == {f"{C}.env[WITH_TEST_SUITE]", f"{C}.env[DEST]"}
+    assert changes(suite, plain) == {f"{C}.env[WITH_TEST_SUITE]", f"{C}.env[DEST]", f"{C}.env[ADDED_TESTS]"}
     assert env(suite)["WITH_TEST_SUITE"]["value"] == "1"
     assert env(suite)["DEST"]["value"] == f"gs://theorem-build-io/{F_BUILD}-test-suite"
+    assert env(suite)["ADDED_TESTS"] == {"name": "ADDED_TESTS", "value": ""}
+    assert lines[1] == f"outputs gs://theorem-build-io/{F_BUILD}-test-suite/, ADDED_TESTS (none)"
+
+
+def test_build_with_added_tests(tmp_path):
+    code, lines, job, _ = render(tmp_path, "--commit", F, "--reports", "pre-drivers", "--with-test-suite",
+                                 "--added-test", "eta_cbn_schedule.vo", "--added-test", "eta_cbn_schedule_timeout.vo")
+    assert code == 0, lines
+    assert env(job)["ADDED_TESTS"] == {"name": "ADDED_TESTS", "value": "eta_cbn_schedule.vo eta_cbn_schedule_timeout.vo"}
+    assert lines[1] == (f"outputs gs://theorem-build-io/{F_BUILD}-test-suite/, ADDED_TESTS eta_cbn_schedule.vo "
+                        "eta_cbn_schedule_timeout.vo")
+
+
+TARGET_FORM = "is not a .vo target below test-suite/ (segments of letters, digits, _ and -, ending .vo)"
+
+
+@pytest.mark.parametrize(
+    "argv, reason",
+    [
+        (["--commit", F, "--added-test", "a.vo"], "--added-test needs --with-test-suite: only k3's build runs the added tests"),
+        (["--commit", F, "--with-test-suite", "--added-test", "../a.vo"], f"--added-test '../a.vo' {TARGET_FORM}"),
+        (["--commit", F, "--with-test-suite", "--added-test", "a.v"], f"--added-test 'a.v' {TARGET_FORM}"),
+        (["--commit", F, "--with-test-suite", "--added-test=-k.vo"], f"--added-test '-k.vo' {TARGET_FORM}"),
+        (["--commit", F, "--with-test-suite", "--added-test", "a b.vo"], f"--added-test 'a b.vo' {TARGET_FORM}"),
+        (["--commit", F, "--with-test-suite", "--added-test", "a.vo", "--added-test", "a.vo"],
+         "--added-test 'a.vo' is given twice"),
+        (["--guard", "--commit", F, "--with-test-suite", "--added-test", "a.vo"],
+         "--guard takes no --added-test: it reads the build's tarball, and the build ran the tests"),
+        (["--workbench", "--commit", F, "--added-test", "a.vo"],
+         "--workbench takes no --added-test: it builds --commit once with make all, then compiles the requests it is sent"),
+        (["--test-build-end", "--added-test", "a.vo"],
+         "--test-build-end takes no --added-test: it builds nothing and reads back its end.json"),
+    ],
+)
+def test_added_test_refused(tmp_path, argv, reason):
+    code, lines, job, path = render(tmp_path, *argv, "--reports", "pre-drivers")
+    assert (code, lines, job) == (1, [f"refused: {reason}"], None)
+    assert not path.exists()
+
+
+def test_build_manifest_refuses_added_tests_without_the_test_suite():
+    with pytest.raises(rb.Refused, match="^added tests are built only by a build with the test-suite$"):
+        rb.build_manifest(F, with_test_suite=False, added_tests=("a.vo",), source_sha256=F_SOURCE_SHA256,
+                          podreport_sha256=PODREPORT_SHA256, session=SESSION, planted=None, suspend=False)
 
 
 def _block(text: str, start: str, end: str) -> str:
@@ -195,17 +245,17 @@ def _block(text: str, start: str, end: str) -> str:
 
 @pytest.mark.parametrize(
     "with_test_suite, compile_line",
-    [("0", "make -j16 " + " ".join(SEVEN)), ("1", "make -j16 all test-suite TIMED=1")],
+    [("0", "make -j16 " + " ".join(SEVEN)), ("1", "k3_build")],
 )
 def test_compile_line_and_install_loop(with_test_suite, compile_line):
-    """build.sh's own compile and install steps, run by bash with ``make`` replaced by an echo: the test-suite build
-    changes the compile line only, and both install the seven directories."""
+    """build.sh's own compile and install steps, run by bash with ``make`` replaced by an echo (and ``k3_build`` by
+    one): the test-suite build changes the compile step only, and both install the seven directories."""
     text = script("build.sh")
     assert re.findall(r"^\s*TARGETS=.*$", text, re.M) == ['TARGETS="' + " ".join(SEVEN) + '"']
     # /usr/bin/time is renamed so that $TIMEV stays empty and the echo, not a real make, runs where GNU time exists.
     steps = _block(text, "  phase compile\n", "  phase pack\n").replace("/usr/bin/time", "/nonexistent/time")
     program = (
-        "set -uo pipefail\nphase() { :; }\nmake() { printf '%s\\n' \"make $*\"; }\n"
+        "set -uo pipefail\nphase() { :; }\nmake() { printf '%s\\n' \"make $*\"; }\nk3_build() { echo k3_build; }\n"
         f'JOBS=16 TARGETS="{" ".join(SEVEN)}" WITH_TEST_SUITE={with_test_suite}\nsteps() {{\n{steps}}}\nsteps\n'
     )
     done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
@@ -230,6 +280,143 @@ def test_test_suite_build_needs_gnu_time(tmp_path, with_test_suite, has_time, re
     done = subprocess.run(["/bin/bash", "-c", program], capture_output=True, text=True, timeout=30,
                           env={"PATH": str(bin_dir)}, stdin=subprocess.DEVNULL)
     assert done.stdout.strip() == result
+
+
+@pytest.mark.parametrize("rc", [36, 37])
+def test_a_failed_k3_build_fails_the_build_with_its_code(rc):
+    steps = _block(script("build.sh"), "  phase compile\n", "  phase install\n")
+    program = (f"set -uo pipefail\nphase() {{ :; }}\nk3_build() {{ return {rc}; }}\nWITH_TEST_SUITE=1\n"
+               f'steps() {{\n{steps}  echo "not reached"\n}}\nsteps; echo "rc $?"\n')
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    assert (done.stdout, done.stderr) == (f"rc {rc}\n", "")
+
+
+def test_k3_build_runs_k3s_commands_in_order():
+    """k3_build (build.sh's text) with make, bash and python3 replaced by echoes: the eight targets, the keep-going
+    builds, each check of K3_CHECKS alone in test-suite/, each added target alone, then the inventory; commands.tsv
+    holds each command's name, directory, exit and words (the inventory helper reads it)."""
+    text = script("build.sh")
+    definitions = _block(text, 'K3_REQUIRED="', "\nmain() {")
+    program = (
+        "set -uo pipefail\nmake() { echo \"make $*\"; }\nbash() { echo \"bash $*\"; return 1; }\n"
+        "python3() { echo \"python3 $*\"; }\n" + definitions + "\n"
+        'T=$(mktemp -d)\nmkdir -p "$T/src/metarocq/test-suite" "$T/out"\n'
+        'OUT=$T/out SRC=$T/src COMMIT=0123 JOBS=16 TIMEV= ADDED_TESTS="a.vo sub/b.vo"\nunset OCAMLPATH\n'
+        'k3_build; echo "rc $?"\ncat "$T/out/k3/commands.tsv"\nrm -r "$T"\n'
+    )
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                          env={"PATH": os.environ["PATH"], "TMPDIR": os.environ.get("TMPDIR", "/tmp")})
+    assert done.stderr == ""
+    lines = done.stdout.splitlines()
+    required = "make -j16 utils common template-rocq pcuic safechecker template-pcuic safechecker-plugin quotation TIMED=1"
+    checks = ["bash check_fail_messages.sh nested_positivity.v", "bash check_fail_messages.sh positivity_red.v",
+              "bash check_fail_messages.sh template_partial.v", "bash check_fail_messages.sh prim_ops.v",
+              "bash check_assumptions.sh prim_ops_instance.v", "bash check_fail_messages.sh coind_case.v",
+              "bash check_fail_messages.sh eta_f1.v", "bash check_opaque_unreadable.sh", "make -C plugin-demo"]
+    rows = [("required", ".", 0, required), ("erasure", ".", 0, "make -k -j16 -C erasure TIMED=1"),
+            ("erasure-plugin", ".", 0, "make -k -j16 -C erasure-plugin TIMED=1"),
+            ("test-suite-makefile", ".", 0, "make -C test-suite Makefile.rocq"),
+            ("test-suite", ".", 0, "make -k -j16 -C test-suite -f Makefile.rocq TIMED=1"),
+            *((f"check-{i}", "test-suite", 0 if check.startswith("make") else 1, check) for i, check in
+              enumerate(checks, 1)),
+            ("added-1", ".", 0, "make -C test-suite -f Makefile.rocq TIMED=1 a.vo"),
+            ("added-2", ".", 0, "make -C test-suite -f Makefile.rocq TIMED=1 sub/b.vo")]
+    assert [line for line in lines if line.startswith("k3 ") and "exit" in line] == [
+        f"k3 {name} exit {rc} (log k3/{name}.log)" for name, _, rc, _ in rows]
+    tree = lines[0].split("OCAMLPATH=", 1)[1].split("/template-rocq/:", 1)[0]
+    ocamlpath = f"{tree}/template-rocq/:{tree}/safechecker-plugin/src:{tree}/erasure-plugin/src:"
+    assert lines[0] == f"k3 OCAMLPATH={ocamlpath} (inherited: unset)"
+    scratch = Path(tree).parent.parent
+    assert lines[-len(rows) - 2] == (f"python3 /scratch/k3-inventory.py write --tree={tree} --logs={scratch}/out/k3 "
+                                     f"--commit=0123 --ocamlpath={ocamlpath} --added-tests=a.vo sub/b.vo "
+                                     f"--out={scratch}/out/k3-inventory.json")
+    assert lines[-len(rows) - 1] == "rc 0"
+    assert [tuple(line.split("\t")) for line in lines[-len(rows):]] == [(n, d, str(rc), c) for n, d, rc, c in rows]
+
+
+def test_k3_checks_are_fs_test_suite_makefile_checks():
+    """K3_CHECKS (build.sh, as bash reads the array) equals the checks of F's test-suite/Makefile as the inventory
+    helper reads them (the one reader both the pod and this test use)."""
+    text = script("build.sh")
+    block = _block(text, "K3_CHECKS=(\n", "\n)\n") + "\n)\n"
+    done = subprocess.run(["bash", "-c", block + 'printf "%s\\n" "${K3_CHECKS[@]}"'], capture_output=True, text=True,
+                          timeout=30, stdin=subprocess.DEVNULL)
+    with tarfile.open(fileobj=io.BytesIO(rb.git_archive(F)), mode="r:gz") as tar:
+        makefile = tar.extractfile("metarocq/test-suite/Makefile").read().decode("utf-8")
+    assert done.stdout.splitlines() == k3.helper().makefile_checks(makefile)
+    assert len(done.stdout.splitlines()) == 9
+
+
+ADDED_SAMPLES = ["", "a.vo", "a.vo sub/b_c-2.vo", "../x.vo", "x.v", "a.vo a.vo", "*.vo", "-k.vo", "/abs.vo", "a//b.vo"]
+
+
+@pytest.mark.parametrize("value", ADDED_SAMPLES)
+def test_added_tests_rule_of_build_sh_and_of_the_renderer_agree(tmp_path, value):
+    """build.sh's own ADDED_TESTS check (its top-level block, the helper written from its heredoc and run by python3)
+    refuses exactly what the renderer refuses; a glob is not expanded (a file z.vo is there to match *.vo)."""
+    text = script("build.sh")
+    block = _block(text, 'if [ "$WITH_TEST_SUITE" = 1 ]; then\n  [ "${ADDED_TESTS+set}"', "\nphase() {")
+    block = block.replace("/scratch/k3-inventory.py", str(tmp_path / "k3-inventory.py"))
+    (tmp_path / "z.vo").write_text("")
+    program = f"WITH_TEST_SUITE=1 ADDED_TESTS={shlex.quote(value)}\n{block}\necho accepted\n"
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                          cwd=tmp_path)
+    targets = [f"--added-test={word}" for word in value.split()]
+    code, lines, _, _ = render(tmp_path, "--commit", F, "--reports", "pre-drivers", "--with-test-suite", *targets)
+    if code == 0:
+        assert (done.returncode, done.stdout) == (0, "accepted\n")
+    else:
+        why = lines[0].removeprefix("refused: --added-test ")
+        assert (done.returncode, done.stdout) == (2, f"ADDED_TESTS: {why}; refusing\n")
+    assert value not in ("../x.vo", "*.vo", "/abs.vo", "a//b.vo") or code == 1
+
+
+@pytest.mark.parametrize(
+    "with_test_suite, added, result",
+    [("1", None, (2, "ADDED_TESTS is unset: a build with the test-suite takes it (empty for none); refusing\n")),
+     ("0", "", (2, "ADDED_TESTS is given to a build without the test-suite; refusing\n")),
+     ("0", None, (0, "accepted\n"))],
+)
+def test_added_tests_only_with_the_test_suite(tmp_path, with_test_suite, added, result):
+    block = _block(script("build.sh"), 'if [ "$WITH_TEST_SUITE" = 1 ]; then\n  [ "${ADDED_TESTS+set}"', "\nphase() {")
+    block = block.replace("/scratch/k3-inventory.py", str(tmp_path / "k3-inventory.py"))
+    assign = "" if added is None else f"ADDED_TESTS={shlex.quote(added)}\n"
+    program = f"WITH_TEST_SUITE={with_test_suite}\n{assign}{block}\necho accepted\n"
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                          env={"PATH": os.environ["PATH"]})
+    assert (done.returncode, done.stdout) == result
+
+
+@pytest.mark.parametrize("main_rc", [0, 36])
+def test_work_uploads_k3s_logs_and_inventory_beside_build_json(tmp_path, main_rc):
+    """build.sh's work() with the bucket client, phase and main replaced: a k3 build uploads k3-inventory.json and each
+    file of k3/ before build.json; a failed one uploads what it has below failed/<pod>/."""
+    work = _block(script("build.sh"), "work() {\n", "\nreports_begin\n")
+    out, src = tmp_path / "out", tmp_path / "src"
+    (src / "metarocq" / "safechecker-plugin" / "src").mkdir(parents=True)
+    out.mkdir()
+    inventory = "" if main_rc else ': > "$OUT/k3-inventory.json"; touch "$OUT/ok"; '
+    program = (
+        "set -uo pipefail\nphase() { :; }\n"
+        'python3() { echo "$2 $3 ${4-}" >> "$OUT/calls"; [ "$2" = exists ] && return 1; return 0; }\n'
+        f'main() {{ mkdir -p "$OUT/k3"; : > "$OUT/k3/required.log"; : > "$OUT/k3/commands.tsv"; {inventory}'
+        f"return {main_rc}; }}\n"
+        f"{work}\n"
+        f"OUT={shlex.quote(str(out))} SRC={shlex.quote(str(src))} DEST=gs://b/d PATCH=none HOSTNAME=pod "
+        "WITH_TEST_SUITE=1\nwork\n"
+    )
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                          env={"PATH": os.environ["PATH"]})
+    assert done.returncode == main_rc, done.stdout + done.stderr
+    puts = [line.split(" ", 1)[1] for line in (out / "calls").read_text().splitlines() if line.startswith("put ")]
+    if main_rc == 0:
+        k3_puts = [f"{out}/k3-inventory.json gs://b/d/k3-inventory.json", f"{out}/k3/commands.tsv gs://b/d/k3/commands.tsv",
+                   f"{out}/k3/required.log gs://b/d/k3/required.log"]
+        assert puts[-4:] == [*k3_puts, f"{out}/build.json gs://b/d/build.json"]
+    else:
+        assert puts[-2:] == [f"{out}/k3/commands.tsv gs://b/d/failed/pod/k3/commands.tsv",
+                             f"{out}/k3/required.log gs://b/d/failed/pod/k3/required.log"]
+        assert not [put for put in puts if "k3-inventory.json" in put or "build.json" in put]
 
 
 # --- the guard read ------------------------------------------------------------------------------------------------

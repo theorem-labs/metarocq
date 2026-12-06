@@ -191,10 +191,45 @@ def test_diff_rules_names_a_rename_of_quoter_ml_and_refuses_a_line_of_another_fo
         xr.diff_rules(_diff("add-admitted").replace("\n+Proof.\n", "\n*Proof.\n"))
 
 
-@pytest.mark.parametrize("word", ["Axiom", "Parameter", "admit", "Axioms", "Parameters", "Conjecture"])
+@pytest.mark.parametrize("word", ["Axiom", "Parameter", "admit", "Axioms", "Parameters", "Conjecture", "Conjectures"])
 def test_diff_rules_names_each_hole_word(word):
     text = _diff("add-admitted").replace("+Admitted.", f"+  {word} x : nat.")
     assert [line.text for line in xr.diff_rules(text).holes] == [f"  {word} x : nat."]
+
+
+def test_diff_rules_names_an_added_conjecture_declaration():
+    """Plan v25: an added Conjecture declaration is a hole as Admitted, Axiom and Parameter are."""
+    text = _diff("add-admitted").replace("+Lemma cbn_key_eqb_refl (p : cbn_key) : cbn_key_eqb p p = true.\n+Proof.\n"
+                                         "+Admitted.\n", "+Conjecture cbn_key_eqb_refl : forall p, cbn_key_eqb p p = true.\n"
+                                         "+\n+\n")
+    assert xr.diff_rules(text).holes == (xr.DiffLine(
+        "safechecker/theories/PCUICCallByNeedEta.v", "+", 130,
+        "Conjecture cbn_key_eqb_refl : forall p, cbn_key_eqb p p = true."),)
+
+
+# --- head_changes (k3's touched-proof audit reads it) -----------------------------------------------------------------
+
+
+def test_head_changes_of_the_real_diffs():
+    assert xr.head_changes(_diff("f-against-f")) == {}
+    assert xr.head_changes(_diff("add-admitted")) == {
+        "safechecker/theories/PCUICCallByNeedEta.v": xr.HeadChanges(frozenset({130, 131, 132, 133}), frozenset())}
+    # The changed line of quoter.ml: its new text is head line 1743, its old one removed after head line 1742.
+    assert xr.head_changes(_diff("change-quoter")) == {
+        xr.QUOTER: xr.HeadChanges(frozenset({1743}), frozenset({1742}))}
+    assert xr.head_changes(_diff("add-directive")) == {
+        "safechecker-plugin/theories/Extraction.v": xr.HeadChanges(frozenset({54}), frozenset()),
+        "test-suite/trans_memo_cbn_find.v": xr.HeadChanges(frozenset({1, 2, 3, 4}), frozenset())}
+
+
+def test_head_changes_leaves_out_a_deleted_file_and_follows_a_rename():
+    deleted = ("diff --git a/test-suite/old.v b/test-suite/old.v\ndeleted file mode 100644\nindex 1111111..0000000\n"
+               "--- a/test-suite/old.v\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-Lemma a : True.\n-Proof. exact I. Qed.\n")
+    assert xr.head_changes(deleted) == {}
+    renamed = ("diff --git a/test-suite/a.v b/test-suite/b.v\nsimilarity index 90%\nrename from test-suite/a.v\n"
+               "rename to test-suite/b.v\nindex 1111111..2222222 100644\n--- a/test-suite/a.v\n+++ b/test-suite/b.v\n"
+               "@@ -2,1 +2,1 @@\n-Proof. exact I. Qed.\n+Proof. exact I. Defined.\n")
+    assert xr.head_changes(renamed) == {"test-suite/b.v": xr.HeadChanges(frozenset({2}), frozenset({1}))}
 
 
 # --- 5.8: compare_assumptions -----------------------------------------------------------------------------------------
