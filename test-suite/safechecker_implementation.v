@@ -937,6 +937,26 @@ MetaRocq Test Quoter Implementation Error
   "MetaRocq.TestSuite.safechecker_implementation.Row14.M"
   Row14.M.x.
 
+(* row14-dropped: Rocq drops the implementation of a module of a functor's
+   body that names the functor's parameter when the functor's application is
+   included (kernel/mod_declarations.ml [clean_mod_expr], Rocq #3746): the
+   module keeps its signature with no implementation, and the quoter stops. *)
+Module Row14Dropped.
+  Module Type S. Parameter x : nat. End S.
+  Module Type S'. Parameter x : nat. End S'.
+  Module B. Definition x : nat := 0. End B.
+  Module F (X : S). Module M : S' := X. End F.
+  Module P. Include F B. End P.
+  Module G (Y : S). Definition x : nat := Y.x. End G.
+  Module F2 (X : S). Module M : S' := G X. End F2.
+  Module P2. Include F2 B. End P2.
+End Row14Dropped.
+
+(* expect: SafeCheck's quoter cannot read the implementation of *)
+Fail MetaRocq SafeCheck Row14Dropped.P.M.x.
+(* expect: SafeCheck's quoter cannot read the implementation of *)
+Fail MetaRocq SafeCheck Row14Dropped.P2.M.x.
+
 (** * Row 17 — implementation body reaches signature's inductive through an alias
       (equal blocks after renaming: Include, alias implementation, functor Include) *)
 
@@ -1034,6 +1054,201 @@ End Row17FunctorTwin.
 
 (* expect: Unguarded fixpoint *)
 Fail MetaRocq SafeCheck (Row17FunctorTwin.M.bad (Row17FunctorTwin.M.c 0)).
+
+(** * Row 19 — a declaration that names [N.t] reached both through [M]'s
+      implementation and another way: the program keeps [N.t] and the
+      declaration, and [M]'s implementation names a renamed copy
+      ([<label>@<M's module path>]); two sealed modules that include the
+      same [N] each get their own renaming *)
+
+(* row19-both-functor *)
+Module Row19BothFunctor.
+  Module F (X : Row17Sig) : Row17Sig.
+    Include X.
+  End F.
+  Module M := F Row17Src.
+  Definition client : nat := Row17Src.f (Row17Src.c 4) + M.f (M.c 4).
+End Row19BothFunctor.
+
+MetaRocq SafeCheck Row19BothFunctor.client.
+(* rowShapes: row19-both-functor *)
+MetaRocq Test SafeCheck Bodyless "" Row19BothFunctor.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Src.t,MetaRocq.TestSuite.safechecker_implementation.Row17Src.f,MetaRocq.TestSuite.safechecker_implementation.Row19BothFunctor.M.t,MetaRocq.TestSuite.safechecker_implementation.Row19BothFunctor.M.f,MetaRocq.TestSuite.safechecker_implementation.Row19BothFunctor.M.f@sig,MetaRocq.TestSuite.safechecker_implementation.Row17Src.f@MetaRocq.TestSuite.safechecker_implementation.Row19BothFunctor.M"
+  ""
+  Row19BothFunctor.client.
+
+(* row19-both-include *)
+Module Row19BothInclude.
+  Module M : Row17Sig.
+    Include Row17Src.
+  End M.
+  Definition client : nat := Row17Src.f (Row17Src.c 5) + M.f (M.c 5).
+End Row19BothInclude.
+
+MetaRocq SafeCheck Row19BothInclude.client.
+(* rowShapes: row19-both-include *)
+MetaRocq Test SafeCheck Bodyless "" Row19BothInclude.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Src.t,MetaRocq.TestSuite.safechecker_implementation.Row17Src.f,MetaRocq.TestSuite.safechecker_implementation.Row19BothInclude.M.t,MetaRocq.TestSuite.safechecker_implementation.Row19BothInclude.M.f,MetaRocq.TestSuite.safechecker_implementation.Row19BothInclude.M.f@sig"
+  ""
+  Row19BothInclude.client.
+
+(* row19-two-includes *)
+Module Row19TwoIncludes.
+  Module M1 : Row17Sig.
+    Include Row17Src.
+  End M1.
+  Module M2 : Row17Sig.
+    Include Row17Src.
+  End M2.
+  Definition client : nat := M1.f (M1.c 6) + M2.f (M2.c 6).
+End Row19TwoIncludes.
+
+MetaRocq SafeCheck Row19TwoIncludes.client.
+(* rowShapes: row19-two-includes *)
+MetaRocq Test SafeCheck Bodyless "" Row19TwoIncludes.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row19TwoIncludes.M1.t,MetaRocq.TestSuite.safechecker_implementation.Row19TwoIncludes.M1.f,MetaRocq.TestSuite.safechecker_implementation.Row19TwoIncludes.M1.f@sig,MetaRocq.TestSuite.safechecker_implementation.Row19TwoIncludes.M2.t,MetaRocq.TestSuite.safechecker_implementation.Row19TwoIncludes.M2.f,MetaRocq.TestSuite.safechecker_implementation.Row19TwoIncludes.M2.f@sig"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Src.t"
+  Row19TwoIncludes.client.
+
+(** * Row 20 — an inductive of [N] that names [N.t] is never copied: it keeps
+      naming [N.t], so a body of [M]'s implementation that gives it an [M.t]
+      is refused by SafeCheck's typing (a recorded limit, like row 18) *)
+
+Module Type Row20Sig.
+  Inductive t : Set := c : nat -> t.
+  Parameter f : t -> nat.
+End Row20Sig.
+
+Module Row20Src.
+  Inductive t : Set := c : nat -> t.
+  Inductive u : Set := mk : t -> u.
+  Definition f (x : t) : nat := match mk x with mk (c n) => n end.
+End Row20Src.
+
+(* row20-inductive *)
+Module Row20Inductive.
+  Module M : Row20Sig.
+    Include Row20Src.
+  End M.
+  Definition client : nat := M.f (M.c 5).
+End Row20Inductive.
+
+(* expect: Types are not convertible *)
+Fail MetaRocq SafeCheck Row20Inductive.client.
+
+(** * Row 17 by the implementation's resolver — a body of [M] names [N.t] by
+      [N]'s own path, so no reference carries the user name [M.t]: the
+      renaming starts from the resolver of [M]'s implementation *)
+
+(* row17-resolver-include *)
+Module Row17ResolverInclude.
+  Module N.
+    Inductive t := c.
+    Definition f (x : t) : nat := 0.
+  End N.
+  Module Type T.
+    Inductive t := c.
+    Parameter g : t -> nat.
+  End T.
+  Module M : T.
+    Include N.
+    Definition g := N.f.
+  End M.
+  Definition client : nat := M.g M.c.
+End Row17ResolverInclude.
+
+MetaRocq SafeCheck Row17ResolverInclude.client.
+(* rowShapes: row17-resolver-include *)
+MetaRocq Test SafeCheck Bodyless "" Row17ResolverInclude.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17ResolverInclude.M.t,MetaRocq.TestSuite.safechecker_implementation.Row17ResolverInclude.M.g,MetaRocq.TestSuite.safechecker_implementation.Row17ResolverInclude.M.g@sig,MetaRocq.TestSuite.safechecker_implementation.Row17ResolverInclude.N.f@MetaRocq.TestSuite.safechecker_implementation.Row17ResolverInclude.M"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17ResolverInclude.N.t,MetaRocq.TestSuite.safechecker_implementation.Row17ResolverInclude.N.f"
+  Row17ResolverInclude.client.
+
+(* row17-resolver-functor: the parameter's signature [TF] states [f], which
+   [T] hides, so [F]'s body can name [X.f]. *)
+Module Row17ResolverFunctor.
+  Module Type TF.
+    Inductive t := c.
+    Parameter f : t -> nat.
+  End TF.
+  Module Type T.
+    Inductive t := c.
+    Parameter g : t -> nat.
+  End T.
+  Module N.
+    Inductive t := c.
+    Definition f (x : t) : nat := 0.
+  End N.
+  Module F (X : TF) : T.
+    Include X.
+    Definition g := X.f.
+  End F.
+  Module M := F N.
+  Definition client : nat := M.g M.c.
+End Row17ResolverFunctor.
+
+MetaRocq SafeCheck Row17ResolverFunctor.client.
+(* rowShapes: row17-resolver-functor *)
+MetaRocq Test SafeCheck Bodyless "" Row17ResolverFunctor.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17ResolverFunctor.M.t,MetaRocq.TestSuite.safechecker_implementation.Row17ResolverFunctor.M.g,MetaRocq.TestSuite.safechecker_implementation.Row17ResolverFunctor.M.g@sig,MetaRocq.TestSuite.safechecker_implementation.Row17ResolverFunctor.N.f@MetaRocq.TestSuite.safechecker_implementation.Row17ResolverFunctor.M"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17ResolverFunctor.N.t,MetaRocq.TestSuite.safechecker_implementation.Row17ResolverFunctor.N.f"
+  Row17ResolverFunctor.client.
+
+(* row17-levels (row 17's level rule): the two blocks differ only in the
+   level of their constructor's argument, which the sealing [M : T := N]
+   makes equal (Rocq compares constructor types by conversion, which adds
+   [row17_lvl_T = row17_lvl_N]; an arity is compared by cumulativity, which
+   would add only [<=], so both arities use one level).  The renaming relies
+   on that equality, so the program keeps both levels and its universe
+   constraints hold [row17_lvl_T = row17_lvl_N], which SafeCheck checks with
+   the rest of the program's universes. *)
+Universes row17_lvl_T row17_lvl_N row17_lvl_box.
+Constraint row17_lvl_T < row17_lvl_box.
+Constraint row17_lvl_N < row17_lvl_box.
+Module Row17Levels.
+  Module Type T.
+    Inductive box : Type@{row17_lvl_box} := mk : Type@{row17_lvl_T} -> box.
+    Parameter f : box -> nat.
+  End T.
+  Module N.
+    Inductive box : Type@{row17_lvl_box} := mk : Type@{row17_lvl_N} -> box.
+    Definition f (b : box) : nat := match b with mk _ => 0 end.
+  End N.
+  Module M : T := N.
+  Definition client : nat := M.f (M.mk nat).
+End Row17Levels.
+
+MetaRocq SafeCheck Row17Levels.client.
+(* rowShapes: row17-levels *)
+MetaRocq Test SafeCheck Bodyless "" Row17Levels.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Levels.M.box,MetaRocq.TestSuite.safechecker_implementation.Row17Levels.M.f,MetaRocq.TestSuite.safechecker_implementation.Row17Levels.M.f@sig"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Levels.N.box"
+  Row17Levels.client.
+MetaRocq Test SafeCheck Universe Equal "row17_lvl_T" "row17_lvl_N" Row17Levels.client.
+
+(** * Row 22 — a cycle between a signature's inductive and an
+      implementation's constant: the signature's [M.t] names [M.x], whose
+      implementation names [M.t]; SafeCheck refuses (a recorded limit) *)
+
+Module Row22.
+  Module Type T.
+    Parameter x : nat.
+    Inductive t := c : x = 0 -> t.
+  End T.
+  Module M : T.
+    Inductive t := c : 0 = 0 -> t.
+    Definition x : nat := match c eq_refl with c _ => 0 end.
+  End M.
+End Row22.
+
+(* expect: Undeclared constant *)
+Fail MetaRocq SafeCheck Row22.M.x.
 
 (** * Row 18 — implementation inductive with smaller sort or different variance
       than its signature (recorded completeness limit; fact (c) confirms Rocq

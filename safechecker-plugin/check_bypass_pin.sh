@@ -89,6 +89,9 @@ BEGIN {
   truere = "^:[ \t]*true" notid
   split("quote_constant_body quote_constant_body_aux quote_constant_entry tmQuoteConstant TmQuoteRecTransp TmQuoteConst", b, " ")
   for (k in b) banned[b[k]] = 1
+  # The arguments pinned to true, each checked once in this order.
+  npins = split("bypass implementation_view", pins, " ")
+  for (k = 1; k <= npins; k++) pinned[pins[k]] = 1
 }
 FNR == 1 {
   if (NR > 1) endfile()
@@ -109,22 +112,14 @@ FNR == 1 {
       nqtr++
       if (inwrap) { qtr_in_wrap = 1; qtrat = where }
       else fail(where ": quote_term_rec outside quote_safecheck_program (the wrapper is bypassed)")
-    } else if (tok == "bypass") {
-      nbyp++
+    } else if (tok in pinned) {
+      npinned[tok]++
       if (prevc != "~" || after !~ truere)
-        fail(where ": bypass is not passed as ~bypass:true")
+        fail(where ": " tok " is not passed as ~" tok ":true")
       else if (!inwrap)
-        fail(where ": ~bypass:true outside quote_safecheck_program")
+        fail(where ": ~" tok ":true outside quote_safecheck_program")
       else if (!qtr_in_wrap)
-        fail(where ": ~bypass:true is not an argument of the quote_term_rec in quote_safecheck_program")
-    } else if (tok == "implementation_view") {
-      nimpl++
-      if (prevc != "~" || after !~ truere)
-        fail(where ": implementation_view is not passed as ~implementation_view:true")
-      else if (!inwrap)
-        fail(where ": ~implementation_view:true outside quote_safecheck_program")
-      else if (!qtr_in_wrap)
-        fail(where ": ~implementation_view:true is not an argument of the quote_term_rec in quote_safecheck_program")
+        fail(where ": ~" tok ":true is not an argument of the quote_term_rec in quote_safecheck_program")
     } else if (tok == "quote_safecheck_program" && (prevtok == "let" || prevtok == "rec" || prevtok == "and")) {
       ndefs++
     } else if (tok in banned) {
@@ -139,10 +134,9 @@ END {
   endfile()
   if (nqtr != 1)
     fail("quote_term_rec occurs " (nqtr + 0) " times outside comments and strings (expected 1, in quote_safecheck_program)")
-  if (nbyp != 1)
-    fail("bypass occurs " (nbyp + 0) " times outside comments and strings (expected 1, as ~bypass:true in quote_safecheck_program)")
-  if (nimpl != 1)
-    fail("implementation_view occurs " (nimpl + 0) " times outside comments and strings (expected 1, as ~implementation_view:true in quote_safecheck_program)")
+  for (k = 1; k <= npins; k++)
+    if (npinned[pins[k]] != 1)
+      fail(pins[k] " occurs " (npinned[pins[k]] + 0) " times outside comments and strings (expected 1, as ~" pins[k] ":true in quote_safecheck_program)")
   if (ndefs != 1 || nregions != 1)
     fail("quote_safecheck_program is defined " (ndefs + 0) " times, " (nregions + 0) " of them at the top level (expected 1, at the top level)")
   if (bad) {

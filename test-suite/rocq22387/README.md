@@ -1,9 +1,9 @@
-# Rocq #22387 reproducers (rows 6 and 16 of the quoter's rule table)
+# Rocq #22387 reproducers (rows 6, 16 and 21 of the quoter's rule table)
 
-The two files of this directory are proofs that Rocq 9.2+rc2 accepts because of
+The files of this directory are proofs that Rocq 9.2+rc2 accepts because of
 rocq-prover/rocq#22387 (fixed by rocq-prover/rocq#22394). A Rocq with the fix refuses
-both, so the test-suite does not compile them: `test-suite/Makefile` blacklists this
-directory, and `_RocqProject.in` lists both files commented out. Run them by hand, on a
+them, so the test-suite does not compile them: `test-suite/Makefile` blacklists this
+directory, and `_RocqProject.in` lists the files commented out. Run them by hand, on a
 host whose Rocq is 9.2+rc2 (BET-1402's host H0, image `bet64-base`), with SafeCheck
 installed.
 
@@ -18,6 +18,13 @@ installed.
   a functor. In the signature `S`, `M.thm` states `0 = 1`; in the implementation's terms
   it states `1 = 1`. Row 16: SafeCheck must refuse `M.thm` with a typing error that names
   `Lib.ForgeSig.M.thm`.
+- `Row21.v` and `Row21_check.v`: the signature's constructor has no let-in, the
+  implementation's has one. Row 21: SafeCheck's quoter stops with an error that names the
+  inductive `Lib.Row21.M.T`, never an `Anomaly`. Compile `Row21.v` as step 1 says, then,
+  in this directory, with a `_RocqProject` holding the test-suite's MetaRocq flags (their
+  paths from this directory) and `-Q . Lib`, run `bash ../check_fail_messages.sh
+  Row21_check.v`: it prints `ok:` for the `(* expect: … *)` line of `Row21_check.v` and
+  exits 0.
 
 Each root is checked in two steps, in the directory that holds the file.
 

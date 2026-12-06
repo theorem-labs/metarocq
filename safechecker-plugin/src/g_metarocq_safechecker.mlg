@@ -386,6 +386,68 @@ let test_declares ~opaque_access env evm poly present absent c =
        ++ fnl () ++ str "required but not declared: " ++ pr_names missing
        ++ fnl () ++ str "declared but forbidden: " ++ pr_names forbidden)
 
+(* A quoted universe level and a quoted universe constraint, as text. *)
+let pr_quoted_level = function
+  | Universes0.Level.Coq_lzero -> str "Set"
+  | Universes0.Level.Coq_level s -> pr_string s
+  | Universes0.Level.Coq_lvar _ -> str "<bound level>"
+
+let pr_quoted_constraint ((l1, kind), l2) =
+  let rec positive = function
+    | BinNums.Coq_xH -> 1
+    | BinNums.Coq_xO p -> 2 * positive p
+    | BinNums.Coq_xI p -> 2 * positive p + 1
+  in
+  let relation =
+    match kind with
+    | Universes0.ConstraintType.Eq -> str " = "
+    | Universes0.ConstraintType.Le BinNums.Z0 -> str " <= "
+    | Universes0.ConstraintType.Le (BinNums.Zpos BinNums.Coq_xH) -> str " < "
+    | Universes0.ConstraintType.Le (BinNums.Zpos p) -> str " + " ++ Pp.int (positive p) ++ str " <= "
+    | Universes0.ConstraintType.Le (BinNums.Zneg p) -> str " - " ++ Pp.int (positive p) ++ str " <= "
+  in
+  pr_quoted_level l1 ++ relation ++ pr_quoted_level l2
+
+(* [MetaRocq Test SafeCheck Universe Equal "<u>" "<v>" c]: the universe
+   constraints of the program that SafeCheck checks for [c] hold [u = v], for
+   the global universes named [u] and [v]: a constraint [u = v] (or [v = u]),
+   or [u <= v] and [v <= u].  It prints the constraints it found; otherwise it
+   fails and prints the program's constraints on either level. *)
+let test_universe_equal ~opaque_access env evm poly u v c =
+  let level name =
+    Ast_quoter.quote_univ_level
+      (Univ.Level.make (Nametab.locate_universe (Libnames.qualid_of_string name)))
+  in
+  let qu = level u and qv = level v in
+  let (genv, _) = safecheck_quotation ~opaque_access env evm poly c in
+  let _, constraints = genv.Ast0.Env.universes in
+  let constraints = Universes0.ConstraintSet.elements constraints in
+  let same a b = Stdlib.compare a b = 0 in
+  let between ((l1, _), l2) = (same l1 qu && same l2 qv) || (same l1 qv && same l2 qu) in
+  let on_either ((l1, _), l2) = same l1 qu || same l2 qu || same l1 qv || same l2 qv in
+  let found = List.filter between constraints in
+  let holds kind from target =
+    List.exists
+      (fun ((l1, k), l2) -> same l1 from && same l2 target && same k kind) found
+  in
+  let le = Universes0.ConstraintType.Le BinNums.Z0 in
+  let equal =
+    holds Universes0.ConstraintType.Eq qu qv || holds Universes0.ConstraintType.Eq qv qu
+    || (holds le qu qv && holds le qv qu)
+  in
+  let lines cs = prlist_with_sep fnl pr_quoted_constraint cs in
+  let names =
+    str u ++ str " is " ++ pr_quoted_level qu ++ str ", " ++ str v ++ str " is " ++ pr_quoted_level qv
+  in
+  if equal then
+    Feedback.msg_info
+      (str "Universe equality test passed (" ++ names ++ str "): the program's constraints hold"
+       ++ fnl () ++ lines found)
+  else
+    CErrors.user_err
+      (str "The program's universe constraints do not hold the equality of " ++ names
+       ++ str "; its constraints on them:" ++ fnl () ++ lines (List.filter on_either constraints))
+
 (* [MetaRocq Test Quoter Implementation Error "<module>" c]: the reader of the
    implementation of [module] finds no field, once, then SafeCheck's quotation
    of [c] runs.  It passes when the quotation fails with the quoter's row-14
@@ -735,6 +797,12 @@ VERNAC COMMAND EXTEND MetaRocqTestSafeCheckProgram CLASSIFIED AS QUERY STATE opa
     let evm = Evd.from_env env in
     let c, _ = Constrintern.interp_constr env evm c in
     test_declares env evm poly present absent c
+  }
+| #[ poly = polymorphic ] [ "MetaRocq" "Test" "SafeCheck" "Universe" "Equal" string(u) string(v) constr(c) ] -> {
+    let env = Global.env () in
+    let evm = Evd.from_env env in
+    let c, _ = Constrintern.interp_constr env evm c in
+    test_universe_equal env evm poly u v c
   }
 END
 
