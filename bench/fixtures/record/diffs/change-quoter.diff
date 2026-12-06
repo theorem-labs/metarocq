@@ -1,0 +1,13 @@
+diff --git a/template-rocq/src/quoter.ml b/template-rocq/src/quoter.ml
+index 003e3e70..f81749de 100644
+--- a/template-rocq/src/quoter.ml
++++ b/template-rocq/src/quoter.ml
+@@ -1740,7 +1740,7 @@ struct
+             (fun (_qvar, uvar) -> CArray.map_to_list Q.quote_variance uvar)
+             mib.Declarations.mind_variance
+       in
+-      let bodies = List.map Q.mk_one_inductive_body (List.rev ls) in
++      let bodies = List.rev_map Q.mk_one_inductive_body ls in
+       let finite = Q.quote_mind_finiteness mib.Declarations.mind_finite in
+       let mind = Q.mk_mutual_inductive_body finite nparams paramsctx bodies uctx var in
+       ref_name, Q.mk_inductive_decl mind, acc

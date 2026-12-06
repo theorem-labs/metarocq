@@ -308,9 +308,11 @@ repository's leak check on 441 lines of task data (the object entries, check fil
 60 runs, and test literals naming the answer's library and checked roots). The tests and the check Jobs read that
 data from one tarball, `gs://theorem-build-io/results/BET-2428/bench/private-fixtures/<sha256>.tar.gz`, whose sha256
 and object name `private_fixtures.lock` pins. It holds `f_rows.json` (F's 60 rows, `make_f_rows.py`), `f-runs/` (F's
-60 run directories), `f-jobs/` (their 60 Job records, the image repository replaced) and `SOURCES.md` (the commands
-and sha256 of each copy). Objects, requires and declarations in the tests are read from it, or from `objects.json` in
-`BET2428_GT_E68F`, never written as literals; `test_private_fixtures.py::test_no_task_data_in_repo` fails on any file
+60 run directories), `f-jobs/` (their 60 Job records, the image repository replaced), `forged/` (F's reads of the 111
+forged cases on H1: `submit.py read`'s lines and each run's `record.json` and `pod.log`, which `x4_record.check_forged`
+reads) and `SOURCES.md` (the commands and sha256 of each copy). Objects, requires and declarations in the tests are
+read from it, or from `objects.json` in `BET2428_GT_E68F`, never written as literals;
+`test_private_fixtures.py::test_no_task_data_in_repo` fails on any file
 that `jj file list` lists under `bench/` and that holds an r188 object's name, the answer's library or the checked
 roots' leading word, each read from `objects.json`.
 
@@ -342,3 +344,113 @@ No Rocq source and no proof changes. The module the hooks call is `safechecker-p
 5.4). `test_probe_patch.py` runs the patch over F's real extracted files, read from `BET2428_EXTRACTED_SRC` (the
 `src/` of `extracted-src.tar.gz` of F's build, `results/BET-2428/bench/build-outputs/66799c56d6f73adcaef876c1328b96e2180c5837/`),
 each pinned by its sha256; with the variable unset the test fails, it never skips.
+
+## The probe's reading: `probe_read.py`
+
+Plan.md v20, 5.4, T4 and k1. `read_probe(output_text, samples_text, record)` reads one probe run: its `output.txt`,
+its samples (`samples.jsonl`, or the parts `samples-<n>.jsonl` joined in order) and its `record.json`
+(`check_run.read_record`). It follows `PROBE.md` (format 2) exactly: a probe line of an event, a key, a type or a value
+that file does not describe is refused with its line number, and so is format 1 (never built). Refusals (5.4): `no
+record` (absent, not `check_run`'s form, no build commit, or `rocq` did not run), `not a probe run`, a probe line that
+does not parse, an end line with no start line or two start lines open, a conversion line before any declaration, and
+`diagnostic capture`. A read gives each declaration's seconds, words, collections, heap, stack, stuck constants and
+conversions; a declaration the cap stopped is `censored`, one open when the run ended otherwise is `ended by` the T1
+verdict (BET-1402's `outcome.run_verdict` over the output's Rocq lines) and its first `Error:` message; either takes
+its counters and stuck constants from its last `gc` line. The time of an open declaration is measured from its start
+line to the run's end, the run's end being the `probe` line's time plus the record's wall seconds: the `probe` line is
+printed when the plugin loads, after `rocq` starts, so this figure can exceed the true time by the seconds before that
+load. The read also gives the slowest declaration and its share of the run's wall, the declaration the run stopped in
+(row 17's evidence reads its stuck constants), the phases, the samples or `no samples`, and the probe lines lost
+(gaps of `seq`). `read_or_refusal` gives the read or `{"refused": <reason>}`. `profile_md(reads)` renders T4's
+`profile.md`: one row per run (Job, run directory, how it ended, the slowest declaration and its share, a censored
+declaration in progress, the stage that spent most of the slowest declaration's conversions, the machine's reasons, GC
+counters, peak, stack, stuck constants; `hypothesis: no counters measured` where none were printed), then each run's
+slowest declarations and the conversion in progress at a censored run's last `gc` line.
+
+No probe run exists yet: the tests build outputs in the exact form of `bet2428_probe.ml`'s writer. The slot
+`test_probe_read.py::test_read_probe_on_the_first_real_probe_run` reads the private store's `probe/first-run/`
+(`output.txt` cut to its first and last 50 lines, `samples.jsonl`, `record.json`, `SOURCE.md`) and fails, saying so,
+until the implementer adds it in a new store version after T2's first probe run.
+
+## The record: `x4_record.py`
+
+Plan.md v20, 5.5 to 5.9, T9 and k3, k6, k7: pure functions over plain data, no command, bucket or cluster call.
+
+- `l2_margin(cpu_seconds, censored)`: 6,603 s less the CPU seconds, exact; `at most` for a run at its cap.
+- `packed_seconds(walls, expected_count, processes=16)`: longest-processing-time first over `{object: {wall_seconds,
+  censored}}`; F's 45 accepted walls give 74.573 s, which BET-1402's record v12 gives as 74.6 s (section 6, line 1285).
+- `machine_note(f_row, head_row)`: `same`, `differs: <F's>, <head's>`, or `unknown` (`unknown`, `not served`, null).
+- `diff_rules(diff_text)` over `git diff BASE..HEAD`: the added lines of `.v` files holding `Extract` or an
+  `ExtrOcaml`/`ExtrOCaml` library (`added_extractions`; a directive inside a comment too), the added lines of `.v`
+  files holding `Admitted`, `admit`, `Axiom(s)`, `Parameter(s)` or `Conjecture(s)`, each changed line and header line
+  (rename, deletion, mode) of `template-rocq/src/quoter.ml`, and the files the diff adds; any line not of git's diff
+  form is refused. `directive_refusals` holds 5.7 rows 18 and 19; `rocq_project_files` reads `_RocqProject.in`.
+- `compare_assumptions(base_out, head_out)` over two `guard.sh` output folders (`print-assumptions.out`, `.exit`,
+  `roots.txt`), read by BET-1402's `axioms.py`: the same roots and the same assumption names, or the names each lacks.
+- `check_forged(inventory, f_reads, head_reads)`: the 111 H1 runs of `forged_cases.json` (`forged_inventory` checks
+  its sha256), F's reads and the head's (`read_forged` over `submit.py read`'s line and the pod's `record.json` and
+  `pod.log`). The child commands come from `pod.log` (`runner.py:1293-1302`); `normalize_argv` maps only H1's Rocq,
+  each `-Q`/`-R` directory and the file compiled below the staging root (`bet1402_staging_root`: BET-1402's runner's
+  `<WORK>/runs/<run id>`; a head read names its own) to `<ROCQ>` and `<STAGING>/...`. Only BET-1402's `pod.log` form
+  is read: a head read of BET-2432's drivers in another form is refused (row 10) until its first real read is a
+  fixture (plan 6.2).
+- `check_record(record, objects, *, object_outcome, outcome_inputs, drivers_hours, pre_drivers_hours, diff_text,
+  rocq_project_files)`: every refusal of 5.7's rows 1 to 19 (empty: pass). BET-2432's `goal.object_outcome` and the
+  drivers' `submit.ledger_hours` are injected callables until BET-2432 merges (the module docstring gives their
+  signatures); the record's form is `RECORD_KEYS`, `OBJECT_KEYS` and `ROW_FIELDS`.
+- `row17_evidence(object, final_row, probe_read, probe_build, base_commit, *, ancestry, forms)`: 5.5's rows 1 to 9,
+  the evidence in BET-2432 plan v9's `special_evidence` shape (`base_commit`, `ancestry`, `operation_stop`). The
+  BET-2433 ancestry command and its answer are data (`ancestry_answer`): `gh pr list ... --state merged --json
+  mergeCommit` printing `[]` is no; `git merge-base --is-ancestor <merge> <base>` answers 0 yes, 1 no, and any other
+  exit stops the record with git's message (`Stopped`). The operations are matched by the kernames
+  `Corelib.Numbers.Cyclic.Int63.PrimInt63.compare`, `Corelib.Strings.PrimString.compare`, `.make`, `.sub`, not yet
+  seen in a probe run: another spelling gives `stops for another cause`, never row 17.
+
+Departures: `check_record` and `row17_evidence` take keyword arguments beyond plan 5.5's and 5.7's signatures (the
+injected callables, the diff, `_RocqProject.in`, the ancestry answer, the three forms); `row17_evidence` gives `final
+row <n> takes no row 17` for a final row of 10 or 12 to 16, which 5.5's table does not list; the diffs of
+`fixtures/record/diffs/` were made in a scratch clone, not with `git -C "$LEGION_WORKSPACE"`.
+`test_row17_evidence_reaches_object_outcome` is not written: it needs BET-2432's merged `goal.py`.
+
+## The diagnostic captures: `capture_diagnostics.py`, `diagnostic_fuel.v`, `diagnostic_stack.v`, `DiagnosticPlugin/`
+
+Plan.md v20, T3d and 5.10: two fixed captures of Rocq's own output, never comparison runs (the module docstring is
+the contract). `diagnostic_spec(preset)`: `fuel` (16 GiB stack) and `stack` (1 MiB), each 60 s and 1 GiB, every other
+preset refused before a Job.
+
+```sh
+python3 bench/capture_diagnostics.py render-plugin --commit <40 hex of bet-2428/probe> --session <id> [--stage] --out plugin.json
+python3 bench/capture_diagnostics.py render --preset fuel|stack --build-tarball results/BET-1402/builds/H1-F/metarocq.tar.gz \
+  --build-sha256 <sha256> --plugin-tarball <...-diagnostic-plugin/diagnostic-plugin.tar.gz> --plugin-sha256 <sha256> \
+  --session <id> [--stage] --out job.json
+```
+
+The plugin's build Job (`builds-bet`, kind `bet2428-bench-diagnostic-build`, 2 CPUs, 8 GiB, 1,800 s) runs
+build.sh's GCS block, `build/reports.sh` and `DiagnosticPlugin/build_job.sh`: `make` in `bench/DiagnosticPlugin` of
+the commit's `git archive`, then `diagnostic-plugin.tar.gz`, its sha256, `build.log` and `plugin.json` into
+`results/BET-2428/bench/build-outputs/<commit>-diagnostic-plugin/`. It is rendered here, not by
+`build/render_build.py`, whose Jobs are a closed table of three kinds. The capture Job (`grade`, kind
+`bet2428-bench-diagnostic`, `theorem.dev/planted: diagnostic`, deadline 1,860 s, `backoffLimit` 0) installs F's
+build over `/`, runs `/bin/sh -c 'ulimit -s <stack> && ulimit -s > stack.txt && exec rocq compile -native-compiler no
+-I <plugin>/src -Q <plugin>/theories BET2428.Diagnostic <file>'` in a leaf of 1 GiB under the 60 s cap (BET-1402's
+`runner` through `check_run.PodHost`), and writes `output.txt` and `capture.json` (`purpose: diagnostic`), each
+create-only, into `results/BET-2428/bench/diagnostics/<preset>/<pod>/`. The outcome is `fixture` only for exit status 1
+and one `Error:` block whose message is the preset's expected text; any other output, the cap, an input of another
+sha256 or a plugin that does not load is `failed`, the raw output kept. `is_diagnostic_capture` is the one test the
+comparison readers (`read_probe`, `check_record`, `row17_evidence`) use to refuse a capture.
+
+The Rocq and OCaml files are unbuilt: no Rocq build runs in the issue pod. `DiagnosticPlugin/` (a `rocq makefile`
+project: `_RocqProject`, `src/g_bet2428_diagnostic.mlg`, its `.mlpack` and `META`, `theories/Loader.v`) follows
+`safechecker-plugin` and `template-rocq`'s own code at F: `BET2428 Diagnostic Error <term>` normalizes the term,
+decodes its MetaRocq bytestring by the constructors `metarocq.string.nil` and `metarocq.string.cons` registered in
+`MetaRocq.Template.Constants`, and gives it to `CErrors.user_err`; `BET2428 Diagnostic Stack Overflow` recurses, not
+in tail position. The expected `stack` text, `Stack overflow.`, is not yet seen from this plugin: the first capture
+settles it, and until then a capture of another text fails and keeps its output.
+
+Tests (the private fixture store; `BET2428_GT_E68F`; fakes of the bucket, the pod's host and its reporter):
+
+```sh
+cd "$LEGION_WORKSPACE" && BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/gt-e68f \
+  uv run --with pytest --no-project pytest -p no:cacheprovider bench/test_x4_record.py bench/test_probe_read.py \
+  bench/test_capture_diagnostics.py -q
+```

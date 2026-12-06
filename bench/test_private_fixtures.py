@@ -188,7 +188,8 @@ def test_read_lock_refuses(tmp_path, text):
 def test_the_repository_pins_the_fetched_store():
     pinned = pf.read_lock()
     assert pf.root() == pf.store_dir(pinned.sha256)
-    assert sorted(path.name for path in pf.root().iterdir()) == [pf.MARKER, "SOURCES.md", "f-jobs", "f-runs", "f_rows.json"]
+    assert sorted(path.name for path in pf.root().iterdir()) == [pf.MARKER, "SOURCES.md", "f-jobs", "f-runs", "f_rows.json",
+                                                                 "forged"]
 
 
 def _task_words() -> set:
