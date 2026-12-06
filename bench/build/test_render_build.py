@@ -136,7 +136,23 @@ def test_build_job_is_h1f_with_the_listed_changes(tmp_path):
     assert code == 0, lines
     theirs = fixture("bet1402-H1-F.json")
     added = {f"{C}.env[{name}]" for name in ("WITH_TEST_SUITE", "IN", "DEST")}
-    assert changes(job, theirs) == COMMON_CHANGES | added
+    rule = ".spec.podFailurePolicy.rules[1]"
+    assert {p for p in changes(job, theirs) if p.startswith(rule)} == {
+        p for p in flat(job) if p.startswith(rule)
+    }
+    assert job["spec"]["podFailurePolicy"]["rules"] == [
+        {"action": "Count", "onPodConditions": [{"type": "DisruptionTarget"}]},
+        {"action": "FailJob", "onExitCodes": {"containerName": "build", "operator": "In",
+                                               "values": [2, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35,
+                                                          40, 41, 50, 51, 60, 61]}},
+    ]
+    # build.sh's shell returns (its GCS client's Python is left out) are exactly these codes besides 10, a download,
+    # which a new pod tries again; 2 is the script's own refusal of an input (`exit 2`).
+    shell = script("build.sh").replace(rb.gcs_block(script("build.sh")), "")
+    codes = {int(c) for c in re.findall(r"return (\d+)", shell)} - {10}
+    assert codes == set(rb.BUILD_DETERMINISTIC_EXITS) - {2}
+    assert re.search(r"exit 2\b", shell)
+    assert {p for p in changes(job, theirs) if not p.startswith(rule)} == COMMON_CHANGES | added
     assert job["metadata"]["generateName"] == "bet2428-bench-build-66799c56d6f7-"
     assert job["metadata"]["labels"] == {**ISSUE_LABELS, "theorem.dev/kind": "bet2428-bench-build"}
     assert job["spec"]["template"]["metadata"]["labels"] == {

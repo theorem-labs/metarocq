@@ -323,6 +323,12 @@ let conv_stage = ref (-1)
    it allows, and [conv_begin] sets it to 0. *)
 let machine_ticks = ref 0
 
+(* The machine's answer in the running conversion: [m_ran] is false until [cbn_run] answers. *)
+let m_ran = ref false
+let m_answer = ref ""
+let m_why = ref ""
+let m_steps = ref (-1)
+
 (* The two terms of the running conversion, for the heads of the [gc] line; [no_term] when none
    runs, so that the probe keeps no term alive after its conversion. *)
 let no_term = PCUICAst.Coq_tRel Datatypes.O
@@ -337,8 +343,9 @@ let gc_line now =
    | Some d ->
      f_secs w "decl_s" (now -. d.t0);
      add_conv w "decl_conv" decl_acc;
+     (* Once [cbn_run] has answered ([m_ran]), its steps are in [steps_sum]. *)
      f_int w "decl_steps"
-       (decl_acc.steps_sum + (if !conv_stage = 1 then !machine_ticks else 0));
+       (decl_acc.steps_sum + (if !conv_stage = 1 && not !m_ran then !machine_ticks else 0));
      add_stuck w "decl_stuck" decl_acc
    | None ->
      f_null w "decl_s"; f_null w "decl_conv"; f_null w "decl_steps"; f_null w "decl_stuck");
@@ -453,12 +460,6 @@ let decl_end ok =
       reset decl_acc
 
 (* ---------------------------------------------------------------- conversions and the machine *)
-
-(* The machine's answer in the running conversion: [m_ran] is false until [cbn_run] answers. *)
-let m_ran = ref false
-let m_answer = ref ""
-let m_why = ref ""
-let m_steps = ref (-1)
 
 let conv_begin t u =
   if on then begin

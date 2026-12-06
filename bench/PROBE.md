@@ -238,8 +238,8 @@ censored run is its evidence for R1.
 | `phase` | string or null | | the innermost open phase |
 | `decl`, `pos` | string, int, or null | | the open declaration; `null` when none is open |
 | `decl_s` | number or null | s | wall now minus wall at that declaration's `decl-start` |
-| `decl_conv` | object or null | | the open declaration's conversions that have returned so far, in the form of `decl-end`'s `conv`: per deciding stage the count and seconds, the refusals, the seconds per stage, the machine's answers, reasons and steps, the longest conversion. The running conversion is not in it. `null` when no declaration is open. |
-| `decl_steps` | int or null | machine steps | the open declaration's machine steps so far: `decl_conv.machine.steps_sum`, plus `conv_steps` while the running conversion is in its `machine` stage (once its `cbn_run` has returned, its steps are in `steps_sum`). The runs whose steps are unknown (`steps_unknown`) are not in it. `null` when no declaration is open. |
+| `decl_conv` | object or null | | the open declaration's counters so far, in the form of `decl-end`'s `conv`: the count and seconds per deciding stage, refusals, seconds per stage and longest conversion include only conversions that returned. The `machine` counters include each `cbn_run` as soon as it returns, even while the conversion is still in its `oracle` stage. `null` when no declaration is open. |
+| `decl_steps` | int or null | machine steps | the open declaration's machine steps so far: `decl_conv.machine.steps_sum`, plus `conv_steps` while the running conversion is in its `machine` stage and its `cbn_run` has not answered (once it has answered, its steps are in `steps_sum`). The runs whose steps are unknown (`steps_unknown`) are not in it. `null` when no declaration is open. |
 | `decl_stuck` | list or null | | the open declaration's stuck heads so far, in the form of `decl-end`'s `stuck`; `null` when no declaration is open |
 | `conv_stage` | string or null | | the stage of the conversion that is running, or `null` when none is running |
 | `conv_s` | number or null | s | wall now minus wall when that conversion started |
@@ -265,7 +265,7 @@ over F's real extracted files. The rewrites, in their order:
 | `pCUICSafeCheckerEta.ml` | `check_wf_decls` | declaration start, steps and end | `decl_start` and `fresh_done` around `check_fresh`; `decl_step` before `make_abstract_env_ext`, `check_wf_decl` and `check_prim_op_decl`; `decl_end` on the bind chain's result |
 | `pCUICTypeCheckerEta.ml` | `convert` | conversion stages and outcome | `conv_begin t0 u`, `conv_to_machine`, `conv_to_oracle`, then `conv_ok`, `conv_refused_fuel t0 u` or `conv_refused t0 u t' u'` |
 | `pCUICCallByNeedEta.ml` | `cbn_run` | machine answer, reason and steps | `machine_ok b cbn_steps s.cbn_st_steps`, or `machine_fail` with the reason's name and, for `CbnWSteps` only, `Some cbn_steps` |
-| `pCUICCallByNeedEta.ml` | `cbn_tick` | machine steps so far | `if Bet2428_probe.on then incr Bet2428_probe.machine_ticks;` at the start of the `Npos p` branch: one test and one increment for each allowed step, no allocation |
+| `pCUICCallByNeedEta.ml` | `cbn_tick` | machine steps so far | `if Bet2428_probe.on then Stdlib.incr Bet2428_probe.machine_ticks;` at the start of the `Npos p` branch: one test and one increment for each allowed step, no allocation |
 | `pCUICCallByNeedEta.ml` | `cbn_delta` | stuck machine: an axiom in the memo | `machine_stuck kn` |
 | `pCUICCallByNeedEta.ml` | `cbn_delta` | stuck machine: a constant with no body | `machine_stuck kn` |
 | `pCUICSafeReduceEta.ml` | `_reduce_stack` | stuck reducer: no denotation | `reducer_stuck Prim_no_denotation c` |
@@ -275,3 +275,9 @@ over F's real extracted files. The rewrites, in their order:
 
 Each hook is a statement of type `unit` placed before the expression it precedes, or a function that returns its
 argument (`phase`, `fresh_done`). The value that each function returns is the value that F's extraction returns.
+
+`bench/test_probe_patch.py` also scans OCaml brackets outside nested comments, strings and character literals.
+Each rewrite must preserve its original bracket balance and lowest depth. F's complete files and their patched
+copies must have balanced brackets and every top-level phrase at depth zero. Dropping one `)` from a rewrite must
+fail these checks; the test includes the missing `)` in the declaration rewrite that made the `cd5d0867` build fail.
+These are lexical checks, not an OCaml parser or typechecker.

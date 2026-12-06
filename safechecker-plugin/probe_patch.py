@@ -110,7 +110,7 @@ _DECLS = Rewrite(
             ret envcheck_monad
               (abstract_env_add_decl cf
                 (abstract_env_impl_abstract_env_struct cf x_impl) x (fst d0)
-                (snd d0))))) in
+                (snd d0)))))) in
     Bet2428_probe.decl_end
       (match bet2428_r with CorrectDecl _ -> true | EnvError _ -> false);
     bet2428_r)
@@ -257,7 +257,7 @@ let cbn_tick s =
   match s.cbn_st_steps with
   | N0 -> None
   | Npos p ->
-    if Bet2428_probe.on then incr Bet2428_probe.machine_ticks;
+    if Bet2428_probe.on then Stdlib.incr Bet2428_probe.machine_ticks;
     Some { cbn_st_heap = s.cbn_st_heap; cbn_st_next = s.cbn_st_next;
 """,
 )

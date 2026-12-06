@@ -256,6 +256,17 @@ def _container(name: str, script: str, env: list, cpu: str, memory: str, ephemer
 
 
 _COUNT_DISRUPTION = {"action": "Count", "onPodConditions": [{"type": "DisruptionTarget"}]}
+#: The exit codes of build.sh's ``main`` that fail the same way on any pod (a sha256 that is not the pinned one, a
+#: compile or install error, a smoke check that does not pass), and 2 (an input of the Job refused): a new pod would
+#: repeat the failure, so the Job fails at once. Not here, so a new pod tries again: 10 (a download failed), 3 (the
+#: output folder could not be read), 4 (an upload failed), 6 (the beat loop died) and 143 (TERM). Measured on
+#: builds-bet/bet2428-bench-build-cd5d0867a126-lcw62 (2026-12-06): a syntax error of the probe stopped the compile at
+#: exit 33, and with BET-1402's rules alone the Job made a new pod to compile it again.
+BUILD_DETERMINISTIC_EXITS = [2, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 40, 41, 50, 51, 60, 61]
+_FAIL_BUILD = {
+    "action": "FailJob",
+    "onExitCodes": {"containerName": "build", "operator": "In", "values": BUILD_DETERMINISTIC_EXITS},
+}
 
 
 def build_manifest(
@@ -291,7 +302,7 @@ def build_manifest(
         planted=planted,
         suspend=suspend,
         backoff=3,
-        failure_rules=[_COUNT_DISRUPTION],
+        failure_rules=[_COUNT_DISRUPTION, _FAIL_BUILD],
         container=_container("build", container_script(BUILD), env, "16", "64Gi", "64Gi"),
         scratch="48Gi",
     )

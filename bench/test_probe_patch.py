@@ -20,6 +20,7 @@ import subprocess
 import sys
 import types
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -100,6 +101,136 @@ def _top_level_definition(text: str, function: str) -> str:
     return text[start.start() : end.start() if end else len(text)]
 
 
+# ---------------------------------------------------------------------------------- OCaml brackets, outside literals
+#
+# The build of cd5d0867 failed on one missing ")" in a rewrite (builds-bet/bet2428-bench-build-cd5d0867a126-lcw62,
+# "Syntax error: ')' expected"). These helpers count the brackets of OCaml code as OCaml's lexer sees it: comments
+# "(* *)" nested, with string literals, quoted strings and char literals inside them lexed, so that a "*)" in a
+# string does not end a comment; string literals with their escapes; quoted strings "{id|...|id}"; char literals
+# ('(', '\'', '\123', '\xFF', '\o123'), told apart from a type variable ('a) and from the prime of an identifier (t').
+
+_KINDS = ("()", "[]", "{}")
+_OPENS = {kind[0]: kind for kind in _KINDS}
+_CLOSES = {kind[1]: kind for kind in _KINDS}
+_CHAR_LITERAL = re.compile(r"'(?:[^\\'\n]|\n|\\(?:[\\\"'ntbr ]|[0-9]{3}|x[0-9A-Fa-f]{2}|o[0-3][0-7]{2}))'")
+_QUOTED_OPEN = re.compile(r"\{([a-z_]*)\|")
+#: A line in column 0 that starts a top-level phrase of the extracted code; each one must be at depth 0.
+_TOP_LEVEL = re.compile(r"(?:let|and|type|module|exception|open|include)\b|\(\*\*")
+
+
+class Scan(NamedTuple):
+    balance: dict[str, int]  # opened minus closed, for each kind of bracket
+    lowest: dict[str, int]  # the lowest running balance of each kind
+    starts: dict[int, int]  # offset of each line that starts in code -> the total depth there
+    unterminated: str | None  # "comment" or "string" when the text ends inside one
+
+
+def _scan(text: str) -> Scan:
+    n = len(text)
+    balance = {kind: 0 for kind in _KINDS}
+    lowest = dict(balance)
+    starts: dict[int, int] = {}
+
+    def string_end(i: int) -> int | None:  # text[i] is the opening '"'
+        i += 1
+        while i < n:
+            if text[i] == "\\":
+                i += 2
+            elif text[i] == '"':
+                return i + 1
+            else:
+                i += 1
+        return None
+
+    def literal_end(i: int) -> int | None | bool:  # the end of a string, quoted string or char literal at i; False: none
+        if text[i] == '"':
+            return string_end(i)
+        quoted = _QUOTED_OPEN.match(text, i)
+        if quoted:
+            close = text.find("|" + quoted.group(1) + "}", quoted.end())
+            return None if close < 0 else close + len(quoted.group(1)) + 2
+        if text[i] == "'" and not (i > 0 and (text[i - 1].isalnum() or text[i - 1] in "_'")):
+            char = _CHAR_LITERAL.match(text, i)
+            if char:
+                return char.end()
+        return False
+
+    def comment_end(i: int) -> int | None:  # text[i:i+2] is "(*"
+        depth = 0
+        while i < n:
+            if text.startswith("(*", i):
+                depth, i = depth + 1, i + 2
+            elif text.startswith("*)", i):
+                depth, i = depth - 1, i + 2
+                if depth == 0:
+                    return i
+            else:
+                end = literal_end(i)
+                if end is None:
+                    return None
+                i = i + 1 if end is False else end
+        return None
+
+    i = 0
+    while i < n:
+        if i == 0 or text[i - 1] == "\n":
+            starts[i] = sum(balance.values())
+        if text.startswith("(*", i):
+            end = comment_end(i)
+            if end is None:
+                return Scan(balance, lowest, starts, "comment")
+            i = end
+            continue
+        end = literal_end(i)
+        if end is None:
+            return Scan(balance, lowest, starts, "string")
+        if end is not False:
+            i = end
+            continue
+        c = text[i]
+        if c in _OPENS:
+            balance[_OPENS[c]] += 1
+        elif c in _CLOSES:
+            kind = _CLOSES[c]
+            balance[kind] -= 1
+            lowest[kind] = min(lowest[kind], balance[kind])
+        i += 1
+    return Scan(balance, lowest, starts, None)
+
+
+def _rewrite_bracket_errors(before: str, after: str) -> list[str]:
+    """A rewrite's result must open and close the same brackets as its text, and reach no further out."""
+    old, new = _scan(before), _scan(after)
+    errors = [f"{name} ends inside a {scan.unterminated}" for name, scan in (("text", old), ("result", new))
+              if scan.unterminated]
+    if new.balance != old.balance:
+        errors.append(f"bracket balance {new.balance} in the result, {old.balance} in the text")
+    if new.lowest != old.lowest:
+        errors.append(f"lowest bracket depth {new.lowest} in the result, {old.lowest} in the text")
+    return errors
+
+
+def _file_bracket_errors(text: str) -> list[str]:
+    """A whole extracted file: every bracket closed, none closed before it opens, and every top-level phrase (a line
+    in column 0 that starts with ``let``, ``and``, ``type``, ``(**``, ...) at depth 0."""
+    scan = _scan(text)
+    errors = [f"ends inside a {scan.unterminated}"] if scan.unterminated else []
+    if any(scan.balance.values()) or any(scan.lowest.values()):
+        errors.append(f"bracket balance {scan.balance}, lowest {scan.lowest}")
+    for offset, depth in scan.starts.items():
+        if depth and _TOP_LEVEL.match(text, offset):
+            line = text.count("\n", 0, offset) + 1
+            errors.append(f"line {line} starts a top-level phrase at bracket depth {depth}: "
+                          f"{text[offset:text.find(chr(10), offset)]!r}")
+    return errors
+
+
+def _top_level_count(text: str) -> int:
+    scan = _scan(text)
+    return sum(1 for offset in scan.starts if _TOP_LEVEL.match(text, offset))
+
+
+
 def test_the_inputs_are_fs_extraction():
     assert sorted(F_SHA256) == FILES
     assert {name: _sha256((SRC / name).read_bytes()) for name in FILES} == F_SHA256
@@ -152,7 +283,7 @@ def test_the_tick_counts_each_allowed_step_in_one_branch(tmp_path):
     line, one test and one increment, and nothing else, and F's ``N0`` branch is left as it is."""
     rw = next(rw for rw in REWRITES if rw.function == "cbn_tick")
     before, after = rw.before.splitlines(), rw.after.splitlines()
-    hook = "    if Bet2428_probe.on then incr Bet2428_probe.machine_ticks;"
+    hook = "    if Bet2428_probe.on then Stdlib.incr Bet2428_probe.machine_ticks;"
     i = after.index(hook)
     assert after[:i] + after[i + 1 :] == before
     assert after[i - 1] == "  | Npos p ->" and after[i - 2] == "  | N0 -> None"
@@ -168,6 +299,86 @@ def test_conv_begin_keeps_the_two_terms_of_convert():
     lines = rw.after.splitlines()
     assert lines[0] == "let convert cf x_type x cO le _UU0393_ t0 u ="
     assert lines[1] == "  Bet2428_probe.conv_begin t0 u;"
+
+
+@pytest.mark.parametrize(
+    ("text", "balance", "lowest", "unterminated"),
+    [
+        (r"( [ { } ] ) [| x |]", (0, 0, 0), (0, 0, 0), None),
+        (r"let c = '(' in c", (0, 0, 0), (0, 0, 0), None),
+        (r"let q = '\'' and o = '\040' and h = '\x28' and p = '\o050' in ()", (0, 0, 0), (0, 0, 0), None),
+        (r'let s = "((\"" in ()', (0, 0, 0), (0, 0, 0), None),
+        (r"(* (* *) ) *) ()", (0, 0, 0), (0, 0, 0), None),
+        (r'(* "*)" *) ()', (0, 0, 0), (0, 0, 0), None),
+        (r"(* '\"' ( *) ()", (0, 0, 0), (0, 0, 0), None),
+        (r"let x' = (x') in f (t', u')", (0, 0, 0), (0, 0, 0), None),
+        (r"type ('a, 'b) t = ('a * 'b)", (0, 0, 0), (0, 0, 0), None),
+        (r"let s = {|(|} and t = {id|)|id} in ()", (0, 0, 0), (0, 0, 0), None),
+        (r"( [ {", (1, 1, 1), (0, 0, 0), None),
+        (r") (", (0, 0, 0), (-1, 0, 0), None),
+        (r"(* (", (0, 0, 0), (0, 0, 0), "comment"),
+        (r'"(', (0, 0, 0), (0, 0, 0), "string"),
+    ],
+)
+def test_the_scanner_counts_brackets_of_code_only(text, balance, lowest, unterminated):
+    scan = _scan(text)
+    assert (scan.balance, scan.lowest, scan.unterminated) == (
+        dict(zip(_KINDS, balance)),
+        dict(zip(_KINDS, lowest)),
+        unterminated,
+    )
+
+
+@pytest.mark.parametrize("rw", REWRITES, ids=lambda rw: f"{rw.file}:{rw.name}")
+def test_each_rewrite_keeps_the_bracket_balance(rw):
+    """Each result opens and closes the brackets its text opens and closes, per kind, and closes none further out."""
+    assert _rewrite_bracket_errors(rw.before, rw.after) == []
+
+
+def test_the_patched_files_keep_every_top_level_phrase_at_depth_zero(tmp_path):
+    """Over F's real files, as the build patches them: every bracket closed, and each top-level phrase (``let``,
+    ``and``, ``type``, ``(** val``, ...) at depth 0 and as many of them as in F's file."""
+    originals = _copy_inputs(tmp_path)
+    assert _run_patch(tmp_path).returncode == 0
+    for name in FILES:
+        original, patched = originals[name].decode(), (tmp_path / name).read_text()
+        assert _file_bracket_errors(original) == [], name
+        assert _file_bracket_errors(patched) == [], name
+        assert _top_level_count(patched) == _top_level_count(original) > 0, name
+
+
+def _without_last_close_paren(text: str) -> str:
+    i = text.rindex(")")
+    return text[:i] + text[i + 1 :]
+
+
+@pytest.mark.parametrize("rw", [rw for rw in REWRITES if ")" in rw.after], ids=lambda rw: f"{rw.file}:{rw.name}")
+def test_a_rewrite_that_drops_a_paren_is_found(tmp_path, rw):
+    """The mutant of each rewrite with its last ")" dropped: the rewrite check and the whole-file check both refuse it."""
+    mutant = rw._replace(after=_without_last_close_paren(rw.after))
+    errors = _rewrite_bracket_errors(mutant.before, mutant.after)
+    assert errors and errors[0].startswith("bracket balance ")
+    _copy_inputs(tmp_path)
+    pp.apply(tmp_path, (mutant,))
+    assert _file_bracket_errors((tmp_path / rw.file).read_text()) != []
+
+
+def test_the_rewrite_of_cd5d0867_is_refused(tmp_path):
+    """The declarations rewrite as cd5d0867 had it, one ")" short before its ``in`` (the build's syntax error)."""
+    rw = next(rw for rw in REWRITES if rw.function == "check_wf_decls")
+    assert rw.after.count("(snd d0)))))) in") == 1
+    broken = rw._replace(after=rw.after.replace("(snd d0)))))) in", "(snd d0))))) in"))
+    zero = dict(zip(_KINDS, (0, 0, 0)))
+    assert _rewrite_bracket_errors(broken.before, broken.after) == [
+        f"bracket balance {dict(zip(_KINDS, (1, 0, 0)))} in the result, {zero} in the text"
+    ]
+    _copy_inputs(tmp_path)
+    pp.apply(tmp_path, (broken,))
+    text = (tmp_path / rw.file).read_text()
+    line = text[: text.index("(** val check_wf_env :")].count("\n") + 1
+    errors = _file_bracket_errors(text)
+    assert errors[0] == f"bracket balance {dict(zip(_KINDS, (1, 0, 0)))}, lowest {zero}"
+    assert errors[1] == f"line {line} starts a top-level phrase at bracket depth 1: '(** val check_wf_env :'"
 
 
 def test_a_second_run_reports_already_made_and_writes_nothing(tmp_path):
