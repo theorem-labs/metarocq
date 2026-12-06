@@ -1,6 +1,6 @@
 (* Regression test for BET-2429 scope: the implementation view belongs to
    SafeCheck's [quote_safecheck_program] only. [MetaRocq Quote Recursively]
-   keeps F's behaviour and returns a sealed module's constant with no body
+   quotes without the implementation view and returns a sealed module's constant with no body
    (the signature's declaration). *)
 
 From MetaRocq.Utils Require Import bytestring.

@@ -5,5 +5,5 @@ From MetaRocq.Template Require Import Loader.
 From MetaRocq.SafeCheckerPlugin Require Import Loader.
 Require Lib.Row21.
 
-(* expect: SafeCheck's quoter finds a match on Lib.Row21.M.T *)
+(* expect: finds a match on Lib.Row21.M.T *)
 Fail MetaRocq SafeCheck Lib.Row21.client.

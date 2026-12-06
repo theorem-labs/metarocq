@@ -1,0 +1,16 @@
+bet2430-program 1
+root	MetaRocq.TestSuite.safechecker_program_print_lib.print_root	F:MetaRocq.TestSuite.safechecker_program_print_lib#print_root
+decl	F:MetaRocq.TestSuite.safechecker_program_print_lib#print_root	MetaRocq.TestSuite.safechecker_program_print_lib.print_root	body	MetaRocq.TestSuite.safechecker_program_print_lib
+decl	F:MetaRocq.TestSuite.safechecker_program_print_lib#print_adm	MetaRocq.TestSuite.safechecker_program_print_lib.print_adm	nobody	MetaRocq.TestSuite.safechecker_program_print_lib
+decl	F:Corelib.Init.Datatypes#IDProp	Corelib.Init.Datatypes.IDProp	body	Corelib.Init.Datatypes
+decl	F:Corelib.Init.Logic#eq	Corelib.Init.Logic.eq	body	Corelib.Init.Logic
+decl	F:Corelib.Numbers.Cyclic.Int63.PrimInt63#sub	Corelib.Numbers.Cyclic.Int63.PrimInt63.sub	nobody	Corelib.Numbers.Cyclic.Int63.PrimInt63
+decl	F:Corelib.Numbers.Cyclic.Int63.PrimInt63#eqb	Corelib.Numbers.Cyclic.Int63.PrimInt63.eqb	nobody	Corelib.Numbers.Cyclic.Int63.PrimInt63
+decl	F:Corelib.Numbers.Cyclic.Int63.PrimInt63#int	Corelib.Numbers.Cyclic.Int63.PrimInt63.int	nobody	Corelib.Numbers.Cyclic.Int63.PrimInt63
+decl	F:Corelib.Init.Datatypes#bool	Corelib.Init.Datatypes.bool	body	Corelib.Init.Datatypes
+decl	F:MetaRocq.TestSuite.safechecker_program_print_lib#print_pick	MetaRocq.TestSuite.safechecker_program_print_lib.print_pick	body	MetaRocq.TestSuite.safechecker_program_print_lib
+decl	F:MetaRocq.TestSuite.safechecker_program_print_lib#print_ax	MetaRocq.TestSuite.safechecker_program_print_lib.print_ax	nobody	MetaRocq.TestSuite.safechecker_program_print_lib
+decl	F:MetaRocq.TestSuite.safechecker_program_print_lib#print_color	MetaRocq.TestSuite.safechecker_program_print_lib.print_color	body	MetaRocq.TestSuite.safechecker_program_print_lib
+decl	F:Corelib.Init.Nat#add	Corelib.Init.Nat.add	body	Corelib.Init.Nat
+decl	F:Corelib.Init.Datatypes#nat	Corelib.Init.Datatypes.nat	body	Corelib.Init.Datatypes
+end	13

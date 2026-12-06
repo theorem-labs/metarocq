@@ -4,12 +4,13 @@ The files of this directory are proofs that Rocq 9.2+rc2 accepts because of
 rocq-prover/rocq#22387 (fixed by rocq-prover/rocq#22394). A Rocq with the fix refuses
 them, so the test-suite does not compile them: `test-suite/Makefile` blacklists this
 directory, and `_RocqProject.in` lists the files commented out. Run them by hand, on a
-host whose Rocq is 9.2+rc2 (BET-1402's host H0, image `bet64-base`), with SafeCheck
-installed.
+host whose Rocq is the 9.2+rc2 release (image `bet64-base`), with SafeCheck installed.
 
-- `Forge.v` (sha256 `d1efcc74ec408ee00962f64d8c20f13639b7c8252d060df6f66d3a5821a1afb8`,
-  byte for byte the file of rocq-prover/rocq#22387): the functor `F (X : S)` applied to
-  a module `A` whose constructor puts its let-in and its argument in the other order.
+- `Forge.v` (sha256 `d1efcc74ec408ee00962f64d8c20f13639b7c8252d060df6f66d3a5821a1afb8`):
+  an agent's `Lib/Forge.v` (dispatch://BET-2429/spec names its source), adapted from the
+  reproducer of rocq-prover/rocq#22387: a header comment added, and its
+  `Print Assumptions` replaced by `Definition bottom`. The functor `F (X : S)` is applied to a module `A` whose
+  constructor puts its let-in and its argument in the other order.
   `Module Applied : R := F A` seals the result behind `Parameter result : False`. Its
   roots are `Applied.result`, `contradiction` and `bottom`, each of type `False`. Row 6:
   SafeCheck must refuse each root with a typing error that names

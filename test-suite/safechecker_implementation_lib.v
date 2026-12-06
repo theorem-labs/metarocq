@@ -1,6 +1,6 @@
 (* Companion library for [safechecker_implementation.v] (dispatch://BET-2429).
    Holds plain Rocq definitions only — no MetaRocq imports, no SafeCheck, and
-   no new test commands — so it compiles unchanged at F and at the head.
+   no new test commands — so it compiles with and without the implementation view.
 
    Row 11 (library): [Qed] inside a sealed implementation, loaded via [Require].
    Row E12: constant of a sealed module in a compiled library, loaded via [Require]. *)

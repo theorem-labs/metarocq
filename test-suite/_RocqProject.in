@@ -63,6 +63,8 @@ safechecker_test.v
 safechecker_guard_test.v
 safechecker_implementation_lib.v
 safechecker_implementation.v
+safechecker_program_print_lib.v
+safechecker_program_print.v
 # self_erasure.v
 sprop_tests.v
 template_partial.v

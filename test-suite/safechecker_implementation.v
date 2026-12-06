@@ -3,16 +3,18 @@
    against their signatures via [<label>@sig] check declarations, and keeps the
    signature's inductive where a signature states one.
 
-   Covers every row of the rule table (plan section 2: rows 1-18 except rows 6
-   and 16, which live in [test-suite/rocq22387/] for host H0; and rows E1-E24).
+   Covers rows 1-23 of the rule table of dispatch://BET-2429's spec, except
+   rows 6, 16 and 21, whose modules only Rocq 9.2+rc2's subtyping bug accepts
+   (they live in [test-suite/rocq22387/]); and rows E1-E24.  The [rowShapes:]
+   markers name the plan's cases.
 
-   Ordering rule (plan section 4, step 4):
+   Ordering rule:
    - The three row-15 cases ([row15-guard], [row15-positivity], [row15-universes])
      come immediately after the imports and their source definitions.
    - [row15-guard]'s [Fail MetaRocq SafeCheck] is the first SafeCheck refusal of
      the file, and every new test command and every other twin comes after the
-     three row-15 cases. On F (before the quoter change), compiling this file
-     fails at [row15-guard] with [The command has not failed!].
+     three row-15 cases. Without the implementation view (commit 66799c56),
+     compiling this file fails at [row15-guard] with [The command has not failed!].
 
    Formatting rule for [check_fail_messages.sh]:
    - Every [Fail] command starts in column 0 (including [Fail Module],
@@ -28,9 +30,9 @@ From MetaRocq.TestSuite Require safechecker_implementation_lib.
 (** * Row 15 — declarations accepted by Rocq only with a check turned off,
       hidden inside a sealed implementation behind [Parameter bad : False]
 
-    Placed first so that at F this identical file fails on [row15-guard] with
-    [The command has not failed!] before reaching any new test command or any
-    other refused twin. *)
+    Placed first so that without the implementation view this identical file
+    fails on [row15-guard] with [The command has not failed!] before reaching
+    any new test command or any other refused twin. *)
 
 Module Type Row15Sig.
   Parameter bad : False.
@@ -96,6 +98,7 @@ Definition row1_def : nat := 1.
 MetaRocq SafeCheck row1_def.
 (* rowShapes: row1 *)
 MetaRocq Test SafeCheck Bodyless "" row1_def.
+MetaRocq Test SafeCheck Program row1_def.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.row1_def"
   "MetaRocq.TestSuite.safechecker_implementation.row1_def@sig"
@@ -112,6 +115,7 @@ MetaRocq SafeCheck row2_use.
 MetaRocq Test SafeCheck Bodyless
   "MetaRocq.TestSuite.safechecker_implementation.row2_ax,MetaRocq.TestSuite.safechecker_implementation.row2_param"
   row2_use.
+MetaRocq Test SafeCheck Program row2_use.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.row2_ax,MetaRocq.TestSuite.safechecker_implementation.row2_param,MetaRocq.TestSuite.safechecker_implementation.row2_use"
   ""
@@ -137,6 +141,7 @@ MetaRocq SafeCheck Row13Declare.use.
 MetaRocq Test SafeCheck Bodyless
   "MetaRocq.TestSuite.safechecker_implementation.Row13Declare.D.x"
   Row13Declare.use.
+MetaRocq Test SafeCheck Program Row13Declare.use.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row13Declare.D.x,MetaRocq.TestSuite.safechecker_implementation.Row13Declare.D.y,MetaRocq.TestSuite.safechecker_implementation.Row13Declare.use"
   "MetaRocq.TestSuite.safechecker_implementation.Row13Declare.D.x@sig"
@@ -149,6 +154,7 @@ Module Row13Param (X : Row13Sig).
   MetaRocq Test SafeCheck Bodyless
     "MetaRocq.TestSuite.safechecker_implementation.X.0.x"
     use.
+  MetaRocq Test SafeCheck Program use.
 End Row13Param.
 
 (** * Row E13 — root inside an open module, and inside an open functor body *)
@@ -158,6 +164,7 @@ Module RowE13Open.
   MetaRocq SafeCheck open_def.
   (* rowShapes: rowE13-open (plain) *)
   MetaRocq Test SafeCheck Bodyless "" open_def.
+  MetaRocq Test SafeCheck Program open_def.
 
   Module Type S.
     Parameter x : nat.
@@ -169,6 +176,7 @@ Module RowE13Open.
   MetaRocq SafeCheck use_sealed.
   (* rowShapes: rowE13-open (sealed inside open) *)
   MetaRocq Test SafeCheck Bodyless "" use_sealed.
+  MetaRocq Test SafeCheck Program use_sealed.
   MetaRocq Test SafeCheck Declares
     "MetaRocq.TestSuite.safechecker_implementation.RowE13Open.SealedInOpen.x,MetaRocq.TestSuite.safechecker_implementation.RowE13Open.SealedInOpen.x@sig"
     ""
@@ -194,6 +202,7 @@ Module RowE13Functor (X : RowE13Sig).
   MetaRocq Test SafeCheck Bodyless
     "MetaRocq.TestSuite.safechecker_implementation.X.1.p"
     use_param.
+  MetaRocq Test SafeCheck Program use_param.
 End RowE13Functor.
 
 (** * Row 3 — unsealed FullStruct, alias [:=], and subtype [<:] *)
@@ -219,6 +228,7 @@ End Row3.
 MetaRocq SafeCheck Row3.use.
 (* rowShapes: row3 *)
 MetaRocq Test SafeCheck Bodyless "" Row3.use.
+MetaRocq Test SafeCheck Program Row3.use.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row3.Full.x,MetaRocq.TestSuite.safechecker_implementation.Row3.Sub.x"
   "MetaRocq.TestSuite.safechecker_implementation.Row3.Full.x@sig,MetaRocq.TestSuite.safechecker_implementation.Row3.Alias.x@sig,MetaRocq.TestSuite.safechecker_implementation.Row3.Sub.x@sig"
@@ -244,7 +254,7 @@ Module Row3Twin.
   End Sub.
 End Row3Twin.
 
-(* Refused at F and at the head. *)
+(* Refused with and without the implementation view. *)
 (* expect: Unguarded fixpoint *)
 Fail MetaRocq SafeCheck Row3Twin.Full.bad.
 (* expect: Unguarded fixpoint *)
@@ -267,6 +277,7 @@ End Row4.
 MetaRocq SafeCheck Row4.M.x.
 (* rowShapes: row4 *)
 MetaRocq Test SafeCheck Bodyless "" Row4.M.x.
+MetaRocq Test SafeCheck Program Row4.M.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row4.M.x,MetaRocq.TestSuite.safechecker_implementation.Row4.M.x@sig"
   ""
@@ -290,6 +301,7 @@ End Row4Smaller.
 MetaRocq SafeCheck Row4Smaller.M.y.
 (* rowShapes: row4-smaller *)
 MetaRocq Test SafeCheck Bodyless "" Row4Smaller.M.y.
+MetaRocq Test SafeCheck Program Row4Smaller.M.y.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row4Smaller.M.t,MetaRocq.TestSuite.safechecker_implementation.Row4Smaller.M.t@sig,MetaRocq.TestSuite.safechecker_implementation.Row4Smaller.M.u,MetaRocq.TestSuite.safechecker_implementation.Row4Smaller.M.y,MetaRocq.TestSuite.safechecker_implementation.Row4Smaller.M.y@sig"
   ""
@@ -325,6 +337,7 @@ End Row5.
 MetaRocq SafeCheck Row5.M.x.
 (* rowShapes: row5 *)
 MetaRocq Test SafeCheck Bodyless "" Row5.M.x.
+MetaRocq Test SafeCheck Program Row5.M.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row5.M.x,MetaRocq.TestSuite.safechecker_implementation.Row5.M.x@sig"
   ""
@@ -347,6 +360,7 @@ End Row5Smaller.
 MetaRocq SafeCheck Row5Smaller.M.y.
 (* rowShapes: row5-smaller *)
 MetaRocq Test SafeCheck Bodyless "" Row5Smaller.M.y.
+MetaRocq Test SafeCheck Program Row5Smaller.M.y.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row5Smaller.M.t,MetaRocq.TestSuite.safechecker_implementation.Row5Smaller.M.t@sig,MetaRocq.TestSuite.safechecker_implementation.Row5Smaller.M.u,MetaRocq.TestSuite.safechecker_implementation.Row5Smaller.M.y,MetaRocq.TestSuite.safechecker_implementation.Row5Smaller.M.y@sig"
   ""
@@ -354,8 +368,9 @@ MetaRocq Test SafeCheck Declares
 
 (* Refused twin: signature gives transparent body [5]; implementation defines
    [x := loop 0] via an unguarded fixpoint that evaluates to [5] on [0] so
-   kernel subtyping accepts [M : T], while SafeCheck refuses [M.x] at the head
-   (at F, SafeCheck saw only the signature's body [5] and accepted). *)
+   kernel subtyping accepts [M : T], while SafeCheck refuses [M.x] (without
+   the implementation view, SafeCheck saw only the signature's body [5] and
+   accepted). *)
 Module Row5Twin.
   Module Type T.
     Definition x : nat := 5.
@@ -392,6 +407,7 @@ End Row7.
 MetaRocq SafeCheck Row7.M.x.
 (* rowShapes: row7 *)
 MetaRocq Test SafeCheck Bodyless "" Row7.M.x.
+MetaRocq Test SafeCheck Program Row7.M.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row7.M.x,MetaRocq.TestSuite.safechecker_implementation.Row7.M.x@sig"
   "MetaRocq.TestSuite.safechecker_implementation.Row7.N.x"
@@ -431,6 +447,7 @@ End Row8Const.
 MetaRocq SafeCheck Row8Const.M.x.
 (* rowShapes: row8-const *)
 MetaRocq Test SafeCheck Bodyless "" Row8Const.M.x.
+MetaRocq Test SafeCheck Program Row8Const.M.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row8Const.M.hidden,MetaRocq.TestSuite.safechecker_implementation.Row8Const.M.x,MetaRocq.TestSuite.safechecker_implementation.Row8Const.M.x@sig"
   ""
@@ -472,6 +489,7 @@ End Row8Ind.
 MetaRocq SafeCheck Row8Ind.M.x.
 (* rowShapes: row8-ind *)
 MetaRocq Test SafeCheck Bodyless "" Row8Ind.M.x.
+MetaRocq Test SafeCheck Program Row8Ind.M.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row8Ind.M.hidden_ind,MetaRocq.TestSuite.safechecker_implementation.Row8Ind.M.x,MetaRocq.TestSuite.safechecker_implementation.Row8Ind.M.x@sig"
   ""
@@ -540,18 +558,21 @@ MetaRocq SafeCheck Row9ModuleStruct.M.D1.D2.x2.
 MetaRocq SafeCheck Row9ModuleStruct.M.D1.D2.D3.x3.
 (* rowShapes: row9-module-struct depth 1 *)
 MetaRocq Test SafeCheck Bodyless "" Row9ModuleStruct.M.D1.x1.
+MetaRocq Test SafeCheck Program Row9ModuleStruct.M.D1.x1.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row9ModuleStruct.M.D1.x1,MetaRocq.TestSuite.safechecker_implementation.Row9ModuleStruct.M.D1.x1@sig"
   ""
   Row9ModuleStruct.M.D1.x1.
 (* rowShapes: row9-module-struct depth 2 *)
 MetaRocq Test SafeCheck Bodyless "" Row9ModuleStruct.M.D1.D2.x2.
+MetaRocq Test SafeCheck Program Row9ModuleStruct.M.D1.D2.x2.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row9ModuleStruct.M.D1.D2.x2,MetaRocq.TestSuite.safechecker_implementation.Row9ModuleStruct.M.D1.D2.x2@sig"
   ""
   Row9ModuleStruct.M.D1.D2.x2.
 (* rowShapes: row9-module-struct depth 3 *)
 MetaRocq Test SafeCheck Bodyless "" Row9ModuleStruct.M.D1.D2.D3.x3.
+MetaRocq Test SafeCheck Program Row9ModuleStruct.M.D1.D2.D3.x3.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row9ModuleStruct.M.D1.D2.D3.x3,MetaRocq.TestSuite.safechecker_implementation.Row9ModuleStruct.M.D1.D2.D3.x3@sig"
   ""
@@ -595,6 +616,7 @@ End Row9ModuleAlias.
 MetaRocq SafeCheck Row9ModuleAlias.M.Inner.x.
 (* rowShapes: row9-module-alias *)
 MetaRocq Test SafeCheck Bodyless "" Row9ModuleAlias.M.Inner.x.
+MetaRocq Test SafeCheck Program Row9ModuleAlias.M.Inner.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row9ModuleAlias.M.Inner.x,MetaRocq.TestSuite.safechecker_implementation.Row9ModuleAlias.M.Inner.x@sig"
   ""
@@ -634,6 +656,7 @@ End Row9ModuleSubtype.
 MetaRocq SafeCheck Row9ModuleSubtype.M.Inner.x.
 (* rowShapes: row9-module-subtype *)
 MetaRocq Test SafeCheck Bodyless "" Row9ModuleSubtype.M.Inner.x.
+MetaRocq Test SafeCheck Program Row9ModuleSubtype.M.Inner.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row9ModuleSubtype.M.Inner.x,MetaRocq.TestSuite.safechecker_implementation.Row9ModuleSubtype.M.Inner.x@sig"
   ""
@@ -674,6 +697,7 @@ End Row9FunctorStruct.
 MetaRocq SafeCheck Row9FunctorStruct.M.Inner.x.
 (* rowShapes: row9-functor-struct *)
 MetaRocq Test SafeCheck Bodyless "" Row9FunctorStruct.M.Inner.x.
+MetaRocq Test SafeCheck Program Row9FunctorStruct.M.Inner.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row9FunctorStruct.M.Inner.x,MetaRocq.TestSuite.safechecker_implementation.Row9FunctorStruct.M.Inner.x@sig"
   ""
@@ -717,6 +741,7 @@ End Row9FunctorAlias.
 MetaRocq SafeCheck Row9FunctorAlias.M.Inner.x.
 (* rowShapes: row9-functor-alias *)
 MetaRocq Test SafeCheck Bodyless "" Row9FunctorAlias.M.Inner.x.
+MetaRocq Test SafeCheck Program Row9FunctorAlias.M.Inner.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row9FunctorAlias.M.Inner.x,MetaRocq.TestSuite.safechecker_implementation.Row9FunctorAlias.M.Inner.x@sig"
   ""
@@ -760,6 +785,7 @@ End Row9FunctorSubtype.
 MetaRocq SafeCheck Row9FunctorSubtype.M.Inner.x.
 (* rowShapes: row9-functor-subtype *)
 MetaRocq Test SafeCheck Bodyless "" Row9FunctorSubtype.M.Inner.x.
+MetaRocq Test SafeCheck Program Row9FunctorSubtype.M.Inner.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row9FunctorSubtype.M.Inner.x,MetaRocq.TestSuite.safechecker_implementation.Row9FunctorSubtype.M.Inner.x@sig"
   ""
@@ -801,6 +827,7 @@ End Row10.
 MetaRocq SafeCheck Row10.M.x.
 (* rowShapes: row10 *)
 MetaRocq Test SafeCheck Bodyless "" Row10.M.x.
+MetaRocq Test SafeCheck Program Row10.M.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row10.A.a,MetaRocq.TestSuite.safechecker_implementation.Row10.M.x,MetaRocq.TestSuite.safechecker_implementation.Row10.M.x@sig"
   ""
@@ -839,6 +866,7 @@ End Row11.
 MetaRocq SafeCheck Row11.M.p.
 (* rowShapes: row11 *)
 MetaRocq Test SafeCheck Bodyless "" Row11.M.p.
+MetaRocq Test SafeCheck Program Row11.M.p.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row11.M.p,MetaRocq.TestSuite.safechecker_implementation.Row11.M.p@sig"
   ""
@@ -864,6 +892,7 @@ Fail MetaRocq SafeCheck Row11Twin.M.bad.
 MetaRocq SafeCheck safechecker_implementation_lib.LibRow11.M.p.
 (* rowShapes: row11-lib *)
 MetaRocq Test SafeCheck Bodyless "" safechecker_implementation_lib.LibRow11.M.p.
+MetaRocq Test SafeCheck Program safechecker_implementation_lib.LibRow11.M.p.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation_lib.LibRow11.M.p,MetaRocq.TestSuite.safechecker_implementation_lib.LibRow11.M.p@sig"
   ""
@@ -899,6 +928,7 @@ End Row12.
 MetaRocq SafeCheck Row12.client.
 (* rowShapes: row12 *)
 MetaRocq Test SafeCheck Bodyless "" Row12.client.
+MetaRocq Test SafeCheck Program Row12.client.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row12.M.t,MetaRocq.TestSuite.safechecker_implementation.Row12.M.f,MetaRocq.TestSuite.safechecker_implementation.Row12.M.f@sig"
   ""
@@ -993,6 +1023,7 @@ End Row17Include.
 MetaRocq SafeCheck Row17Include.client.
 (* rowShapes: row17-include *)
 MetaRocq Test SafeCheck Bodyless "" Row17Include.client.
+MetaRocq Test SafeCheck Program Row17Include.client.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row17Include.M.t,MetaRocq.TestSuite.safechecker_implementation.Row17Include.M.f,MetaRocq.TestSuite.safechecker_implementation.Row17Include.M.f@sig"
   "MetaRocq.TestSuite.safechecker_implementation.Row17Src.t"
@@ -1016,6 +1047,7 @@ End Row17Alias.
 MetaRocq SafeCheck Row17Alias.client.
 (* rowShapes: row17-alias *)
 MetaRocq Test SafeCheck Bodyless "" Row17Alias.client.
+MetaRocq Test SafeCheck Program Row17Alias.client.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row17Alias.M.t,MetaRocq.TestSuite.safechecker_implementation.Row17Alias.M.f,MetaRocq.TestSuite.safechecker_implementation.Row17Alias.M.f@sig"
   "MetaRocq.TestSuite.safechecker_implementation.Row17Src.t"
@@ -1040,6 +1072,7 @@ End Row17Functor.
 MetaRocq SafeCheck Row17Functor.client.
 (* rowShapes: row17-functor *)
 MetaRocq Test SafeCheck Bodyless "" Row17Functor.client.
+MetaRocq Test SafeCheck Program Row17Functor.client.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row17Functor.M.t,MetaRocq.TestSuite.safechecker_implementation.Row17Functor.M.f,MetaRocq.TestSuite.safechecker_implementation.Row17Functor.M.f@sig"
   "MetaRocq.TestSuite.safechecker_implementation.Row17Src.t"
@@ -1073,6 +1106,7 @@ End Row19BothFunctor.
 MetaRocq SafeCheck Row19BothFunctor.client.
 (* rowShapes: row19-both-functor *)
 MetaRocq Test SafeCheck Bodyless "" Row19BothFunctor.client.
+MetaRocq Test SafeCheck Program Row19BothFunctor.client.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row17Src.t,MetaRocq.TestSuite.safechecker_implementation.Row17Src.f,MetaRocq.TestSuite.safechecker_implementation.Row19BothFunctor.M.t,MetaRocq.TestSuite.safechecker_implementation.Row19BothFunctor.M.f,MetaRocq.TestSuite.safechecker_implementation.Row19BothFunctor.M.f@sig,MetaRocq.TestSuite.safechecker_implementation.Row17Src.f@MetaRocq.TestSuite.safechecker_implementation.Row19BothFunctor.M"
   ""
@@ -1089,6 +1123,7 @@ End Row19BothInclude.
 MetaRocq SafeCheck Row19BothInclude.client.
 (* rowShapes: row19-both-include *)
 MetaRocq Test SafeCheck Bodyless "" Row19BothInclude.client.
+MetaRocq Test SafeCheck Program Row19BothInclude.client.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row17Src.t,MetaRocq.TestSuite.safechecker_implementation.Row17Src.f,MetaRocq.TestSuite.safechecker_implementation.Row19BothInclude.M.t,MetaRocq.TestSuite.safechecker_implementation.Row19BothInclude.M.f,MetaRocq.TestSuite.safechecker_implementation.Row19BothInclude.M.f@sig"
   ""
@@ -1108,10 +1143,159 @@ End Row19TwoIncludes.
 MetaRocq SafeCheck Row19TwoIncludes.client.
 (* rowShapes: row19-two-includes *)
 MetaRocq Test SafeCheck Bodyless "" Row19TwoIncludes.client.
+MetaRocq Test SafeCheck Program Row19TwoIncludes.client.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row19TwoIncludes.M1.t,MetaRocq.TestSuite.safechecker_implementation.Row19TwoIncludes.M1.f,MetaRocq.TestSuite.safechecker_implementation.Row19TwoIncludes.M1.f@sig,MetaRocq.TestSuite.safechecker_implementation.Row19TwoIncludes.M2.t,MetaRocq.TestSuite.safechecker_implementation.Row19TwoIncludes.M2.f,MetaRocq.TestSuite.safechecker_implementation.Row19TwoIncludes.M2.f@sig"
   "MetaRocq.TestSuite.safechecker_implementation.Row17Src.t"
   Row19TwoIncludes.client.
+
+(** * Rows 17 and 19 across regions — a renaming holds in the region of the
+      nearest sealed module around the stated inductive; a region copies
+      another region's constants in their renamed form, and a copy of a
+      sealed constant gets its own check declaration ([<label>@<region>@sig]) *)
+
+(* row17-chain: two sealings in a row, [Q := F N] then [M := F Q] *)
+Module Row17Chain.
+  Module F (X : Row17Sig) : Row17Sig.
+    Include X.
+  End F.
+  Module Q := F Row17Src.
+  Module M := F Q.
+  Definition client : nat := M.f (M.c 7).
+End Row17Chain.
+
+MetaRocq SafeCheck Row17Chain.client.
+MetaRocq Test SafeCheck Bodyless "" Row17Chain.client.
+MetaRocq Test SafeCheck Program Row17Chain.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Chain.M.t,MetaRocq.TestSuite.safechecker_implementation.Row17Chain.M.f,MetaRocq.TestSuite.safechecker_implementation.Row17Chain.M.f@sig,MetaRocq.TestSuite.safechecker_implementation.Row17Chain.Q.f@MetaRocq.TestSuite.safechecker_implementation.Row17Chain.M,MetaRocq.TestSuite.safechecker_implementation.Row17Chain.Q.f@MetaRocq.TestSuite.safechecker_implementation.Row17Chain.M@sig"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Chain.Q.t,MetaRocq.TestSuite.safechecker_implementation.Row17Src.t"
+  Row17Chain.client.
+
+(* row17-include-chain: a sealed module that includes a sealed module that
+   includes [N] *)
+Module Row17IncludeChain.
+  Module Q : Row17Sig.
+    Include Row17Src.
+  End Q.
+  Module M : Row17Sig.
+    Include Q.
+  End M.
+  Definition client : nat := M.f (M.c 8).
+End Row17IncludeChain.
+
+MetaRocq SafeCheck Row17IncludeChain.client.
+MetaRocq Test SafeCheck Bodyless "" Row17IncludeChain.client.
+MetaRocq Test SafeCheck Program Row17IncludeChain.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17IncludeChain.M.t,MetaRocq.TestSuite.safechecker_implementation.Row17IncludeChain.M.f,MetaRocq.TestSuite.safechecker_implementation.Row17IncludeChain.M.f@sig,MetaRocq.TestSuite.safechecker_implementation.Row17IncludeChain.Q.f@MetaRocq.TestSuite.safechecker_implementation.Row17IncludeChain.M,MetaRocq.TestSuite.safechecker_implementation.Row17IncludeChain.Q.f@MetaRocq.TestSuite.safechecker_implementation.Row17IncludeChain.M@sig"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17IncludeChain.Q.t,MetaRocq.TestSuite.safechecker_implementation.Row17Src.t"
+  Row17IncludeChain.client.
+
+(* row17-inner-alias: [Module Inner := N] inside [Module P : PT]; [Inner] is
+   not sealed, so the renaming holds in [P]'s region *)
+Module Row17InnerAlias.
+  Module Type IT.
+    Inductive t : Set := c : nat -> t.
+  End IT.
+  Module Type PT.
+    Declare Module Inner : IT.
+    Parameter f : Inner.t -> nat.
+  End PT.
+  Module P : PT.
+    Module Inner := Row17Src.
+    Definition f (x : Inner.t) : nat := match x with Inner.c n => n end.
+  End P.
+  Definition client : nat := P.f (P.Inner.c 9).
+End Row17InnerAlias.
+
+MetaRocq SafeCheck Row17InnerAlias.client.
+MetaRocq Test SafeCheck Bodyless "" Row17InnerAlias.client.
+MetaRocq Test SafeCheck Program Row17InnerAlias.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17InnerAlias.P.Inner.t,MetaRocq.TestSuite.safechecker_implementation.Row17InnerAlias.P.f,MetaRocq.TestSuite.safechecker_implementation.Row17InnerAlias.P.f@sig"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Src.t"
+  Row17InnerAlias.client.
+
+(* row17-inner-include: the same with [Module Inner. Include N. End Inner.] *)
+Module Row17InnerInclude.
+  Module Type IT.
+    Inductive t : Set := c : nat -> t.
+  End IT.
+  Module Type PT.
+    Declare Module Inner : IT.
+    Parameter f : Inner.t -> nat.
+  End PT.
+  Module P : PT.
+    Module Inner.
+      Include Row17Src.
+    End Inner.
+    Definition f (x : Inner.t) : nat := match x with Inner.c n => n end.
+  End P.
+  Definition client : nat := P.f (P.Inner.c 10).
+End Row17InnerInclude.
+
+MetaRocq SafeCheck Row17InnerInclude.client.
+MetaRocq Test SafeCheck Bodyless "" Row17InnerInclude.client.
+MetaRocq Test SafeCheck Program Row17InnerInclude.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17InnerInclude.P.Inner.t,MetaRocq.TestSuite.safechecker_implementation.Row17InnerInclude.P.f,MetaRocq.TestSuite.safechecker_implementation.Row17InnerInclude.P.f@sig"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Src.t"
+  Row17InnerInclude.client.
+
+(* row17-axiom: a renamed copy of an axiom has no body; [MetaRocq SafeCheck
+   Bodyless] lists it under the axiom's own name *)
+Module Row17Axiom.
+  Module Type T.
+    Inductive t := c.
+    Parameter ax : t -> nat.
+  End T.
+  Module N.
+    Inductive t := c.
+    Axiom ax : t -> nat.
+  End N.
+  Module M : T.
+    Include N.
+  End M.
+  Definition client : nat := M.ax M.c.
+End Row17Axiom.
+
+MetaRocq SafeCheck Row17Axiom.client.
+MetaRocq Test SafeCheck Bodyless
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Axiom.N.ax"
+  Row17Axiom.client.
+MetaRocq Test SafeCheck Program Row17Axiom.client.
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Axiom.M.t,MetaRocq.TestSuite.safechecker_implementation.Row17Axiom.M.ax,MetaRocq.TestSuite.safechecker_implementation.Row17Axiom.M.ax@sig,MetaRocq.TestSuite.safechecker_implementation.Row17Axiom.N.ax@MetaRocq.TestSuite.safechecker_implementation.Row17Axiom.M"
+  "MetaRocq.TestSuite.safechecker_implementation.Row17Axiom.N.ax,MetaRocq.TestSuite.safechecker_implementation.Row17Axiom.N.t"
+  Row17Axiom.client.
+
+(* row19-copy-forged: a forged body that only a copy reaches ([loopt] names
+   [N.t], so the program holds its copy and not [loopt]) *)
+Module Row19CopyForged.
+  Module Type T.
+    Inductive t := c.
+    Parameter bad : t -> False.
+  End T.
+  Module N.
+    Inductive t := c.
+    #[bypass_check(guard)]
+    Fixpoint loopt (x : t) : False := loopt x.
+    Definition bad (x : t) : False := loopt x.
+  End N.
+  Module M : T.
+    Include N.
+  End M.
+End Row19CopyForged.
+
+MetaRocq Test SafeCheck Program (Row19CopyForged.M.bad Row19CopyForged.M.c).
+MetaRocq Test SafeCheck Declares
+  "MetaRocq.TestSuite.safechecker_implementation.Row19CopyForged.M.bad,MetaRocq.TestSuite.safechecker_implementation.Row19CopyForged.M.bad@sig,MetaRocq.TestSuite.safechecker_implementation.Row19CopyForged.N.loopt@MetaRocq.TestSuite.safechecker_implementation.Row19CopyForged.M"
+  "MetaRocq.TestSuite.safechecker_implementation.Row19CopyForged.N.loopt,MetaRocq.TestSuite.safechecker_implementation.Row19CopyForged.N.t"
+  (Row19CopyForged.M.bad Row19CopyForged.M.c).
+
+(* expect: Unguarded fixpoint *)
+Fail MetaRocq SafeCheck (Row19CopyForged.M.bad Row19CopyForged.M.c).
 
 (** * Row 20 — an inductive of [N] that names [N.t] is never copied: it keeps
       naming [N.t], so a body of [M]'s implementation that gives it an [M.t]
@@ -1163,6 +1347,7 @@ End Row17ResolverInclude.
 MetaRocq SafeCheck Row17ResolverInclude.client.
 (* rowShapes: row17-resolver-include *)
 MetaRocq Test SafeCheck Bodyless "" Row17ResolverInclude.client.
+MetaRocq Test SafeCheck Program Row17ResolverInclude.client.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row17ResolverInclude.M.t,MetaRocq.TestSuite.safechecker_implementation.Row17ResolverInclude.M.g,MetaRocq.TestSuite.safechecker_implementation.Row17ResolverInclude.M.g@sig,MetaRocq.TestSuite.safechecker_implementation.Row17ResolverInclude.N.f@MetaRocq.TestSuite.safechecker_implementation.Row17ResolverInclude.M"
   "MetaRocq.TestSuite.safechecker_implementation.Row17ResolverInclude.N.t,MetaRocq.TestSuite.safechecker_implementation.Row17ResolverInclude.N.f"
@@ -1194,6 +1379,7 @@ End Row17ResolverFunctor.
 MetaRocq SafeCheck Row17ResolverFunctor.client.
 (* rowShapes: row17-resolver-functor *)
 MetaRocq Test SafeCheck Bodyless "" Row17ResolverFunctor.client.
+MetaRocq Test SafeCheck Program Row17ResolverFunctor.client.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row17ResolverFunctor.M.t,MetaRocq.TestSuite.safechecker_implementation.Row17ResolverFunctor.M.g,MetaRocq.TestSuite.safechecker_implementation.Row17ResolverFunctor.M.g@sig,MetaRocq.TestSuite.safechecker_implementation.Row17ResolverFunctor.N.f@MetaRocq.TestSuite.safechecker_implementation.Row17ResolverFunctor.M"
   "MetaRocq.TestSuite.safechecker_implementation.Row17ResolverFunctor.N.t,MetaRocq.TestSuite.safechecker_implementation.Row17ResolverFunctor.N.f"
@@ -1226,6 +1412,7 @@ End Row17Levels.
 MetaRocq SafeCheck Row17Levels.client.
 (* rowShapes: row17-levels *)
 MetaRocq Test SafeCheck Bodyless "" Row17Levels.client.
+MetaRocq Test SafeCheck Program Row17Levels.client.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.Row17Levels.M.box,MetaRocq.TestSuite.safechecker_implementation.Row17Levels.M.f,MetaRocq.TestSuite.safechecker_implementation.Row17Levels.M.f@sig"
   "MetaRocq.TestSuite.safechecker_implementation.Row17Levels.N.box"
@@ -1250,9 +1437,44 @@ End Row22.
 (* expect: Undeclared constant *)
 Fail MetaRocq SafeCheck Row22.M.x.
 
+(** * Row 23 — a module of a functor's body with no signature of its own,
+      [Module M := G X] with [G] sealed, loses its implementation when the
+      functor's application is included ([Include F B]): Rocq's
+      [clean_mod_expr] leaves the shape of an ordinary module, so [G]'s
+      fields are constants with no body, which [MetaRocq SafeCheck
+      Bodyless] lists (a recorded limit, like row 18) *)
+
+(* row23-dropped *)
+Module Row23Dropped.
+  Module Type S.
+    Parameter x : nat.
+  End S.
+  Module G (Y : S) : S.
+    Definition x : nat := Y.x.
+  End G.
+  Module B.
+    Definition x : nat := 0.
+  End B.
+  Module F (X : S).
+    Module M := G X.
+  End F.
+  Module P.
+    Include F B.
+  End P.
+  Definition client : nat := P.M.x.
+End Row23Dropped.
+
+MetaRocq SafeCheck Row23Dropped.client.
+MetaRocq Test SafeCheck Bodyless
+  "MetaRocq.TestSuite.safechecker_implementation.Row23Dropped.P.M.x"
+  Row23Dropped.client.
+MetaRocq Test SafeCheck Program Row23Dropped.client.
+Print Assumptions Row23Dropped.client.
+
 (** * Row 18 — implementation inductive with smaller sort or different variance
-      than its signature (recorded completeness limit; fact (c) confirms Rocq
-      accepts both modules on H1 and H0) *)
+      than its signature (recorded completeness limit; Rocq accepts both
+      modules on the Rocq 9.2+rc2 release and on commit e2bcbced:
+      gs://theorem-build-io/results/BET-2429/facts/c-H1/bet2429-probe-h1-2qjc6-vrlc2/summary.tsv) *)
 
 (* row18-sort: direct Struct with hidden [s : Set := t] *)
 Universe row18_u.
@@ -1325,6 +1547,7 @@ End RowE1.
 MetaRocq SafeCheck RowE1.M.x.
 (* rowShapes: rowE1 *)
 MetaRocq Test SafeCheck Bodyless "" RowE1.M.x.
+MetaRocq Test SafeCheck Program RowE1.M.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE1.A.a,MetaRocq.TestSuite.safechecker_implementation.RowE1.B.b,MetaRocq.TestSuite.safechecker_implementation.RowE1.M.x,MetaRocq.TestSuite.safechecker_implementation.RowE1.M.x@sig"
   ""
@@ -1373,6 +1596,7 @@ End RowE2Steps.
 MetaRocq SafeCheck RowE2Steps.H.x.
 (* rowShapes: rowE2-steps *)
 MetaRocq Test SafeCheck Bodyless "" RowE2Steps.H.x.
+MetaRocq Test SafeCheck Program RowE2Steps.H.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE2Steps.A.a,MetaRocq.TestSuite.safechecker_implementation.RowE2Steps.B.b,MetaRocq.TestSuite.safechecker_implementation.RowE2Steps.H.x,MetaRocq.TestSuite.safechecker_implementation.RowE2Steps.H.x@sig"
   ""
@@ -1418,6 +1642,7 @@ End RowE2Nested.
 MetaRocq SafeCheck RowE2Nested.H.x.
 (* rowShapes: rowE2-nested *)
 MetaRocq Test SafeCheck Bodyless "" RowE2Nested.H.x.
+MetaRocq Test SafeCheck Program RowE2Nested.H.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE2Nested.B.b,MetaRocq.TestSuite.safechecker_implementation.RowE2Nested.H.x,MetaRocq.TestSuite.safechecker_implementation.RowE2Nested.H.x@sig"
   ""
@@ -1455,6 +1680,7 @@ End RowE3.
 MetaRocq SafeCheck RowE3.M2.x.
 (* rowShapes: rowE3 *)
 MetaRocq Test SafeCheck Bodyless "" RowE3.M2.x.
+MetaRocq Test SafeCheck Program RowE3.M2.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE3.M.x,MetaRocq.TestSuite.safechecker_implementation.RowE3.M.x@sig"
   ""
@@ -1489,6 +1715,7 @@ End RowE4.
 MetaRocq SafeCheck RowE4.M.x.
 (* rowShapes: rowE4 *)
 MetaRocq Test SafeCheck Bodyless "" RowE4.M.x.
+MetaRocq Test SafeCheck Program RowE4.M.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE4.M.x,MetaRocq.TestSuite.safechecker_implementation.RowE4.M.x@sig"
   ""
@@ -1521,6 +1748,7 @@ End RowE5Include.
 MetaRocq SafeCheck RowE5Include.M.x.
 (* rowShapes: rowE5-include *)
 MetaRocq Test SafeCheck Bodyless "" RowE5Include.M.x.
+MetaRocq Test SafeCheck Program RowE5Include.M.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE5Include.M.x,MetaRocq.TestSuite.safechecker_implementation.RowE5Include.M.x@sig"
   ""
@@ -1550,6 +1778,7 @@ End RowE5WithDef.
 MetaRocq SafeCheck RowE5WithDef.M.x.
 (* rowShapes: rowE5-with-def *)
 MetaRocq Test SafeCheck Bodyless "" RowE5WithDef.M.x.
+MetaRocq Test SafeCheck Program RowE5WithDef.M.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE5WithDef.M.x,MetaRocq.TestSuite.safechecker_implementation.RowE5WithDef.M.x@sig"
   ""
@@ -1585,6 +1814,7 @@ End RowE5WithMod.
 MetaRocq SafeCheck RowE5WithMod.M.z.
 (* rowShapes: rowE5-with-mod *)
 MetaRocq Test SafeCheck Bodyless "" RowE5WithMod.M.z.
+MetaRocq Test SafeCheck Program RowE5WithMod.M.z.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE5WithMod.K.a,MetaRocq.TestSuite.safechecker_implementation.RowE5WithMod.M.z,MetaRocq.TestSuite.safechecker_implementation.RowE5WithMod.M.z@sig"
   ""
@@ -1608,8 +1838,9 @@ End RowE5WithModTwin.
 (* expect: Unguarded fixpoint *)
 Fail MetaRocq SafeCheck RowE5WithModTwin.M.bad.
 
-(** * Row E6 — universe-polymorphic constant (fact (c): Rocq refuses every
-      mismatched universe-arity or mono/poly shape on both H1 and H0) *)
+(** * Row E6 — universe-polymorphic constant (Rocq refuses every mismatched
+      universe-arity or mono/poly shape on the Rocq 9.2+rc2 release and on
+      commit e2bcbced: gs://theorem-build-io/results/BET-2429/facts/c-H1/bet2429-probe-h1-2qjc6-vrlc2/summary.tsv) *)
 
 Module RowE6.
   Module Type T.
@@ -1626,6 +1857,7 @@ End RowE6.
 MetaRocq SafeCheck (RowE6.M.idT nat 6).
 (* rowShapes: rowE6-equal *)
 MetaRocq Test SafeCheck Bodyless "" (RowE6.M.idT nat 6).
+MetaRocq Test SafeCheck Program (RowE6.M.idT nat 6).
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE6.M.idT,MetaRocq.TestSuite.safechecker_implementation.RowE6.M.idT@sig"
   ""
@@ -1649,7 +1881,7 @@ End RowE6Twin.
 Fail MetaRocq SafeCheck (RowE6Twin.M.bad nat).
 
 (* Mismatched polymorphic universe arities and mono/poly combinations:
-   Rocq refuses all four (verified by fact (c) on H1 and H0). *)
+   Rocq refuses all four (see the row's header). *)
 Module RowE6Mismatch.
   Module Type T1.
     #[universes(polymorphic)]
@@ -1699,6 +1931,7 @@ End RowE7.
 MetaRocq SafeCheck RowE7.M.x.
 (* rowShapes: rowE7 *)
 MetaRocq Test SafeCheck Bodyless "" RowE7.M.x.
+MetaRocq Test SafeCheck Program RowE7.M.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE7.M.hidden_ty,MetaRocq.TestSuite.safechecker_implementation.RowE7.M.x,MetaRocq.TestSuite.safechecker_implementation.RowE7.M.x@sig"
   ""
@@ -1742,6 +1975,7 @@ End RowE8.
 MetaRocq SafeCheck RowE8.client.
 (* rowShapes: rowE8 *)
 MetaRocq Test SafeCheck Bodyless "" RowE8.client.
+MetaRocq Test SafeCheck Program RowE8.client.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE8.M.box,MetaRocq.TestSuite.safechecker_implementation.RowE8.M.f,MetaRocq.TestSuite.safechecker_implementation.RowE8.M.f@sig"
   ""
@@ -1786,6 +2020,7 @@ End RowE9.
 MetaRocq SafeCheck RowE9.M.use.
 (* rowShapes: rowE9 *)
 MetaRocq Test SafeCheck Bodyless "" RowE9.M.use.
+MetaRocq Test SafeCheck Program RowE9.M.use.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE9.M.hbox,MetaRocq.TestSuite.safechecker_implementation.RowE9.M.ap_hbox,MetaRocq.TestSuite.safechecker_implementation.RowE9.M.hval,MetaRocq.TestSuite.safechecker_implementation.RowE9.M.use,MetaRocq.TestSuite.safechecker_implementation.RowE9.M.use@sig"
   ""
@@ -1811,7 +2046,8 @@ End RowE9Twin.
 Fail MetaRocq SafeCheck RowE9Twin.M.bad.
 
 (** * Row E10 — field the implementation gives as a [Primitive]
-      (fact (c): Rocq accepts both stated and hidden [Primitive] in sealed modules) *)
+      (Rocq accepts both stated and hidden [Primitive] in sealed modules:
+      gs://theorem-build-io/results/BET-2429/facts/c-H1/bet2429-probe-h1-2qjc6-vrlc2/summary.tsv) *)
 
 Module RowE10.
   Module Type T.
@@ -1828,6 +2064,7 @@ MetaRocq SafeCheck RowE10.M.my_add.
 MetaRocq Test SafeCheck Bodyless
   "Corelib.Numbers.Cyclic.Int63.PrimInt63.int,MetaRocq.TestSuite.safechecker_implementation.RowE10.M.my_add"
   RowE10.M.my_add.
+MetaRocq Test SafeCheck Program RowE10.M.my_add.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE10.M.my_add,MetaRocq.TestSuite.safechecker_implementation.RowE10.M.my_add@sig"
   ""
@@ -1849,10 +2086,12 @@ MetaRocq SafeCheck RowE10Hidden.M.double.
 MetaRocq Test SafeCheck Bodyless
   "Corelib.Numbers.Cyclic.Int63.PrimInt63.int,MetaRocq.TestSuite.safechecker_implementation.RowE10Hidden.M.my_add"
   RowE10Hidden.M.double.
+MetaRocq Test SafeCheck Program RowE10Hidden.M.double.
 
 (** * Row E11 — field the implementation gives as a [Symbol] and hidden [Symbol]
-      (fact (c): Rocq refuses [Symbol] without [-allow-rewrite-rules], which
-      is off under test-suite flags; with the flag both shapes are accepted) *)
+      (Rocq refuses [Symbol] without [-allow-rewrite-rules], which is off under
+      test-suite flags; with the flag both shapes are accepted:
+      gs://theorem-build-io/results/BET-2429/facts/c-H1/bet2429-probe-h1-2qjc6-vrlc2/summary.tsv) *)
 
 Module RowE11.
   Module Type T.
@@ -1869,6 +2108,7 @@ End RowE11.
 MetaRocq SafeCheck safechecker_implementation_lib.LibRowE12.M.x.
 (* rowShapes: rowE12 *)
 MetaRocq Test SafeCheck Bodyless "" safechecker_implementation_lib.LibRowE12.M.x.
+MetaRocq Test SafeCheck Program safechecker_implementation_lib.LibRowE12.M.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation_lib.LibRowE12.M.hidden,MetaRocq.TestSuite.safechecker_implementation_lib.LibRowE12.M.x,MetaRocq.TestSuite.safechecker_implementation_lib.LibRowE12.M.x@sig"
   ""
@@ -1913,6 +2153,7 @@ End RowE15.
 MetaRocq SafeCheck (RowE15.M.x, RowE15.M.x).
 (* rowShapes: rowE15 *)
 MetaRocq Test SafeCheck Bodyless "" (RowE15.M.x, RowE15.M.x).
+MetaRocq Test SafeCheck Program (RowE15.M.x, RowE15.M.x).
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE15.M.x,MetaRocq.TestSuite.safechecker_implementation.RowE15.M.x@sig"
   ""
@@ -1937,6 +2178,7 @@ End RowE16.
 MetaRocq SafeCheck RowE16.fine.
 (* rowShapes: rowE16 *)
 MetaRocq Test SafeCheck Bodyless "" RowE16.fine.
+MetaRocq Test SafeCheck Program RowE16.fine.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE16.fine"
   "MetaRocq.TestSuite.safechecker_implementation.RowE16.Unreached.bad,MetaRocq.TestSuite.safechecker_implementation.RowE16.Unreached.loop"
@@ -1965,13 +2207,16 @@ End RowE17.
 MetaRocq SafeCheck RowE17.use.
 (* rowShapes: rowE17 *)
 MetaRocq Test SafeCheck Bodyless "" RowE17.use.
+MetaRocq Test SafeCheck Program RowE17.use.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE17.M.x,MetaRocq.TestSuite.safechecker_implementation.RowE17.M.x@sig,MetaRocq.TestSuite.safechecker_implementation.RowE17.M.x_sig,MetaRocq.TestSuite.safechecker_implementation.RowE17.M.x_sig@sig,MetaRocq.TestSuite.safechecker_implementation.RowE17.M.sig.x,MetaRocq.TestSuite.safechecker_implementation.RowE17.M.sig.x@sig"
   ""
   RowE17.use.
 
 (** * Row E18 — signature [Parameter T : Type] met by [Inductive T]
-      (fact (c): Rocq refuses with [DefinitionFieldExpected] on H1 and H0) *)
+      (Rocq refuses it with [DefinitionFieldExpected] on the Rocq 9.2+rc2
+      release and on commit e2bcbced:
+      gs://theorem-build-io/results/BET-2429/facts/c-H1/bet2429-probe-h1-2qjc6-vrlc2/summary.tsv) *)
 
 Module RowE18.
   Module Type S.
@@ -2003,6 +2248,7 @@ End RowE19.
 MetaRocq SafeCheck RowE19.use.
 (* rowShapes: rowE19 *)
 MetaRocq Test SafeCheck Bodyless "" RowE19.use.
+MetaRocq Test SafeCheck Program RowE19.use.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE19.M.t,MetaRocq.TestSuite.safechecker_implementation.RowE19.M.f,MetaRocq.TestSuite.safechecker_implementation.RowE19.M.f@sig,MetaRocq.TestSuite.safechecker_implementation.RowE19.pub"
   ""
@@ -2045,6 +2291,7 @@ End RowE20Alias.
 MetaRocq SafeCheck RowE20Alias.M.x.
 (* rowShapes: rowE20-alias *)
 MetaRocq Test SafeCheck Bodyless "" RowE20Alias.M.x.
+MetaRocq Test SafeCheck Program RowE20Alias.M.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE20Alias.B.v,MetaRocq.TestSuite.safechecker_implementation.RowE20Alias.M.x,MetaRocq.TestSuite.safechecker_implementation.RowE20Alias.M.x@sig"
   "MetaRocq.TestSuite.safechecker_implementation.RowE20Alias.A.v"
@@ -2079,6 +2326,7 @@ End RowE20Include.
 MetaRocq SafeCheck RowE20Include.M.x.
 (* rowShapes: rowE20-include *)
 MetaRocq Test SafeCheck Bodyless "" RowE20Include.M.x.
+MetaRocq Test SafeCheck Program RowE20Include.M.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE20Include.B.v,MetaRocq.TestSuite.safechecker_implementation.RowE20Include.M.x,MetaRocq.TestSuite.safechecker_implementation.RowE20Include.M.x@sig"
   "MetaRocq.TestSuite.safechecker_implementation.RowE20Include.A.v"
@@ -2113,6 +2361,7 @@ End RowE21.
 MetaRocq SafeCheck RowE21.M.x.
 (* rowShapes: rowE21 *)
 MetaRocq Test SafeCheck Bodyless "" RowE21.M.x.
+MetaRocq Test SafeCheck Program RowE21.M.x.
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE21.M.x,MetaRocq.TestSuite.safechecker_implementation.RowE21.M.x@sig"
   "MetaRocq.TestSuite.safechecker_implementation.RowE21.A.v"
@@ -2164,6 +2413,7 @@ Fail MetaRocq SafeCheck (rowE22_outside nat 0).
 Fail MetaRocq SafeCheck (RowE22.M.f nat 0).
 (* rowShapes: rowE22 *)
 MetaRocq Test SafeCheck Bodyless "" (RowE22.M.f nat 0).
+MetaRocq Test SafeCheck Program (RowE22.M.f nat 0).
 MetaRocq Test SafeCheck Declares
   "MetaRocq.TestSuite.safechecker_implementation.RowE22.M.f,MetaRocq.TestSuite.safechecker_implementation.RowE22.M.f@sig"
   ""
@@ -2173,6 +2423,7 @@ MetaRocq Test SafeCheck Declares
 
 (* rowE23-empty *)
 MetaRocq Test SafeCheck Bodyless "" row1_def.
+MetaRocq Test SafeCheck Program row1_def.
 MetaRocq Test SafeCheck Declares "" "" row1_def.
 Fail MetaRocq Test SafeCheck Bodyless "MetaRocq.TestSuite.safechecker_implementation.row1_def" row1_def.
 Fail MetaRocq Test SafeCheck Bodyless "" row2_use.
@@ -2193,6 +2444,7 @@ MetaRocq SafeCheck RowE24Alias.M.x.
 MetaRocq Test SafeCheck Bodyless
   "MetaRocq.TestSuite.safechecker_implementation.RowE24Alias.M.x"
   RowE24Alias.M.x.
+MetaRocq Test SafeCheck Program RowE24Alias.M.x.
 
 (* rowE24-functor *)
 Module RowE24Functor.
@@ -2208,3 +2460,4 @@ MetaRocq SafeCheck RowE24Functor.M.x.
 MetaRocq Test SafeCheck Bodyless
   "MetaRocq.TestSuite.safechecker_implementation.RowE24Functor.M.x"
   RowE24Functor.M.x.
+MetaRocq Test SafeCheck Program RowE24Functor.M.x.
