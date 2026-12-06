@@ -191,7 +191,7 @@ python3 bench/workbench.py stop --intent <id>
 
 **`workbench.sh`** (in the Job only): build.sh's phases start, inputs, env, deps-check, extlib, equations and configure,
 with their commands and exit codes (the tree is copied to `/scratch/pristine` before configure); then
-`make -j"$JOBS" all TIMED=1`, uploaded as `base/log.txt` and `base/exit.json` (`{exit, seconds, commit}`), and the line
+`make -j"$JOBS" $TARGETS TIMED=1` (build.sh's seven TARGETS; at F the root `all` fails in `erasure/`), uploaded as `base/log.txt` and `base/exit.json` (`{exit, seconds, commit}`), and the line
 `workbench base exit <rc> seconds <s>` (a failed base build ends the work, exit 33). Then the loop over
 n = 1, 2, ...: the object `stop` ends it (`workbench stop`, exit 0); past `WB_SECONDS` it ends (`workbench out of time`,
 exit 0, and a request found then is not started); request `<n>.tar.gz` is processed, then n + 1; else

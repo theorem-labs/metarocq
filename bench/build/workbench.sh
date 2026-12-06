@@ -14,7 +14,9 @@
 # 1. prepare: build.sh's phases start, inputs, env, deps-check, extlib, equations and configure, with the same
 #    commands and exit codes (TIMED=1 needs GNU time, so its check is not tied to a test-suite build here); the
 #    extracted tree is copied to /scratch/pristine (`cp -a`) before configure.
-# 2. base: `make -j"$JOBS" all TIMED=1` in the tree, its output to the pod log and to base/log.txt; then base/exit.json
+# 2. base: `make -j"$JOBS" $TARGETS TIMED=1` in the tree (build.sh's seven TARGETS: at F the root `all` fails in
+#    erasure/, which no target of the checker needs: workbench da8f74685bed's base log), its output
+#    to the pod log and to base/log.txt; then base/exit.json
 #    {exit, seconds, commit} and the line `workbench base exit <rc> seconds <s>`. A failed base build ends the work
 #    with exit 33.
 # 3. the loop, n = 1, 2, ...: WB_IN/<intent>/stop there: `workbench stop`, exit 0. Past WB_SECONDS: `workbench out of
@@ -509,11 +511,14 @@ prepare() {
   ./configure.sh local || return 32
 }
 
+# build.sh's TARGETS: the checker and its plugin, without erasure/ (it does not build at F on H1).
+TARGETS="utils common template-rocq pcuic safechecker template-pcuic safechecker-plugin"
+
 base() {
   local start rc seconds
   phase base
   start=$(date +%s)
-  ( cd "$SRC/metarocq" && make -j"$JOBS" all TIMED=1 ) 2>&1 | tee "$OUT/base.log"; rc=${PIPESTATUS[0]}
+  ( cd "$SRC/metarocq" && make -j"$JOBS" $TARGETS TIMED=1 ) 2>&1 | tee "$OUT/base.log"; rc=${PIPESTATUS[0]}
   seconds=$(( $(date +%s) - start ))
   put "$OUT/base.log" "$WB_OUT/$BET2428_INTENT/base/log.txt" || return 4
   python3 "$WB_HELPER" base-record --exit "$rc" --seconds "$seconds" --commit "$COMMIT" --out "$OUT/base-exit.json" || return 5
