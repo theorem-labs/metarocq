@@ -18,6 +18,12 @@ prelude, then :data:`BOOTSTRAP`, which downloads the staged driver files and run
 API), ``BET2428_PROBE=1`` for a probe build (``--probe``), ``NODE_NAME``, and the intent's entries
 (``ledger.stamp_intent``).
 
+``--sample N`` (default 1; plan.md v23, "Independent samples and historical records") gives each run of the Job its
+independent sample index: the config (format ``check_run.CONFIG_FORMAT``) carries it in each run, and the run id
+(``check_run.run_id``), so the run directory and the annotation, carries it: sample 1's run id has no suffix (every run
+before the sample index had that one), sample 2 and above end in ``-sample<N>``. A retry of a sample renders the same
+index; the full-object probe that a declaration run names by default is sample 1's.
+
 ``--stage`` first writes, create-only (an object there with other bytes is refused; ``render_build.stage``),
 ``check_run.py`` and ``podreport.py`` of ``bench/``, BET-1402's ``runner.py`` and ``setup_gate.py`` and
 ``answers/r188/objects.json`` at ``e68f6769c57e`` (``git show``), and the private fixture store's ``f_rows.json``
@@ -72,6 +78,7 @@ REPORTS = {folder.rstrip("/").rsplit("/", 1)[-1]: folder for folder in ledger.FO
 _SESSION = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _SECONDS = re.compile(r"[0-9]+")
+_SAMPLE = re.compile(r"[1-9][0-9]*")
 
 #: The pod's bootstrap (standard library, H1's ``python3``): each driver file of ``BET2428_CONFIG`` downloaded with the
 #: metadata server's token into ``DEST``. ``check_run.py`` and ``podreport.py`` are required (4: not downloaded, 5:
@@ -268,12 +275,18 @@ def read_build(bucket: ledger.Bucket, tarball: str, sha256: str) -> Build:
 
 def make_runs(
     objects: Sequence[str], *, kind: str, profile: str, declaration: str | None, probe_run: str | None,
-    planted_cap: int | None, build: Build, entries: Mapping, rows: Mapping
+    planted_cap: int | None, build: Build, entries: Mapping, rows: Mapping, sample: int
 ) -> list:
-    """The config's runs (``check_run.parse_config``), in the order given, each checked here by the pod's own rules
-    (``check_run.declaration_refusal`` and ``caps_refusal``) so a render the pod would refuse is refused first."""
+    """The config's runs (``check_run.parse_config``), in the order given, each of sample ``sample`` and checked here
+    by the pod's own rules (``check_run.sample_problem``, ``run_id``, ``declaration_refusal`` and ``caps_refusal``) so
+    a render the pod would refuse is refused first. A declaration run's probe run is ``probe_run``, else the object's
+    full-object probe of sample 1 at the build (``kind=object``, ``profile=none``, cap 19,780 s), whatever its own
+    sample."""
     runner = bet1402.load("runner")
     planted = None if planted_cap is None else "cap"
+    problem = check_run.sample_problem(sample)
+    if problem is not None:
+        raise Refused(f"--sample: {problem}")
     if len(set(objects)) != len(objects):
         raise Refused(f"an object is named twice: {', '.join(objects)}")
     runs = []
@@ -282,7 +295,13 @@ def make_runs(
             raise Refused(f"--object {name!r} is not one of the 60 objects of answers/r188/objects.json")
         probe = probe_run
         if kind == check_run.DECLARATION and probe is None:
-            probe = check_run.run_id(build.commit, name, check_run.OBJECT, None, check_run.NONE, check_run.TIME_CAP_SECONDS)
+            probe = check_run.run_id(build.commit, name, check_run.OBJECT, None, check_run.NONE,
+                                     check_run.TIME_CAP_SECONDS, sample=1)
+        if probe is not None:
+            try:
+                check_run.read_run_id(probe)
+            except ValueError as error:
+                raise Refused(f"--probe-run: {error}") from None
         if check_run.declaration_refusal(kind, declaration, probe, runner.QUALID, commit=build.commit, object_name=name):
             raise Refused(f"--declaration {declaration!r} with --probe-run {probe!r} is refused for kind {kind} of {name}")
         if kind == check_run.DECLARATION and planted_cap is not None:
@@ -291,8 +310,13 @@ def make_runs(
         caps = {"time_seconds": time_cap, "memory_bytes": rows[name]["caps"]["memory_bytes"]} if name in rows else None
         if check_run.caps_refusal(kind, caps, planted, rows.get(name)):
             raise Refused(f"the caps {caps} of {name} are refused (5.2)")
+        try:
+            rid = check_run.run_id(build.commit, name, kind, declaration, profile, time_cap, sample=sample)
+        except ValueError as error:
+            raise Refused(f"the run id of {name}, sample {sample}: {error}") from None
         runs.append({
-            "run_id": check_run.run_id(build.commit, name, kind, declaration, profile, time_cap),
+            "run_id": rid,
+            "sample": sample,
             "object": name,
             "object_entry": entries[name],
             "kind": kind,
@@ -314,7 +338,7 @@ def config_doc(runs: list, build: Build, staged: Mapping[str, bytes], tree: Mapp
     tree (``answers/r188/compile.json``'s), ``objects.json`` and ``f_rows.json``, and the four driver files."""
     submit = bet1402.load("submit")
     return {
-        "format": check_run.FORMAT,
+        "format": check_run.CONFIG_FORMAT,
         "bucket": check_run.BUCKET,
         "image_digest": h1.IMAGE_DIGEST,
         "child_env": dict(submit.HOSTS["H1"]["child_env"]),
@@ -505,6 +529,13 @@ def _seconds(value: str | None, what: str) -> int | None:
     return int(value)
 
 
+def _sample(value: str) -> int:
+    """``--sample``'s text: a whole number of 1 or more in decimal, no sign, space or leading zero (1 when absent)."""
+    if not _SAMPLE.fullmatch(value):
+        raise Refused(f"--sample: sample {value!r} is not a whole number of 1 or more")
+    return int(value)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="render_job.py", description=__doc__.split("\n\n")[0], allow_abbrev=False)
     parser.add_argument("--object", action="append", required=True, help="an object of answers/r188/objects.json (repeat: runs in this order)")
@@ -512,7 +543,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", choices=check_run.PROFILES, required=True)
     parser.add_argument("--declaration", help="kind declaration: the qualified name to check alone")
     parser.add_argument("--probe-run", help="kind declaration: the probe run that names it (default: the object's "
-                                            "kind=object profile=none run at the build, cap 19780)")
+                                            "kind=object profile=none run of sample 1 at the build, cap 19780)")
+    parser.add_argument("--sample", default="1", metavar="N",
+                        help="the independent sample's index, 1 or more (default 1: the run id and directory every run "
+                             "had before the sample index; N >= 2 appends -sample<N> to the run id)")
     parser.add_argument("--build-tarball", required=True, help="the build's metarocq.tar.gz, an object of the bucket")
     parser.add_argument("--build-sha256", required=True, help="the tarball's sha256")
     parser.add_argument("--probe", action="store_true", help="the build is a probe build: BET2428_PROBE=1")
@@ -548,6 +582,7 @@ def main(
         folder = REPORTS[args.reports]
         if not _SESSION.fullmatch(args.session):
             raise Refused(f"--session {args.session!r} is not an omp session id")
+        sample = _sample(args.sample)
         planted_deadline = _seconds(args.planted_deadline, "--planted-deadline")
         planted_cap = _seconds(args.planted_cap, "--planted-cap")
         if planted_cap is not None and planted_cap >= check_run.TIME_CAP_SECONDS:
@@ -565,7 +600,8 @@ def main(
         bucket = bucket or ledger.GcloudBucket()
         build = read_build(bucket, args.build_tarball, args.build_sha256)
         runs = make_runs(args.object, kind=args.kind, profile=args.profile, declaration=args.declaration,
-                         probe_run=args.probe_run, planted_cap=planted_cap, build=build, entries=entries, rows=rows)
+                         probe_run=args.probe_run, planted_cap=planted_cap, build=build, entries=entries, rows=rows,
+                         sample=sample)
         timed = [DeadlineRun(run["object"], run["kind"], run["caps"]["time_seconds"], rows.get(run["object"]), args.rerun)
                  for run in runs]
         computed = job_deadline_for(timed)
@@ -599,7 +635,8 @@ def main(
         + (f", instance type {instance_type}" if instance_type else ""))
     say(f"build {gs(build.object)} sha256 {build.sha256}, commit {build.commit}, build.json sha256 {build.build_json_sha256}")
     for run in runs:
-        say(f"run {run['run_id']}: caps {run['caps']}, run directory {gs(check_run.run_dir(run['run_id']))}")
+        say(f"run {run['run_id']}: sample {run['sample']}, caps {run['caps']}, run directory "
+            f"{gs(check_run.run_dir(run['run_id']))}")
     say("staged files: " + "; ".join(f"{gs(name)} sha256 {hashlib.sha256(body).hexdigest()}" for name, body in objects)
         + ("" if args.stage else " (not staged here: --stage writes them, create-only)"))
     out_path = args.out.resolve()

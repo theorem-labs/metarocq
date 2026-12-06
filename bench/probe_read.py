@@ -8,12 +8,14 @@ start with the prefix) are the base's output: the verdict is BET-1402's T1 (``ou
 the record. The samples are ``check_run``'s sampler's (``samples.jsonl``, or the parts ``samples-<n>.jsonl`` joined
 in order); the record is ``check_run``'s ``record.json``, read by ``check_run.read_record``, its one reader.
 
-A read (plain data, the shape ``x4_record.row17_evidence`` takes): the run (id, pod, Job, run directory, object,
-kind, build commit, how it ended), each declaration that ``check_wf_decls`` started (its seconds, words, collections,
-heap, stack, stuck constants and conversions; censored when the cap stopped it, ``ended by`` the verdict or error when
-the run ended without a cap, its counters then from its last ``gc`` line), the slowest declaration and its share of
-the run's wall, the declaration the run stopped in, the phases, the samples (or ``no samples``), and the lost probe
-lines (gaps of ``seq``).
+A read (plain data, the shape ``x4_record.row17_evidence`` takes): the run (id, sample index, pod, Job, run directory,
+object, kind, build commit, how it ended), each declaration that ``check_wf_decls`` started (its seconds, words,
+collections, heap, stack, stuck constants and conversions; censored when the cap stopped it, ``ended by`` the verdict
+or error when the run ended without a cap, its counters then from its last ``gc`` line), the slowest declaration and
+its share of the run's wall, the declaration the run stopped in, the phases, the samples (or ``no samples``), and the
+lost probe lines (gaps of ``seq``). The sample index is the record's (``check_run.read_record``: format 3's own, 1 for
+formats 1 and 2), so the read, its run directory and output location, and its rows in :func:`profile_md` each name
+one sample.
 """
 
 from __future__ import annotations
@@ -468,8 +470,8 @@ def read_probe(output_text: object, samples_text: object, record: object) -> dic
     output_bytes = output_text.encode("utf-8")
     run_dir = check_run.run_dir(doc["run_id"]) + doc["pod"] + "/"
     return {
-        "run_id": doc["run_id"], "pod": doc["pod"], "job": doc["job"], "object": doc["object"], "kind": doc["kind"],
-        "declaration": doc["declaration"], "build_commit": doc["build_commit"], "run_dir": run_dir,
+        "run_id": doc["run_id"], "sample": doc["sample"], "pod": doc["pod"], "job": doc["job"], "object": doc["object"],
+        "kind": doc["kind"], "declaration": doc["declaration"], "build_commit": doc["build_commit"], "run_dir": run_dir,
         "output_location": f"gs://{check_run.BUCKET}/{run_dir}{check_run.OUTPUT}",
         "output_sha256": hashlib.sha256(output_bytes).hexdigest(),
         "wall_seconds": run_wall, "cpu_seconds": doc["cpu_seconds"], "memory_peak_bytes": doc["memory_peak_bytes"],
@@ -538,16 +540,17 @@ def _stuck_text(stuck: Sequence | None, limit: int = 5) -> str:
 
 
 def profile_md(reads: Sequence[Mapping], *, top: int = 10) -> str:
-    """T4's ``profile.md`` from reads of :func:`read_probe`: one summary row per run (its object, Job and run
-    directory, how it ended, the slowest declaration and its share, a censored declaration in progress, the stage
-    that spent the most of the slowest declaration's conversions, the machine's failure reasons, its GC counters,
-    the peak and the stack, its stuck constants), then per run its ``top`` slowest declarations. A cause with no
-    counters measured is marked ``hypothesis``."""
+    """T4's ``profile.md`` from reads of :func:`read_probe`: one summary row per run (its object, its sample index, Job
+    and run directory, how it ended, the slowest declaration and its share, a censored declaration in progress, the
+    stage that spent the most of the slowest declaration's conversions, the machine's failure reasons, its GC
+    counters, the peak and the stack, its stuck constants), then per run, under a title that names its run id and
+    sample, its ``top`` slowest declarations. Two samples of one run are two rows and two sections, never one. A cause
+    with no counters measured is marked ``hypothesis``."""
     out = ["# Profile of the probe runs (plan.md v20, T4, R1)", "",
-           "| Object | Run directory | Job | Ended | Wall s | Declarations | Slowest | Seconds | Share | Censored "
+           "| Object | Sample | Run directory | Job | Ended | Wall s | Declarations | Slowest | Seconds | Share | Censored "
            "in progress | Stage | Machine reasons | GC (minor/major words, collections, top heap words) | Peak B | "
            "Stack kB | Stuck constants |",
-           "| --- | --- | --- | --- | ---: | ---: | --- | ---: | ---: | --- | --- | --- | --- | ---: | ---: | --- |"]
+           "| --- | ---: | --- | --- | --- | ---: | ---: | --- | ---: | ---: | --- | --- | --- | --- | ---: | ---: | --- |"]
     for read in reads:
         slow = read["slowest"]
         decl = next((d for d in read["declarations"] if slow and d["name"] == slow["name"] and d["pos"] == slow["pos"]), None)
@@ -563,7 +566,7 @@ def profile_md(reads: Sequence[Mapping], *, top: int = 10) -> str:
         ended = read["ended"]["verdict"] + (" (time cap)" if read["ended"]["time_cap"] else "")
         progress = "-" if censored is None else f"{censored['name']}, {_s(censored['wall_s'])} s, censored"
         out.append(" | ".join([
-            f"| {read['object']}", read["run_dir"], read["job"], ended, _s(read["wall_seconds"]),
+            f"| {read['object']}", str(read["sample"]), read["run_dir"], read["job"], ended, _s(read["wall_seconds"]),
             _n(len(read["declarations"])), "-" if slow is None else slow["name"] + (" (censored)" if slow["censored"] else ""),
             "-" if slow is None else _s(slow["wall_s"]),
             "-" if slow is None or slow["share"] is None else f"{slow['share']:.1%}" + (" (at least)" if slow["censored"] else ""),
@@ -571,7 +574,7 @@ def profile_md(reads: Sequence[Mapping], *, top: int = 10) -> str:
             _n(read["memory_peak_bytes"]), _n(stack), _stuck_text(decl["stuck"] if decl else None) + " |",
         ]))
     for read in reads:
-        out += ["", f"## {read['object']}: {read['run_id']}", "",
+        out += ["", f"## {read['object']}: {read['run_id']}, sample {read['sample']}", "",
                 f"Job `{read['job']}`, run directory `gs://{check_run.BUCKET}/{read['run_dir']}`, build "
                 f"`{read['build_commit']}`, samples: "
                 + (read["samples"] if isinstance(read["samples"], str) else f"{read['samples']['count']} (gaps "

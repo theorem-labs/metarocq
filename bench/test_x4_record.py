@@ -430,8 +430,8 @@ def _probe_output(stuck_names) -> str:
     return w.text()
 
 
-def _read(object_name, stuck_names=(OPERATION,), *, commit=HEAD, capped=True):
-    record = _record_bytes(object_name, commit=commit, time_cap=capped)
+def _read(object_name, stuck_names=(OPERATION,), *, commit=HEAD, capped=True, sample=1):
+    record = _record_bytes(object_name, commit=commit, time_cap=capped, sample=sample)
     return probe_read.read_or_refusal(_probe_output(stuck_names), "", record)
 
 
@@ -497,6 +497,36 @@ def test_row17_evidence_a_merged_answer_of_no_and_a_failed_command():
         _evidence(ancestry=gh_failed)
     with pytest.raises(xr.Refused, match="not the base commit"):
         _evidence(ancestry={**no, "argv": ["git", "merge-base", "--is-ancestor", "5" * 40, "6" * 40]})
+
+
+SCHEDULE_EVIDENCE_ROWS = ("samples 1, 2 and 3: each evidence names its run and sample", "a read without its sample",
+                          "a read whose sample is not its run id's", "a read whose run id is of another form")
+
+
+@pytest.mark.parametrize("row", SCHEDULE_EVIDENCE_ROWS)
+def test_schedule_record_evidence(row):
+    """plan.md v23, the row of ``x4_record.row17_evidence``, its sample part: row 1's evidence names the probe run's
+    exact run id and sample index, and its output location is that run's; a read that does not name one run id with
+    its own sample index gives no evidence (5.5 row 7). The reads are ``probe_read``'s over ``check_run.record_doc``'s
+    records of samples 1, 2 and 3 of one probe run."""
+    base = check_run.run_id(HEAD, FORM, "object", None, "none", 19780, sample=1)
+    if row.startswith("samples 1, 2 and 3"):
+        stops = [_evidence(read=_read(FORM, sample=sample)).evidence["operation_stop"] for sample in (1, 2, 3)]
+        runs = [base, base + "-sample2", base + "-sample3"]
+        assert [(stop["run_id"], stop["sample"]) for stop in stops] == list(zip(runs, (1, 2, 3)))
+        assert [stop["location"] for stop in stops] == [
+            f"gs://theorem-build-io/results/BET-2428/bench/run-dirs/{run}/bet2428-bench-check-0123456789ab-x7k2p/output.txt"
+            for run in runs]
+        assert {(stop["declaration"], stop["operation"]) for stop in stops} == {(DECLARATION, "PrimString.make")}
+        return
+    read = _read(FORM, sample=2)
+    if row == "a read without its sample":
+        read = {key: value for key, value in read.items() if key != "sample"}
+    elif row == "a read whose sample is not its run id's":
+        read = {**read, "sample": 3}
+    else:
+        read = {**read, "run_id": base + "-sample02"}
+    assert _evidence(read=read) == xr.Row17(None, "no evidence")
 
 
 # --- 5.7: check_record ------------------------------------------------------------------------------------------------

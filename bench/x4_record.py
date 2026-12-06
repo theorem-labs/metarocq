@@ -703,7 +703,9 @@ def row17_evidence(
     ``{"commit", "first_parent"}`` of the probe build; ``ancestry``: the BET-2433 ancestry command and its answer
     (:func:`ancestry_answer`; a command that fails stops the record, :class:`Stopped`); ``forms``: :func:`row17_forms`.
     The order of the rows: a diagnostic capture is refused first (5.10), then 5 (the form), 6 (the merge), 8 and 9
-    (the final row), 7 (the read), 3 (the object), 2 (the commit), 4 (the operation), and row 1 gives the evidence."""
+    (the final row), 7 (the read; a read that names no run id of ``check_run.run_id``'s form with its own sample index
+    is none), 3 (the object), 2 (the commit), 4 (the operation), and row 1 gives the evidence, which names the probe
+    run's exact run id and sample (plan.md v23: an independent sample is its own run)."""
     if capture_diagnostics.is_diagnostic_capture(final_row) or capture_diagnostics.is_diagnostic_capture(probe_read):
         return _none("diagnostic capture")
     if object_name not in forms:
@@ -720,6 +722,10 @@ def row17_evidence(
     if row not in ROW17_ENDINGS:
         return _none(f"final row {row!r} takes no row 17")
     if not isinstance(probe_read, Mapping) or probe_read.get("refused") is not None or "declarations" not in probe_read:
+        return _none("no evidence")
+    try:
+        check_run.check_identity(probe_read.get("run_id"), probe_read.get("sample"))
+    except ValueError:
         return _none("no evidence")
     if probe_read.get("object") != object_name:
         return _none("evidence of another object")
@@ -740,6 +746,8 @@ def row17_evidence(
                      "answer": "no", "stdout": ancestry["stdout"]},
         "operation_stop": {
             "declaration": stop["name"],
+            "run_id": probe_read["run_id"],
+            "sample": probe_read["sample"],
             "operation": found[0],
             "operations": found,
             "location": probe_read.get("output_location"),

@@ -252,7 +252,7 @@ the 45 objects F accepts go in Jobs of 15, each of the 15 slow objects and each 
 
 ```sh
 python3 bench/render_job.py --object <object> [--object <object> ...] --kind object|declaration --profile none|perf \
-  [--declaration <qualified name> [--probe-run <run id>]] \
+  [--declaration <qualified name> [--probe-run <run id>]] [--sample N] \
   --build-tarball <object .../metarocq.tar.gz> --build-sha256 <sha256> [--probe] [--rerun] [--instance-type] \
   [--planted-deadline S | --planted-cap S | --planted-no-end] --reports pre-drivers|post-cutover \
   --session <omp session id> [--stage] --out job.json
@@ -263,12 +263,31 @@ python3 bench/render_job.py --object <object> [--object <object> ...] --kind obj
 (`f_rows.json` of the private fixture store, below), and `answers/r188/objects.json`, `compile.json`, `runner.py`,
 `setup_gate.py` and the strict cgroup prelude of BET-1402 at `e68f6769c57e` (`git show` in `BET2428_GT_E68F`). It
 checks each run with the pod's own rules
-(`check_run.declaration_refusal`, `caps_refusal`, `parse_config`), draws an intent id, and writes the Job as JSON to
+(`check_run.sample_problem`, `run_id`, `declaration_refusal`, `caps_refusal`, `parse_config`), draws an intent id, and
+writes the Job as JSON to
 `--out` (never over a file), stamped by `ledger.stamp_intent`; it prints the manifest's sha256 and the
 `ledger.py create` command, and never submits. `--stage` first writes, create-only (`render_build.stage`: an object
 there with other bytes is refused), `check_run.py`, `podreport.py`, the store's `f_rows.json`, BET-1402's `runner.py` and
 `setup_gate.py` and `objects.json` to `gs://theorem-build-io/in/bet/bet2428/driver/<sha256>/<name>`, and prints each
 sha256. `in/` objects expire after 14 days: stage again before a later Job.
+
+**Independent samples** (plan.md v23, "Independent samples and historical records";
+dispatch://BET-2428/comment/1192695f-dc70-414b-abeb-9f7c4d2b71d3): `--sample N` (default 1) gives every run of the Job
+its sample index, a whole number of 1 or more (any other text, `0`, `-1`, `1.5`, `nan`, `+2` or `02` included, is
+refused, naming `--sample`, before anything is written). An independent sample is its own run: its own run id, run
+directory and record. Sample 1's run id has no suffix: it is the run id, and the directory, that every run had before
+the sample index, and a run id with no suffix means sample 1. Sample 2 and above end in `-sample<N>`; `-sample1`, a
+suffix with a leading zero and any other suffix are refused. A retry of a sample renders the same `--sample`, so it
+lands in the same directory and step 1 skips it once finished; a new Job, pod or session alone makes no new sample.
+The full-object probe a declaration run names by default is sample 1's, whatever the declaration's own sample. The
+config carries `sample` in each run (config format 2, `check_run.CONFIG_FORMAT`), and the run ids in the annotation
+`theorem.dev/bench-run-ids` carry the suffix, which `ledger.py` keeps as opaque text. Tests: rows I1 to I15 are the
+cases of `test_check_run.py::test_sample_identity_table` (I9 to I13 through `CheckJob.run_one`, counting the fake
+host's runs of `rocq`; I14 and I15 also of `::test_sample_probe_admission`, over a probe that check_run wrote), rows
+I1 to I8 through the renderer those of `test_render_job.py::test_sample_manifest_table`; the readers are held by
+`test_probe_read.py::test_sample_profile_rows`, `test_x4_record.py::test_schedule_record_evidence` (its sample part)
+and `test_check_run.py::test_sample_fixture_inventory`, which pins the historical fixtures byte for byte. No run of
+sample 2 or above has run yet: the sampled inputs of these tests are the renderer's and the record writer's own output.
 
 The Job has the shape of BET-1402's check Jobs (`submit.render`). `test_render_job.py::DIFFERS_FROM_BET1402` lists
 every field that differs from the Job `submit.render` makes for F's run of the same object: the name
@@ -316,20 +335,25 @@ them; no `end.json`, so the ledger charges the pod by P5); BET-1402's two files 
 in `fetched.json`, for `check_run.py`'s driver row. Then `python3 -I check_run.py`.
 
 **`check_run.py`** (pod side, standard library, Python 3.12; its module docstring is the contract). Its inputs are
-`BET2428_CONFIG` (`parse_config`; another form exits 2 after `start.json`, with `end.json` naming `config`),
-`BET2428_PLANTED`, `BET2428_PROBE`, `NODE_NAME` and `podreport`'s. Per run, 5.3's steps: earlier pods (step 1); the
+`BET2428_CONFIG` (`parse_config`; another form exits 2 after `start.json`, with `end.json` naming `config`: config
+format 2 gives each run its `sample`, never defaulted, which must be its run id's; format 1, every Job before the
+sample index, gives none and its runs read as sample 1), `BET2428_PLANTED`, `BET2428_PROBE`, `NODE_NAME` and
+`podreport`'s. Per run, 5.3's steps: earlier pods (step 1, over this run id's directory only: a record there of
+another run id, so of another sample, refuses the run as `earlier pod unreadable`); the
 gate `check_inputs` (5.2), whose refusals `record.json` keeps as `input_refused`: `image`, `driver: <file>: absent |
 empty | sha256 | download | import`, `objects: absent | empty | sha256 | download`, `object`, `build: absent | empty |
 sha256 | download`, `build: build.json: absent | empty | sha256 | download | commit`, `tree: absent | empty | sha256 |
 download`, `kind`, `profile`, `declaration`, `caps`, `caps: f_rows.json: absent | empty | sha256 | download |
 unreadable`, `run id`; then `setup_failed` for `child environment`, `rocq`, `build extraction`, `tree extraction`,
 `cgroup: ...` (step 3) and `stack: ...` (step 4); then `rocq`. The run id is
-`<12 hex of the build commit>-<object>-<kind>-<12 hex of the declaration's sha256, or none>-<profile>-cap<time cap>`
+`<12 hex of the build commit>-<object>-<kind>-<12 hex of the declaration's sha256, or none>-<profile>-cap<time cap>`,
+then `-sample<N>` for sample 2 and above (none for sample 1; `run_id`, read by `read_run_id`, at most 200 bytes),
 and the run directory `gs://theorem-build-io/results/BET-2428/bench/run-dirs/<run id>/<pod>/`, which receives, each
 object create-only, the check file `bet1402_check.v`, `output.txt`, `pod.log`, `samples.jsonl` (with
 `samples-<n>.jsonl` every 15 minutes during the run), `perf.data` and `perf-report.txt` for a perf run, `record.json`,
-then `done.json`. `record.json` (`read_record` is its reader) is format 2 and holds every key of
-`check_run.RECORD_KEYS`: the run id, pod, Job, intent, object, kind, declaration and its probe run, profile and `perf`
+then `done.json` (`{format: 1, run_id, pod}`: its run id names the sample). `record.json` (`read_record` is its
+reader) is format 3 and holds every key of `check_run.RECORD_KEYS`: the run id and its `sample`, pod, Job, intent,
+object, kind, declaration and its probe run, profile and `perf`
 (`{probe, used, report}`), `probe`, `planted`, the build commit, the sha256 of the build, tree, `objects.json`,
 `f_rows.json` and the driver files, the image digest, caps, node, instance type (the metadata server's
 `instance/machine-type`, or `not served`: the grade pods' metadata server serves no instance type, so `node_types.py`
@@ -339,10 +363,13 @@ is null and `errors` names why, never a default; the architect's ruling,
 dispatch://BET-2428/comment/d14334bd-abf8-4840-8592-59717c600ec8), the check file's sha256, `argv` and the
 executable, `input_refused`, `setup_failed`, exit status, `time_cap`, `oom_killed`, wall and CPU seconds,
 `memory_peak_bytes`, the raw facts, and the times. `read_record` reads format 1 too (`RECORD_KEYS_V1`, no
-`node_cpu`: every run before 2026-12-06), each format with exactly its keys, and no other format. A kind=declaration
-run passes only for a
-declaration that a finished probe run of the same object at the same build names in a `decl-start` probe line
-(`BET2428-PROBE {"ev": "decl-start", "name": ...}`).
+`node_cpu`: every run before 2026-12-06) and format 2 (`RECORD_KEYS_V2`, no `sample`: every run before the sample
+index), each format with exactly its keys, and no other format; formats 1 and 2 mean sample 1, their bytes unchanged,
+and the record `read_record` gives carries `sample` for all three. Every record's run id is of `run_id`'s form and
+its sample is the run id's, else the record is refused. A kind=declaration run passes only for a declaration that a
+finished probe run of the same object at the same build, of any sample (a declaration of sample 2 or 3 names the
+full-object probe of sample 1), names in a `decl-start` probe line (`BET2428-PROBE {"ev": "decl-start", "name":
+...}`), the probe directory's record being that probe run id's.
 
 It reuses BET-1402's `runner` (loaded from the staged copy): `answer_check_file` and `compile_argv` for the command,
 its GCS client (`_request`, `download`, `upload`), `_extract`, `_make_leaf`, `Child` (16 GiB stack, the leaf joined
@@ -360,14 +387,19 @@ no `end.json`, and the ledger charges its newest written beat plus 60 s (P3, P12
 verdict (BET-1402's T1 over the record and the whole output), wall, CPU, `memory.peak`, caps, exit status,
 `timer_fired`, node, instance type (BET-1402's Job record, `unknown` where null: 47 `n2-highmem-80`, 13 `unknown`),
 the check file's sha256, the object's entry of `objects.json`, and the record's sha256. `make_f_rows.py` makes it from
-the store's `f-runs/` and `f-jobs/` (sources in the store's `SOURCES.md`), byte for byte as from `gs://` itself.
+the store's `f-runs/` and `f-jobs/` (sources in the store's `SOURCES.md`), byte for byte as from `gs://` itself. Its
+format stays 1 (`check_run.FORMAT`, which `done.json` uses too), apart from the config's format (plan.md v23, note 1).
 
 Departures from the plan's words, each to the implementer:
 
 - The config carries the object's entry, and the pod also downloads `objects.json` (5.2's row) and `f_rows.json` (to
   read F's memory cap by the object's name); a config entry other than `objects.json`'s is refused `object`, an
   `f_rows.json` that does not read `caps: f_rows.json: <reason>`.
-- A run with no usable run id stops the pod before any run (exit 2): no directory can hold its `run id` refusal.
+- A run with no usable run id, or of no `sample` or another than its run id's (plan.md v23, I5), stops the pod before
+  any run (exit 2): no directory can hold its `run id` refusal, and a sample that is not its run id's names no one
+  directory.
+- A run directory's pod whose record is another run id's (another sample's, I12) refuses step 1 as `earlier pod
+  unreadable` (exit 4) rather than ending or rerunning the run.
 - A pod whose `runner.py` was refused writes each run's refusal through `podreport`'s client without step 1, which
   reads through `runner.py`: the refusal goes into the pod's own new directory, and no earlier pod's files change.
 - A step-1 listing that fails is a run that failed without records (exit 1), not an earlier pod unreadable.
@@ -474,13 +506,15 @@ verdict (BET-1402's `outcome.run_verdict` over the output's Rocq lines) and its 
 its counters and stuck constants from its last `gc` line. The time of an open declaration is measured from its start
 line to the run's end, the run's end being the `probe` line's time plus the record's wall seconds: the `probe` line is
 printed when the plugin loads, after `rocq` starts, so this figure can exceed the true time by the seconds before that
-load. The read also gives the slowest declaration and its share of the run's wall, the declaration the run stopped in
-(row 17's evidence reads its stuck constants), the phases, the samples or `no samples`, and the probe lines lost
-(gaps of `seq`). `read_or_refusal` gives the read or `{"refused": <reason>}`. `profile_md(reads)` renders T4's
-`profile.md`: one row per run (Job, run directory, how it ended, the slowest declaration and its share, a censored
-declaration in progress, the stage that spent most of the slowest declaration's conversions, the machine's reasons, GC
-counters, peak, stack, stuck constants; `hypothesis: no counters measured` where none were printed), then each run's
-slowest declarations and the conversion in progress at a censored run's last `gc` line.
+load. The read also gives the run's id and sample index (the record's: format 3's own, 1 for formats 1 and 2), its run
+directory and output location, the slowest declaration and its share of the run's wall, the declaration the run
+stopped in (row 17's evidence reads its stuck constants), the phases, the samples or `no samples`, and the probe lines
+lost (gaps of `seq`). `read_or_refusal` gives the read or `{"refused": <reason>}`. `profile_md(reads)` renders T4's
+`profile.md`: one row per run (its sample, Job, run directory, how it ended, the slowest declaration and its share, a
+censored declaration in progress, the stage that spent most of the slowest declaration's conversions, the machine's
+reasons, GC counters, peak, stack, stuck constants; `hypothesis: no counters measured` where none were printed), then
+each run's slowest declarations, under a title naming its run id and sample, and the conversion in progress at a
+censored run's last `gc` line. Two samples of one run are two reads, two rows and two sections, never merged.
 
 `test_probe_read.py::test_read_probe_on_the_first_real_probe_run` reads T2's first probe run from the private store's
 `probe/first-run/`: `record.json` and `samples.jsonl` whole, `output.txt` cut to its first and last 50 probe lines and
@@ -516,7 +550,9 @@ Plan.md v20, 5.5 to 5.9, T9 and k3, k6, k7: pure functions over plain data, no c
   drivers' `submit.ledger_hours` are injected callables until BET-2432 merges (the module docstring gives their
   signatures); the record's form is `RECORD_KEYS`, `OBJECT_KEYS` and `ROW_FIELDS`.
 - `row17_evidence(object, final_row, probe_read, probe_build, base_commit, *, ancestry, forms)`: 5.5's rows 1 to 9,
-  the evidence in BET-2432 plan v9's `special_evidence` shape (`base_commit`, `ancestry`, `operation_stop`). The
+  the evidence in BET-2432 plan v9's `special_evidence` shape (`base_commit`, `ancestry`, `operation_stop`, which
+  also names the probe run's `run_id` and `sample`; a read whose run id is not of `run_id`'s form with its own sample
+  gives `no evidence`). The
   BET-2433 ancestry command and its answer are data (`ancestry_answer`): `gh pr list ... --state merged --json
   mergeCommit` printing `[]` is no; `git merge-base --is-ancestor <merge> <base>` answers 0 yes, 1 no, and any other
   exit stops the record with git's message (`Stopped`). The operations are matched by the kernames

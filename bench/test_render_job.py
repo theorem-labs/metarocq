@@ -1,7 +1,8 @@
 """``render_job.py`` and ``make_f_rows.py``: 5.12's deadline one case per row (``test_job_deadline_table``, D1 to D11),
 every label, annotation and env entry of the rendered check Job and the absence of BET-1402's names, each field that
 differs from the Job BET-1402's ``submit.render`` makes for F's run of the same object, ``--stage``, C3's
-``--instance-type``, the bootstrap, and ``f_rows.json`` against its maker and BET-1402's own reader.
+``--instance-type``, the bootstrap, ``f_rows.json`` against its maker and BET-1402's own reader, and plan.md v23's
+identity rows I1 to I8 through ``--sample`` (``test_sample_manifest_table``).
 
 F's rows, run records and Job records come from the private fixture store (``private_fixtures.root()``; a store not
 fetched fails this module with the fetch command), the objects from BET-1402's ``objects.json`` through the store's
@@ -30,6 +31,7 @@ import make_f_rows
 import podreport
 import private_fixtures
 import render_job as rj
+from test_check_run import HISTORICAL_RUN_ID, sample_of_length
 
 BENCH = Path(__file__).resolve().parent
 STORE = private_fixtures.root()
@@ -324,7 +326,8 @@ def test_render_check_job(tmp_path, built, h1_image_repo):
         name: hashlib.sha256(staged[name]).hexdigest() for name in cr.DRIVER_FILES}
     assert config["objects"]["sha256"] == cr.OBJECTS_SHA256
     assert config["f_rows"]["sha256"] == hashlib.sha256((STORE / "f_rows.json").read_bytes()).hexdigest()
-    assert config["runs"] == [{"run_id": run_id, "object": FAST, "object_entry": ROWS[FAST]["object_entry"],
+    assert config["format"] == cr.CONFIG_FORMAT == 2
+    assert config["runs"] == [{"run_id": run_id, "sample": 1, "object": FAST, "object_entry": ROWS[FAST]["object_entry"],
                                "kind": "object", "profile": "none", "declaration": None, "probe_run": None,
                                "caps": {"time_seconds": 19780, "memory_bytes": 126976000000}}]
     ledger.check_manifest(manifest, "grade", deadline)
@@ -449,7 +452,7 @@ def test_render_batch_slow_declaration_and_instance_type(tmp_path, built):
     run = _config(manifest)["runs"][0]
     assert (run["caps"]["time_seconds"], run["profile"], run["probe_run"]) == (
         7200, "perf", f"{F[:12]}-{FAST}-object-none-none-cap19780")
-    assert run["run_id"] == cr.run_id(F, FAST, "declaration", DECL, "perf", 7200)
+    assert run["run_id"] == cr.run_id(F, FAST, "declaration", DECL, "perf", 7200, sample=1)
     assert manifest["spec"]["activeDeadlineSeconds"] == 9000
     code, _, out = _render(tmp_path, built, "--declaration", "not_qualified", kind="declaration", name="bad.json")
     assert code == 1 and "--declaration" in out
@@ -464,6 +467,133 @@ def test_render_batch_slow_declaration_and_instance_type(tmp_path, built):
     code, manifest, _ = _render(tmp_path, built, "--planted-cap", "60", name="cap.json")
     assert "affinity" not in manifest["spec"]["template"]["spec"]
     assert _config(manifest)["runs"][0]["caps"]["time_seconds"] == 60
+
+
+# --- plan.md v23: independent samples, the identity rows through the renderer -----------------------------------
+
+SAMPLE_MANIFEST_ROWS = (
+    "I1: --sample omitted: sample 1, the historical run id and directory",
+    "I2: --sample 1: the manifest of I1, byte for byte",
+    "I3: --sample 2 and 3: two other run ids and directories, the same inputs and caps",
+    "I3: a declaration run of sample 2 names the full-object probe of sample 1",
+    "I4: --sample 0, -1, empty, 1.5, nan, inf, true, x, +2 or 02",
+    "I4: make_runs given 0, -1, True, None, empty text, 1.5, NaN, infinity or the text 2",
+    "I5: the rendered config without its sample, or with another, read by the pod's parse_config",
+    "I6: --probe-run of a malformed suffix, of -sample1 or of another form; a config of another format",
+    "I7: run ids of 199 and 200 bytes",
+    "I8: a run id of 201 bytes",
+)
+
+
+@pytest.mark.parametrize("row", SAMPLE_MANIFEST_ROWS, ids=SAMPLE_MANIFEST_ROWS)
+def test_sample_manifest_table(tmp_path, built, row):
+    """plan.md v23's identity rows I1 to I8 through ``render_job.main`` (``--sample``), each rendered Job's annotation
+    ``theorem.dev/bench-run-ids`` read back through ``ledger._run_ids`` as opaque text; the pod's rows I9 to I15 are
+    ``test_check_run.py``'s. Each refusal names ``sample`` or the run id's precise cause."""
+    if row.startswith(("I1", "I2")):
+        code, manifest, out = _render(tmp_path, built, name="omitted.json")
+        assert code == 0, out
+        assert [(run["run_id"], run["sample"]) for run in _config(manifest)["runs"]] == [(HISTORICAL_RUN_ID, 1)]
+        assert ledger._run_ids(manifest) == [HISTORICAL_RUN_ID]
+        assert [line for line in out.splitlines() if line.startswith("run ")] == [
+            f"run {HISTORICAL_RUN_ID}: sample 1, caps {{'time_seconds': 19780, 'memory_bytes': 126976000000}}, run "
+            f"directory gs://theorem-build-io/results/BET-2428/bench/run-dirs/{HISTORICAL_RUN_ID}/"]
+        if row.startswith("I2"):
+            code, _, out = _render(tmp_path, built, "--sample", "1", name="one.json")
+            assert code == 0, out
+            assert (tmp_path / "one.json").read_bytes() == (tmp_path / "omitted.json").read_bytes()
+    elif row.startswith("I3: --sample 2"):
+        _, first, _ = _render(tmp_path, built, name="s1.json")
+        dirs = {cr.run_dir(HISTORICAL_RUN_ID)}
+        for sample in (2, 3):
+            code, manifest, out = _render(tmp_path, built, "--sample", str(sample), name=f"s{sample}.json")
+            assert code == 0, out
+            run = _config(manifest)["runs"][0]
+            assert (run["run_id"], run["sample"]) == (f"{HISTORICAL_RUN_ID}-sample{sample}", sample)
+            assert ledger._run_ids(manifest) == [run["run_id"]]
+            mine, base = _flat(manifest), _flat(first)
+            assert {path for path in mine.keys() | base.keys() if mine.get(path) != base.get(path)} == {
+                "metadata.annotations.theorem.dev/bench-run-ids", "spec.template.spec.containers.runner.env.BET2428_CONFIG"}
+            config, config1 = _config(manifest), _config(first)
+            assert {**config, "runs": None} == {**config1, "runs": None}
+            assert {**run, "run_id": None, "sample": None} == {**config1["runs"][0], "run_id": None, "sample": None}
+            dirs.add(cr.run_dir(run["run_id"]))
+        assert len(dirs) == 3
+    elif row.startswith("I3: a declaration"):
+        code, manifest, out = _render(tmp_path, built, "--declaration", DECL, "--sample", "2", kind="declaration",
+                                      name="d2.json")
+        assert code == 0, out
+        run = _config(manifest)["runs"][0]
+        assert (run["probe_run"], run["sample"]) == (HISTORICAL_RUN_ID, 2)
+        assert run["run_id"] == cr.run_id(F, FAST, "declaration", DECL, "none", 7200, sample=1) + "-sample2"
+        assert ledger._run_ids(manifest) == [run["run_id"]]
+    elif row.startswith("I4: --sample"):
+        for index, value in enumerate(("0", "-1", "", "1.5", "nan", "inf", "true", "x", "+2", "02")):
+            code, manifest, out = _render(tmp_path, built, f"--sample={value}", name=f"bad{index}.json")
+            assert (code, manifest, out) == (1, None, f"refused: --sample: sample {value!r} is not a whole number of 1 or more\n")
+            assert not (tmp_path / f"bad{index}.json").exists()
+    elif row.startswith("I4: make_runs"):
+        staged = rj.staged_files()
+        build = rj.Build(BUILD_OBJECT, BUILD_SHA, "results/BET-1402/builds/H1-F/build.json",
+                         hashlib.sha256(BUILD_JSON).hexdigest(), F)
+        for value in (0, -1, True, None, "", 1.5, float("nan"), float("inf"), "2"):
+            with pytest.raises(rj.Refused) as refused:
+                rj.make_runs([FAST], kind="object", profile="none", declaration=None, probe_run=None, planted_cap=None,
+                             build=build, entries=cr.read_objects(staged["objects.json"]), rows=ROWS, sample=value)
+            assert str(refused.value) == f"--sample: sample {value!r} is not a whole number of 1 or more"
+    elif row.startswith("I5"):
+        code, manifest, out = _render(tmp_path, built, "--sample", "2", name="s2.json")
+        assert code == 0, out
+        doc = json.loads(_env(manifest)[cr.CONFIG_ENV]["value"])
+        rid = f"{HISTORICAL_RUN_ID}-sample2"
+        run = doc["runs"][0]
+        without = {key: value for key, value in run.items() if key != "sample"}
+        for runs, form, reason in (
+                ([without], 2, "run 0 has no sample: each run of config format 2 gives its own"),
+                ([{**run, "sample": 3}], 2, f"run 0: sample 3 disagrees with run id '{rid}', whose sample is 2"),
+                ([without], 1, f"run 0: sample 1 disagrees with run id '{rid}', whose sample is 2")):
+            with pytest.raises(cr.ConfigRefused) as refused:
+                cr.parse_config(json.dumps({**doc, "format": form, "runs": runs}))
+            assert str(refused.value) == reason
+        code, manifest, out = _render(tmp_path, built, name="s1.json")
+        assert code == 0, out
+        doc = json.loads(_env(manifest)[cr.CONFIG_ENV]["value"])
+        bare = {key: value for key, value in doc["runs"][0].items() if key != "sample"}
+        with pytest.raises(cr.ConfigRefused) as refused:
+            cr.parse_config(json.dumps({**doc, "runs": [bare]}))
+        assert str(refused.value) == "run 0 has no sample: each run of config format 2 gives its own"
+    elif row.startswith("I6"):
+        for index, (probe, reason) in enumerate((
+                (f"{HISTORICAL_RUN_ID}-sample", "its suffix -sample is not -sample<N> of a whole number N without leading zeros"),
+                (f"{HISTORICAL_RUN_ID}-sample0", "its suffix -sample0 is not -sample<N> of a whole number N without leading zeros"),
+                (f"{HISTORICAL_RUN_ID}-sample02", "its suffix -sample02 is not -sample<N> of a whole number N without leading zeros"),
+                (f"{HISTORICAL_RUN_ID}-sample1", "sample 1's run id has no suffix, never -sample1"))):
+            code, manifest, out = _render(tmp_path, built, "--declaration", DECL, "--probe-run", probe, kind="declaration",
+                                          name=f"p{index}.json")
+            assert (code, manifest, out) == (1, None, f"refused: --probe-run: run id {probe!r}: {reason}\n")
+        other = f"{HISTORICAL_RUN_ID}-other"
+        code, _, out = _render(tmp_path, built, "--declaration", DECL, "--probe-run", other, kind="declaration", name="o.json")
+        assert (code, out) == (1, f"refused: --probe-run: run id {other!r} is not of run_id's form\n")
+        code, manifest, _ = _render(tmp_path, built, name="f.json")
+        doc = json.loads(_env(manifest)[cr.CONFIG_ENV]["value"])
+        for form in (3, 0, "2", True, None):
+            with pytest.raises(cr.ConfigRefused) as refused:
+                cr.parse_config(json.dumps({**doc, "format": form}))
+            assert str(refused.value) == f"BET2428_CONFIG's format {form!r} is not 1 or 2"
+    elif row.startswith("I7"):
+        for length in (199, 200):
+            sample = sample_of_length(HISTORICAL_RUN_ID, length)
+            code, manifest, out = _render(tmp_path, built, "--sample", str(sample), name=f"len{length}.json")
+            assert code == 0, out
+            (rid,) = ledger._run_ids(manifest)
+            assert (rid, len(rid.encode()), _config(manifest)["runs"][0]["sample"]) == (
+                f"{HISTORICAL_RUN_ID}-sample{sample}", length, sample)
+    else:
+        sample = sample_of_length(HISTORICAL_RUN_ID, 201)
+        rid = f"{HISTORICAL_RUN_ID}-sample{sample}"
+        code, manifest, out = _render(tmp_path, built, "--sample", str(sample), name="len201.json")
+        assert (code, manifest, out) == (1, None, f"refused: the run id of {FAST}, sample {sample}: run id {rid!r} (201 "
+                                                  "bytes) is not a run directory's name of at most 200 bytes\n")
 
 
 @pytest.mark.parametrize(
