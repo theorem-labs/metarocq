@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""BET-2428's probe hooks in the extracted OCaml (branch bet-2428/probe only; plan.md v20, T2).
+"""BET-2428's probe hooks in F's extracted OCaml (branch bet-2428/preforce-census only; plan v31, G1 census).
 
 ``python3 probe_patch.py <src dir>`` rewrites the extracted modules of ``<src dir>`` so that they call
-``Bet2428_probe`` (``src/bet2428_probe.ml``), which prints the lines of ``bench/PROBE.md``. Every hook prints and
-returns: it changes no value of the checker. ``clean_extraction.sh`` runs it after each extraction and on each later
-build.
+``Bet2428_probe`` (``src/bet2428_probe.ml``), which prints the lines of ``bench/PROBE.md`` (format 4). Every hook
+prints and returns: it changes no value of the checker. The pre-force census observer ``bet2428_preforce_observe``
+is written into ``pCUICCallByNeedEta.ml`` next to F's ``cbn_slot_same``, its signature into
+``pCUICCallByNeedEta.mli``, and its one call into the unequal-address arm of ``cbn_conv_slot``, before that arm's
+unchanged tail call. ``clean_extraction.sh`` runs this patch after each extraction and on each later build.
 
 Each rewrite replaces one text by another in one file. Before anything is written, every rewrite of every file is
 checked on the files as they are:
@@ -12,9 +14,9 @@ checked on the files as they are:
 - the text to rewrite is found exactly once and its result nowhere: the rewrite is made (an extraction);
 - the text to rewrite is found only inside its result, and the result exactly once: the rewrite is already made (a
   later build of a patched tree);
-- any other count refuses, and so do a missing file, a file in which some rewrites are made and others are not, and
-  a rewrite whose ``requires`` text (a declaration it relies on, such as the constructors it lists) is not found
-  exactly once.
+- any other count refuses, and so do a missing file, a file in which some rewrites are made and others are not, a
+  tree in which the rewrites of some files are made and those of others are not, and a rewrite whose ``requires``
+  text (a declaration it relies on, such as the constructors it lists) is not found exactly once.
 
 A refusal writes nothing, prints ``probe_patch: refused: <reason>`` and exits 1, so the build stops; the probe
 build never runs without a hook. Exit 0 prints one line per rewrite, ``made`` or ``already made``. Each file is
@@ -289,6 +291,162 @@ _DELTA_LOOKUP = Rewrite(
 """,
 )
 
+# The pre-force census (plan v31, G1 census; bench/PROBE.md, "The pre-force census"). The observer is written between
+# the last arm of F's [cbn_slot_same] and F's [cbn_conv_term], whose local [cbn_conv_slot] calls it. The text to
+# rewrite spans both, through the first lines of [cbn_conv_slot], so that an extraction where these definitions are
+# apart or in another order refuses. The observer reads cells, compares code IDs, goff/nvals and address slots with
+# F's own functions, and calls no conversion.
+_PREFORCE_OBSERVER = Rewrite(
+    file="pCUICCallByNeedEta.ml",
+    function="bet2428_preforce_observe",
+    name="pre-force census observer",
+    before="""\
+  | CbnSInl (_, _, _, _) -> false
+
+(** val cbn_conv_term :
+    checker_flags -> abstract_env_impl -> __ -> PCUICEnvironment.context ->
+    nat -> cbn_fuel -> nat -> conv_pb -> cbn_env -> cbn_code -> cbn_env ->
+    cbn_code -> cbn_root list -> cbn_state -> ((bool * cbn_root
+    list) * cbn_state) cbn_res **)
+
+let cbn_conv_term cf x_type x _UU0393_ nctx =
+  let rec cbn_conv_slot d lvl le x1 x2 rs s =
+    match d with
+    | CbnFO -> CbnCFail CbnWDepth
+    | CbnFS k ->
+      let d0 = k () in
+""",
+    after="""\
+  | CbnSInl (_, _, _, _) -> false
+
+let bet2428_preforce_observe a1 a2 s =
+  (* BET-2428's pre-force census, probe only (bench/PROBE.md, The pre-force census).
+     cbn_conv_slot below calls it on its unequal-address arm, when Bet2428_probe.on, and then
+     makes its unchanged tail call of cbn_conv_eval.  It reads the two cells with cbn_heap_get,
+     compares their code IDs with cbn_same_id, their goff and nvals with reflect_nat, and at most
+     Bet2428_probe.preforce_env_limit environment positions with cbn_slot_same, as F's
+     cbn_conv_same_code and cbn_same_code_cells do.  It evaluates no term, keeps no value and
+     changes no state; an exception it meets is counted as a fault by
+     Bet2428_probe.preforce_failed, which raises only a critical one again. *)
+  let kind = function
+  | Some (CbnCSusp (_, _, _, _)) -> Bet2428_probe.Susp
+  | Some (CbnCDone _) -> Bet2428_probe.Done
+  | Some CbnCBusy -> Bet2428_probe.Busy
+  | Some (CbnCFwd _) -> Bet2428_probe.Fwd
+  | None -> Bet2428_probe.Missing
+  in
+  let rec walk i l1 l2 n =
+    match l1 with
+    | [] ->
+      (match l2 with
+       | [] ->
+         (match n with
+          | O -> Bet2428_probe.Free_same_id
+          | S _ -> Bet2428_probe.Invalid_environment)
+       | _ :: _ ->
+         if Stdlib.(i < Bet2428_probe.preforce_env_limit)
+         then Bet2428_probe.Invalid_environment
+         else Bet2428_probe.Inspection_limit)
+    | x1 :: l3 ->
+      if Stdlib.(i >= Bet2428_probe.preforce_env_limit)
+      then Bet2428_probe.Inspection_limit
+      else (match l2 with
+            | [] -> Bet2428_probe.Invalid_environment
+            | x2 :: l4 ->
+              (match n with
+               | O -> Bet2428_probe.Invalid_environment
+               | S m ->
+                 if cbn_slot_same x1 x2
+                 then walk Stdlib.(i + 1) l3 l4 m
+                 else Bet2428_probe.Unknown_environment))
+  in
+  Bet2428_probe.preforce_enter ();
+  (match
+     let c1 = cbn_heap_get a1 s in
+     let c2 = cbn_heap_get a2 s in
+     (match c1 with
+      | Some (CbnCSusp (vs1, n1, o1, k1)) ->
+        (match c2 with
+         | Some (CbnCSusp (vs2, n2, o2, k2)) ->
+           Bet2428_probe.preforce_susp
+             (if (&&) (reflect_nat o1 o2) (reflect_nat n1 n2)
+              then (if cbn_same_id k1 k2
+                    then walk 0 vs1 vs2 n1
+                    else Bet2428_probe.Unknown_code)
+              else Bet2428_probe.Shape_mismatch)
+         | _ -> Bet2428_probe.preforce_pair Bet2428_probe.Susp (kind c2))
+      | _ -> Bet2428_probe.preforce_pair (kind c1) (kind c2))
+   with
+   | () -> ()
+   | exception e -> Bet2428_probe.preforce_failed e)
+
+(** val cbn_conv_term :
+    checker_flags -> abstract_env_impl -> __ -> PCUICEnvironment.context ->
+    nat -> cbn_fuel -> nat -> conv_pb -> cbn_env -> cbn_code -> cbn_env ->
+    cbn_code -> cbn_root list -> cbn_state -> ((bool * cbn_root
+    list) * cbn_state) cbn_res **)
+
+let cbn_conv_term cf x_type x _UU0393_ nctx =
+  let rec cbn_conv_slot d lvl le x1 x2 rs s =
+    match d with
+    | CbnFO -> CbnCFail CbnWDepth
+    | CbnFS k ->
+      let d0 = k () in
+""",
+)
+
+# The one call of the observer: the unequal-address arm of [cbn_conv_slot] (two address slots). With the probe off
+# it costs one test of [Bet2428_probe.on]; on, the observer returns unit before the arm's tail call, which is F's.
+# The equal-address arm (alias success) and the arms with an inline slot are F's, unchanged.
+_PREFORCE_SLOT = Rewrite(
+    file="pCUICCallByNeedEta.ml",
+    function="cbn_conv_term",
+    name="pre-force census visit",
+    before="""\
+          | CbnSAddr a2 ->
+            if cbn_haddr_eqb a1 a2
+            then CbnCOk ((true, rs), s)
+            else cbn_conv_eval d0 lvl le x1 x2 rs s
+""",
+    after="""\
+          | CbnSAddr a2 ->
+            if cbn_haddr_eqb a1 a2
+            then CbnCOk ((true, rs), s)
+            else (if Bet2428_probe.on then bet2428_preforce_observe a1 a2 s;
+                  cbn_conv_eval d0 lvl le x1 x2 rs s)
+""",
+)
+
+# The observer's typed signature in the generated interface, for the native census harness (bench/preforce_probe).
+_PREFORCE_INTERFACE = Rewrite(
+    file="pCUICCallByNeedEta.mli",
+    function="bet2428_preforce_observe",
+    name="pre-force census observer signature",
+    before="""\
+val cbn_slot_same : cbn_slot -> cbn_slot -> bool
+
+val cbn_conv_term :
+  checker_flags -> abstract_env_impl -> __ -> PCUICEnvironment.context -> nat
+  -> cbn_fuel -> nat -> conv_pb -> cbn_env -> cbn_code -> cbn_env -> cbn_code
+  -> cbn_root list -> cbn_state -> ((bool * cbn_root list) * cbn_state)
+  cbn_res
+""",
+    after="""\
+val cbn_slot_same : cbn_slot -> cbn_slot -> bool
+
+val bet2428_preforce_observe : cbn_haddr -> cbn_haddr -> cbn_state -> unit
+(* BET-2428's pre-force census observer, probe only (bench/PROBE.md): cbn_conv_term's
+   cbn_conv_slot calls it on its unequal-address arm when Bet2428_probe.on; the native census
+   harness (bench/preforce_probe) calls it on states it builds. *)
+
+val cbn_conv_term :
+  checker_flags -> abstract_env_impl -> __ -> PCUICEnvironment.context -> nat
+  -> cbn_fuel -> nat -> conv_pb -> cbn_env -> cbn_code -> cbn_env -> cbn_code
+  -> cbn_root list -> cbn_state -> ((bool * cbn_root list) * cbn_state)
+  cbn_res
+""",
+)
+
 _REDUCER_NO_DENOTATION = Rewrite(
     file="pCUICSafeReduceEta.ml",
     function="_reduce_stack",
@@ -355,6 +513,9 @@ REWRITES: tuple[Rewrite, ...] = (
     _TICK,
     _DELTA_MEMO,
     _DELTA_LOOKUP,
+    _PREFORCE_OBSERVER,
+    _PREFORCE_SLOT,
+    _PREFORCE_INTERFACE,
     _REDUCER_NO_DENOTATION,
     _REDUCER_NOT_LITERAL,
     _REDUCER_PARTIAL,
@@ -408,6 +569,12 @@ def plan(src: Path, rewrites: tuple[Rewrite, ...] = REWRITES) -> list[tuple[Path
             raise Refused(f"{path}: does not read: {error}") from None
         patched, states = _plan(text, file_rewrites)
         out.append((path, text, patched, states))
+    # Each file's rewrites are all made or all already made (_plan); a tree must not mix the two either, such as a
+    # patched pCUICCallByNeedEta.ml beside an unpatched pCUICCallByNeedEta.mli.
+    done = sorted(path.name for path, _, _, states in out if states[0] == "already made")
+    left = sorted(path.name for path, _, _, states in out if states[0] == "made")
+    if done and left:
+        raise Refused(f"partly patched: the files {done} are patched and the files {left} are not; extract again")
     return out
 
 

@@ -1,22 +1,32 @@
-# PROBE.md: format-3 writer on `bet-2428/probe` (plan.md v25, G1)
+# PROBE.md: the probe lines of `bet-2428/preforce-census`, format 4 (plan v31, G1 census)
 
-The probe branch never merges into shipping source. `safechecker-plugin/src/bet2428_probe.ml` writes the lines
-specified here. Format-3 captures must exist before `bench/probe_read.py` changes. The existing format-2 BASE
-tarball and raw fixtures are frozen; A/B measurements use that tarball, not a newly instrumented baseline.
+The census branch builds F (`66799c56d6f7`) with hooks that only print and count; it never merges into shipping
+source. `safechecker-plugin/src/bet2428_probe.ml` writes the lines specified here. This specification comes before
+the native captures of format 4 and before any reader change for it.
+
+Format 4 is format 2 with the pre-force census added. Format 2's stages (`syntactic`, then `machine`, then
+`oracle`), its single machine pass and all its fields keep their meanings. Four events gain a `preforce` envelope:
+`decl-end`, the `phase` end line, `convert` and `gc` (section "The pre-force census"). Every enabled probe of this
+branch includes the census: no variable, profile value or run-ID dimension selects it.
+
+The historical formats keep their own specifications, and `bench/probe_read.py` keeps their decoding; their bytes
+are unchanged:
+
+- format 2: the [frozen format-2 specification](https://github.com/theorem-labs/metarocq/blob/8bb102f33bdd89d3b0aebd301e3f484cac7c705d/bench/PROBE.md);
+- format 3, the failed candidate's conversion schedule: the [format-3 specification](https://github.com/theorem-labs/metarocq/blob/55edd3a8f6a54fdb485bc86d6c5108833e1ac532/bench/PROBE.md)
+  of tooling commit `55edd3a8`.
 
 The hooks print and return their argument: they change no value, so the probe build's verdicts and output, without
-the probe lines, are the base's. `safechecker-plugin/probe_patch.py` writes them into the extracted OCaml (section
-"Where the hooks are"), and the glue `g_metarocq_safechecker.mlg` calls the probe around the quotation.
+the probe lines, are F's. `safechecker-plugin/probe_patch.py` writes them into F's extracted OCaml (section "Where
+the hooks are"), and the glue `g_metarocq_safechecker.mlg` calls the probe around the quotation.
 
 ## When the probe prints
 
 Only when the variable `BET2428_PROBE` is exactly `1` in the environment of the Rocq process when the plugin is
 loaded (`Bet2428_probe.on`, read once). Unset, empty or any other value: the probe prints nothing, and each hook
-costs a boolean test. `BET2428_PROBE_ALL=1`, with the probe on, removes the conversion-output filter: every
-conversion prints a `convert` line. The plugin reads this variable in any process that loads it; nothing in the
-plugin limits it to the harness. Only the commands that run the capture targets of `bench/schedule_probe/`,
-`capture` and `capture-gc` (below), set it. Ordinary probes leave it unset and keep the >=1 s/refusal filter.
-Neither variable selects a solver.
+costs one test of that boolean. The census observer is then not called: its call site costs the same one test. A
+run without probe lines is not a probe run (plan 5.4, row 3). The format-4 writer does not read
+`BET2428_PROBE_ALL`, the variable of format 3's capture harness.
 
 ## The form of a line
 
@@ -40,7 +50,7 @@ BET2428-PROBE {"ev":"decl-start","seq":7,"t":1765000000.123456,...}
 | Field | Type | Unit | Source |
 | --- | --- | --- | --- |
 | `ev` | string | | the event: `probe`, `phase`, `decl-start`, `decl-end`, `convert`, `gc` |
-| `seq` | int | | 0 on the process's first line, then 1 more on each line attempted. A gap means a line failed to be made or written. Probe errors stay inside the observer; critical runtime/control exceptions propagate with their backtrace. |
+| `seq` | int | | 0 on the process's first line, then 1 more on each line that the probe tries to make. A line takes its `seq` first; when making or writing it raises a noncritical exception, the line is lost and the probe keeps running, so a gap means a lost line. A probe error stays inside the probe. A critical runtime or control exception (`CErrors.noncritical` false: `Sys.Break`, `Out_of_memory`, `Stack_overflow`, a timeout) propagates with its backtrace. |
 | `t` | number | s since the Unix epoch | `Unix.gettimeofday ()` when the line is made: the clock of `Tm_util.time`, which prints the `Set MetaRocq Timing.` lines |
 
 Two clocks are used in the tables below:
@@ -48,19 +58,18 @@ Two clocks are used in the tables below:
 - **wall**: `Unix.gettimeofday ()`.
 - **CPU**: `Sys.time ()`, the process's user plus system CPU seconds (`getrusage`).
 
-The [frozen format-2 specification](https://github.com/theorem-labs/metarocq/blob/8bb102f33bdd89d3b0aebd301e3f484cac7c705d/bench/PROBE.md)
-defines the historical single-machine conversion and GC fields, including `machine_answer`, `machine_why`,
-`steps` and the old null meanings. The tables below define format 3; they do not replace those historical meanings.
-
 ## The events
 
 ### `probe`: once, when the plugin is loaded
 
 | Field | Type | Unit | Source |
 | --- | --- | --- | --- |
-| `format` | int | | `3`. Historical format 2 has the old single-machine fields and no attempt budget. Its bytes and meanings are unchanged; readers must not invent budgets for it. |
+| `format` | int | | `4` |
 | `pid` | int | | `Unix.getpid ()` |
 | `ocaml` | string | | `Sys.ocaml_version` |
+| `preforce_schema` | int | | `1`: the version of the census's objects (section "The pre-force census") |
+| `preforce_env_limit` | int | environment positions | `256`: the positions the observer inspects at most in one visit |
+| `preforce_counter_max` | int | | `max_int` of the counters' native type, OCaml's `int`: 4611686018427387903 on a 64-bit build. No count exceeds it. |
 
 ### `phase`: the start and the end of each phase
 
@@ -94,10 +103,12 @@ An end line:
 | `cpu_s` | number | s | CPU at the end minus CPU at the start |
 | `exn` | string or null | | `null` when the phase returned. When it raised: `Printexc.to_string` of the exception, which the probe raises again with its backtrace. |
 | `outside` | object | | the stuck heads and conversions met while no declaration was open, since the previous `phase` end line: `{"stuck": [...], "conv": {...}}`, in the form of `decl-end` |
+| `preforce` | object | | the census envelope: `outside` holds the census counts of the time no declaration was open, since the latest `checking` phase started; `declaration`, `conversion` and `conversion_index` are null |
 
 `outside` closes the count. Every stuck head and every conversion is counted in exactly one `decl-end` or one `phase`
 end line. The conversions of the top-level term, which is checked after the last declaration, are counted in the
-`outside` of the `checking` end line.
+`outside` of the `checking` end line. The census's outside counts are not reset at a phase end: each phase end line
+shows them since the latest `checking` phase started.
 
 ### `decl-start`: before `check_fresh` of each declaration that `check_wf_decls` checks
 
@@ -138,6 +149,7 @@ declaration has a start line and no end line.
 | `proc_error` | string or null | | `null` when `/proc/self/status` was read and has all three fields. Otherwise why it was not, and then the three fields above are `null`. |
 | `stuck` | list | | the body-less constants met as stuck heads while checking it (below) |
 | `conv` | object | | the conversions made while checking it (below) |
+| `preforce` | object | | the census envelope: `declaration` holds the declaration's census counts, every conversion of it included, also those that print no `convert` line; `conversion`, `outside` and `conversion_index` are null |
 
 #### `stuck`: body-less constants met as stuck heads
 
@@ -162,56 +174,62 @@ the oracle runs before it unfolds constants itself) stops at every constant; suc
 
 #### `conv`: conversions
 
-`PCUICTypeCheckerEta.convert` runs syntactic comparison, the short machine (1,000,000 ticks), the existing
-oracle, and the unchanged full machine (4e9 ticks) on **any** oracle error. Only positive solver answers accept.
-The full pass may rescue an ordinary or nested fuel error. Otherwise the original oracle diagnostic is preserved.
+`PCUICTypeCheckerEta.convert` (`PCUICTypeCheckerEta.v:603-626`) runs up to three stages and stops at the first
+that decides: `syntactic` (`eqb_term_upto_univ`), then `machine` (`PCUICCallByNeedEta.cbn_conv`, whose
+`cbn_run` gives the `cbn_answer`), then `oracle` (`oracle_conv`). The syntactic test and the machine decide only
+"convertible". The oracle decides "convertible" (`None`) or a refusal (`Some e`). A refusal is for lack of fuel when
+`conv_error_fuel e` is `Some _`, and otherwise "not convertible" (`NotCumulSmaller`). The seconds of a conversion and
+of its stages are wall seconds.
 
-The declaration and `outside` aggregates keep `n`, `decided`, `refused`, `refused_fuel`, `stage_s`, `machine` and
-`longest`. `decided` and `stage_s` now have four keys: `syntactic`, `short-machine`, `oracle`, `full-machine`.
-Each deciding-stage entry has `n` and `s`; `s` includes every attempt, including a preceding failed oracle.
-`longest` is null when no conversion returned, otherwise `{"s": seconds, "stage": deciding-stage}`.
+| Field | Type | Unit | Source |
+| --- | --- | --- | --- |
+| `n` | int | | the `convert` calls that returned |
+| `decided` | object | | `{"syntactic": {"n", "s"}, "machine": {"n", "s"}, "oracle": {"n", "s"}}`: for each stage, the conversions it decided (`n`) and their whole seconds, all their stages included (`s`) |
+| `refused` | int | | the conversions whose result is a refusal (all of them are decided by the oracle) |
+| `refused_fuel` | int | | the refusals for lack of fuel |
+| `stage_s` | object | s | `{"syntactic", "machine", "oracle"}`: the seconds spent in each stage over all the conversions |
+| `machine` | object | | the machine's answers, below |
+| `longest` | object or null | | `{"s", "stage"}`: the longest single conversion's seconds and the stage that decided it; `null` when `n` is 0 |
 
-`machine` still contains `runs`, `answers` (`CbnYes`, `CbnNoRule`, `CbnFail`), `why` (positive counts by failure
-constructor), `steps_sum`, `steps_max` (null when unknown for every run), and `steps_unknown`. Both passes count.
-Each answer is counted when its machine entry returns, even if the conversion is still open.
+`machine`: one count for each `cbn_run` (one for each `cbn_conv` call):
 
-### `convert`: >=1 s or refusal; every conversion with `BET2428_PROBE_ALL=1`
+| Field | Type | Unit | Source |
+| --- | --- | --- | --- |
+| `runs` | int | | the `cbn_run` calls that returned |
+| `answers` | object | | `{"CbnYes", "CbnNoRule", "CbnFail"}`: the count of each `cbn_answer` |
+| `why` | object | | for `CbnFail`, the count of each `cbn_why` (`CbnWDepth`, `CbnWSteps`, `CbnWDangling`, `CbnWBusy`, `CbnWShape`, `CbnWCtx`, `CbnWDelta`, `CbnWGcDangling`, `CbnWGcFuel`, `CbnWRoots`). Only reasons with a count above 0 are keys: a reason that is not a key has count 0. |
+| `steps_sum` | int | machine steps | the sum of the steps used by the runs whose steps are known |
+| `steps_max` | int or null | machine steps | the largest of those; `null` when no run's steps are known |
+| `steps_unknown` | int | | the runs whose steps are not known |
 
-All conversions update the aggregates. A completed conversion line has:
+The steps of a run are known in two cases. When `cbn_conv_term` answers `CbnCOk (_, _, s)` (`CbnYes`, `CbnNoRule`),
+they are `cbn_steps - s.cbn_st_steps`. When it answers `CbnCFail CbnWSteps`, they are `cbn_steps` (the budget,
+`PCUICCallByNeedEta.cbn_steps`). For every other `CbnCFail`, the answer carries no state, and the steps are unknown.
 
-| Field | Type | Source |
-| --- | --- | --- |
-| `decl`, `pos` | string/int or null | the open declaration, or null outside one |
-| `stage` | string | deciding stage: syntactic, short-machine, oracle, full-machine |
-| `result`, `fuel` | string, bool | `ok` or `refused`; true only for a final fuel refusal |
-| `s` | number | sum of **all** attempt seconds |
-| `attempts` | list | completed attempts in execution order, as below |
-| `syntactic_s` | number | syntactic attempt seconds |
-| `machine_s` | number or null | sum of short and full attempt seconds; null if neither ran |
-| `oracle_s` | number or null | oracle seconds, including when the full pass later decides |
-| `lhs_head`, `rhs_head` | object or null | original terms' heads on refusal, null on success |
-| `lhs_whnf_head`, `rhs_whnf_head` | object or null | diagnostic weak-head forms for an ordinary refusal, null otherwise |
+### `convert`: one line for each conversion that takes at least 1 s, or whose result is a refusal
 
-Each attempt has **exactly** these six fields:
+A check makes millions of `convert` calls, and one line each would exceed plan T2's 10% overhead bound and the size
+of the output (format 2's departure from T2, kept). So each declaration's `conv` aggregates and census counts count
+every call, and a `convert` line is printed only for a conversion of 1 s or more, or a refusal.
 
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `stage` | string | syntactic, short-machine, oracle, full-machine |
-| `budget` | integer or null | actual N-valued starting budget supplied by the machine entry; null for other stages |
-| `answer` | string | syntactic: equal/different; machine: CbnYes/CbnNoRule/CbnFail; oracle: accepted/error/fuel |
-| `why` | string or null | machine failure constructor or original oracle fuel site; null otherwise |
-| `seconds` | number | nonnegative wall seconds for this attempt only |
-| `steps` | integer or null | nonnegative machine steps when known; null otherwise |
+The line is printed when `convert` returns, after the `conv` counts are updated.
 
-Transitions close the preceding attempt, so no oracle time is lost on full fallback. The deciding attempt includes
-final diagnostic construction. Successful machine steps are starting budget minus remaining steps. A CbnWSteps
-failure uses that entry's actual starting budget. Other failures carry no state and have null steps.
-Machine transitions record the short call's input budget and the full call's initial-state budget before entry
-allocation. Each machine entry then supplies its actual starting budget after both roots are built: `steps` for
-`cbn_run_budget`, `s0.cbn_st_steps` for `cbn_run`. The latter value is also used for success and exhaustion counts.
-
-Historical format-2 `machine_answer`, `machine_why` and `steps` are replaced by the per-attempt fields; they are not
-single-pass aliases in format 3.
+| Field | Type | Unit | Source |
+| --- | --- | --- | --- |
+| `decl`, `pos` | string, int, or null | | the open declaration's `name` and `pos`; `null` when none is open (the top-level term) |
+| `stage` | string | | the stage that decided: `syntactic`, `machine` or `oracle` |
+| `result` | string | | `ok` (convertible) or `refused` |
+| `fuel` | bool | | `true` for a refusal for lack of fuel (`conv_error_fuel e = Some _`) |
+| `s` | number | s | wall when `convert` returned minus wall when it was called |
+| `syntactic_s` | number | s | the seconds of `eqb_term_upto_univ` |
+| `machine_s` | number or null | s | the seconds of `cbn_conv`; `null` when the syntactic test decided |
+| `oracle_s` | number or null | s | the seconds of `oracle_conv`, and for a refusal also of the weak-head normal forms that the refusal's message holds; `null` when an earlier stage decided |
+| `machine_answer` | string or null | | `CbnYes`, `CbnNoRule` or `CbnFail`; `null` when the machine did not run |
+| `machine_why` | string or null | | the `cbn_why` of a `CbnFail`; otherwise `null` |
+| `steps` | int or null | machine steps | the run's steps, as in `conv.machine`; `null` when unknown or when the machine did not run |
+| `lhs_head`, `rhs_head` | object or null | | for a refusal, the heads of the two terms that were compared (`t`, `u`); `null` for `ok` |
+| `lhs_whnf_head`, `rhs_whnf_head` | object or null | | for a "not convertible" refusal, the heads of the two weak-head normal forms (`t'`, `u'`) that its message prints; `null` otherwise |
+| `preforce` | object | | the census envelope: `conversion` holds this conversion's counts and `conversion_index` its number; `declaration` holds the open declaration's counts so far, or, when no declaration is open, `outside` holds the outside counts so far; the other of the two is null |
 
 A head is the term after every `tApp` is stripped from the left. It is printed as `{"kind": <the PCUIC constructor>}`,
 with more keys for three kinds:
@@ -227,8 +245,10 @@ The other kinds are `tRel`, `tVar`, `tEvar`, `tSort`, `tProd`, `tLambda`, `tLetI
 
 A `Gc.create_alarm` runs while a phase is open: it is created when the first phase starts and deleted when the last
 phase ends. At the end of each major cycle it prints a line, but only when 30 s or more have passed since the
-previous `gc` line, or since the alarm was created. This shows where a capped run spends its time and memory, and how
-its heap grows.
+previous `gc` line, or since the alarm was created, and only when no other hook or line of the probe is running
+(the writer's reentrancy guard): it then tries again at the end of the next major cycle. The census observer does
+not take that guard, so a `gc` line can be printed during its update (section "Pending snapshots"). This shows where
+a capped run spends its time and memory, and how its heap grows.
 
 A run that its cap stops prints no `decl-end` for the declaration it stops in, and no `convert` line for the
 conversion it stops in. So each `gc` line also carries the counts of the open declaration so far and the state of the
@@ -240,45 +260,247 @@ censored run is its evidence for R1.
 | `phase` | string or null | | the innermost open phase |
 | `decl`, `pos` | string, int, or null | | the open declaration; `null` when none is open |
 | `decl_s` | number or null | s | wall now minus wall at that declaration's `decl-start` |
-| `decl_conv` | object or null | | open declaration's aggregates. Conversion counts/times include returned conversions only. Machine counters include both entries as soon as each returns. |
-| `decl_steps` | int or null | machine steps | completed machine steps in `decl_conv.machine.steps_sum`, plus only the active machine's live ticks before its answer. Completed steps are never added twice. |
-| `decl_stuck` | list or null | | open declaration's stuck-head counts, null outside a declaration |
-| `conv_stage` | string or null | | current stage of the open conversion |
-| `conv_s` | number or null | s | completed attempt seconds plus active attempt seconds |
-| `conv_stage_s` | number or null | s | active attempt seconds only |
-| `conv_steps` | int or null | machine steps | sum of known completed machine steps plus active machine steps; null with no conversion |
-| `attempts` | list | | completed attempts of this conversion in execution order, empty with none open |
-| `active_attempt` | object or null | | same six fields, but answer/why are null, seconds/steps describe only the open attempt; null with no conversion |
+| `decl_conv` | object or null | | the open declaration's counters so far, in the form of `decl-end`'s `conv`: the count and seconds per deciding stage, refusals, seconds per stage and longest conversion include only conversions that returned. The `machine` counters include each `cbn_run` as soon as it returns, even while the conversion is still in its `oracle` stage. `null` when no declaration is open. |
+| `decl_steps` | int or null | machine steps | the open declaration's machine steps so far: `decl_conv.machine.steps_sum`, plus `conv_steps` while the running conversion is in its `machine` stage and its `cbn_run` has not answered (once it has answered, its steps are in `steps_sum`). The runs whose steps are unknown (`steps_unknown`) are not in it. `null` when no declaration is open. |
+| `decl_stuck` | list or null | | the open declaration's stuck heads so far, in the form of `decl-end`'s `stuck`; `null` when no declaration is open |
+| `conv_stage` | string or null | | the stage of the conversion that is running, or `null` when none is running |
+| `conv_s` | number or null | s | wall now minus wall when that conversion started |
+| `conv_stage_s` | number or null | s | wall now minus wall when its current stage started |
+| `conv_steps` | int or null | machine steps | `Bet2428_probe.machine_ticks`: the steps that `cbn_tick` has allowed in the running conversion's machine run, counted live (1 for each `cbn_tick` that answers `Some _`; set to 0 by `conv_begin`). When the run has returned, this equals its steps in `conv.machine`: `cbn_steps - s.cbn_st_steps` for `CbnCOk`, `cbn_steps` for `CbnWSteps`. `null` when no conversion is running, or while it is in its `syntactic` stage. |
 | `conv_lhs_head`, `conv_rhs_head` | object or null | | the heads of the two terms that `convert` was called with (`t0`, `u`), in the form of the `convert` line's heads; made when the `gc` line is printed, from the terms that `conv_begin` keeps until the conversion ends. `null` when no conversion is running. |
 | `minor_words`, `major_words` | int | words | `Gc.quick_stat`, since the process started |
 | `minor_collections`, `major_collections` | int | | `Gc.quick_stat`, since the process started |
 | `heap_words`, `top_heap_words` | int | words | `Gc.quick_stat` now |
 | `vm_rss_kb`, `vm_hwm_kb`, `vm_stk_kb`, `proc_error` | | | `/proc/self/status` now, as in `decl-end` |
+| `preforce` | object | | the census envelope through this event: `conversion` holds the running conversion's counts so far and `conversion_index` its number, both null when no conversion is running; `declaration` holds the open declaration's counts so far, or, when no declaration is open, `outside` holds the outside counts; the other of the two is null. While the observer's update is pending, the three scopes are null. |
+
+## The pre-force census
+
+Plan v31, "Current G1 action: count pre-force matches under F". A diagnostic count, at F's checker, of how often the
+call-by-need machine compares two distinct suspensions of one code in one environment before it forces them. It
+changes no checker behaviour and selects no algorithm.
+
+### What is counted
+
+`cbn_conv_slot`, local to `PCUICCallByNeedEta.cbn_conv_term`, compares two slots. When both are addresses and the
+addresses differ, F tail-calls `cbn_conv_eval`, which forces both cells and compares their values. The observer
+`bet2428_preforce_observe a1 a2 s` runs on that arm only, just before the tail call, when the probe is on, and returns
+unit. Each call is one **visit**. It is not called when the two addresses are equal (F's alias success), when a slot
+is inline, or for a comparison that `cbn_conv_term` makes without slots (P1 and P11 of the plan are these negative
+controls).
+
+The observer reads the two cells with `cbn_heap_get` and compares only what F's own functions compare: code IDs with
+`cbn_same_id` (the entry and path keys, as F's `cbn_code_eq` does first), `goff` and `nvals` with `reflect_nat` (as
+`cbn_conv_same_code`), and environment slots with `cbn_slot_same` (two equal addresses, as `cbn_same_code_cells`).
+It evaluates no term, hashes no syntax, calls no `cbn_code_eq`, reads no occurrence, makes no conversion, changes no
+state and keeps no value of the checker. Its environment walk is tail-recursive and stops after 256 positions. The
+writer keeps only integer counters and boolean flags between calls: no heap, term, code, environment, address or
+root, and no per-pair log.
+
+### The classification, in order
+
+| Step | The two cells | Result |
+| --- | --- | --- |
+| 1 | each cell's kind: `susp` (`CbnCSusp`), `done` (`CbnCDone`), `busy` (`CbnCBusy`), `fwd` (`CbnCFwd`), `missing` (`cbn_heap_get` gives `None`) | the visit's cell pair: the first slot's kind, then the second's. Every pair but `susp/susp` ends here, with no class: busy, forwarded and missing cells are abnormal states, never a match, and F's error or fallback after them is unchanged. |
+| 2 | two suspensions whose `goff` or `nvals` differ | `shape_mismatch` |
+| 3 | the same shape, different code IDs | `unknown_code`, whatever the terms, the environments and the memo's entry metadata: no structural comparison is made |
+| 4 | the same shape and code ID | the environment walk below |
+
+The walk goes along the two slot lists and `nvals` from position 0 and stops at the first row that holds:
+
+| At position i | Result |
+| --- | --- |
+| i < 256, both lists ended | `free_same_id` when `nvals` is i, else `invalid_environment` |
+| i < 256, one list ended and the other not | `invalid_environment`: the lengths differ |
+| i < 256, both lists go on and `nvals` is i | `invalid_environment`: the lists are longer than `nvals` |
+| i < 256, both lists go on | position i's two slots: two equal addresses go on to position i + 1; a differing address or an inline slot gives `unknown_environment` |
+| i = 256, both lists ended | `free_same_id` when `nvals` is 256, else `invalid_environment` |
+| i = 256, a slot remains on either side | `inspection_limit`, before any length test |
+
+So 255 and 256 equal positions qualify and 257 give `inspection_limit`; lengths 255/256 give `invalid_environment`;
+lengths 256/257 and 257/300 give `inspection_limit`; a length error found before position 256 stays
+`invalid_environment`. Two empty environments with `nvals` 0 qualify. Physically separate lists with equal addresses
+qualify too: the rule compares addresses, never the physical identity of lists or code records, which `cbn_rn_cell`
+rebuilds during collection.
+
+`free_same_id` is the narrow positive class: distinct addresses, two suspensions, one code ID, equal `goff` and
+`nvals`, and equally long environments, as long as `nvals`, of pairwise-equal addresses. `unknown_environment`,
+`invalid_environment` and `inspection_limit` are unknown, never a failed conversion or a negative semantic result.
+
+The count is structural and only on F's path. It does not show that F's recursive helper has the depth fuel to use
+a match, and it measures no work saved, no distinct input pair, and no number of visits that a changed algorithm
+would make. A positive count can justify a later proved prototype. Zero excludes only this narrow class on the
+observed prefix: it cannot exclude structural code equality across different IDs, unused variables, convertible
+environment slots, inline slots, other conversion sites or unobserved tails.
+
+### The counter object
+
+```
+{"visits":3,"cell_pairs":{"susp/susp":2,"susp/done":0,...,"done/done":1,...,"missing/missing":0},
+ "classes":{"shape_mismatch":0,"unknown_code":1,"free_same_id":1,"unknown_environment":0,
+            "invalid_environment":0,"inspection_limit":0},"faults":0,"overflow":false}
+```
+
+A counter object has exactly these five keys (the example is cut and wrapped here; on the wire it is one line):
+
+| Key | Type | Unit | Meaning |
+| --- | --- | --- | --- |
+| `visits` | int | visits | the observer's calls in the scope, a call that faults included |
+| `cell_pairs` | object | visits | exactly 25 keys `<first>/<second>`, each of `susp`, `done`, `busy`, `fwd`, `missing`, written in that order, the first slot's kind first: the visits with that cell pair |
+| `classes` | object | visits | exactly `shape_mismatch`, `unknown_code`, `free_same_id`, `unknown_environment`, `invalid_environment` and `inspection_limit`: the `susp/susp` visits of each class |
+| `faults` | int | visits | the visits whose classification raised an exception (section "Valid and unknown counts") |
+| `overflow` | bool | | `true` from the moment a count of the scope was at `preforce_counter_max` and had 1 more to add: that count stays at the maximum and the scope's counts are invalid |
+
+The visits, cell-pair, class and fault values are nonnegative JSON integers, never booleans or fractions, and at
+most `preforce_counter_max`.
+
+### The `preforce` envelope
+
+`{"declaration": <counter object or null>, "conversion": <counter object or null>, "outside": <counter object or
+null>, "conversion_index": <int or null>, "pending": <bool>}`, exactly these five keys, is the last field of
+`decl-end`, of a `phase` end line, of `convert` and of `gc`. A scope is null when it does not apply to the event:
+
+| Event | `declaration` | `conversion` | `outside` | `conversion_index` |
+| --- | --- | --- | --- | --- |
+| `decl-end` | the ending declaration's counts | null | null | null |
+| `phase` end | null | null | the outside counts | null |
+| `convert` | the open declaration's counts so far; null outside a declaration | this conversion's counts | the outside counts so far when no declaration is open; else null | this conversion's number |
+| `gc` | the open declaration's counts so far; null outside a declaration | the running conversion's counts so far; null when none runs | the outside counts when no declaration is open; else null | the running conversion's number; null when none runs |
+
+While the observer's update is pending (`pending` true), the three scopes are null.
+
+### Scopes, numbers and resets
+
+- A visit adds to the running conversion's counts when a `convert` call is running, and to the open declaration's
+  counts or, when no declaration is open, to the outside counts. A visit outside any `convert` (a machine run from
+  another caller, or the native harness's direct calls) adds to the declaration or outside counts only.
+- The conversion counts are reset when a conversion starts (`conv_begin`), the declaration counts when a
+  declaration starts (`decl-start`), and the outside counts when a `checking` phase starts. A completed conversion's
+  `convert` line prints its counts before the next conversion resets them.
+- A declaration's counts include every conversion of it, also those under 1 s, which print no `convert` line.
+- `conversion_index` numbers the `convert` calls from 1 in each declaration, the calls that print no line included.
+  The conversions outside a declaration have their own numbers, from 1 since the `checking` phase started.
+
+### Pending snapshots
+
+The observer marks its update as pending from its start until its counts are added. A `gc` line made then, by the
+GC alarm at an allocation inside the observer, has `pending: true` and null scopes: its counts are unknown, not zero.
+Its `conversion_index` is still the running conversion's number. Every other snapshot has `pending: false`. The
+other events cannot happen during the observer's update.
+
+### Valid and unknown counts
+
+- A snapshot is valid only when `pending` is false and, in each of its non-null scopes, `faults` is 0, `overflow` is
+  false and the totals hold: `visits` equals the sum of `cell_pairs`, and the sum of `classes` equals
+  `cell_pairs["susp/susp"]`. No class is given to another cell pair.
+- A fault is a visit whose classification raised an exception. A noncritical one (`CErrors.noncritical` true) is
+  counted and stays in the probe: the observer returns unit, and F's tail call runs as it does without the probe. A
+  critical one (`Sys.Break`, `Out_of_memory`, `Stack_overflow`, a timeout) is counted and raised again with its
+  backtrace, as F would have met it at its next allocation; the checker's exception is not suppressed. Either way
+  the scope's evidence is invalid.
+- An overflow invalidates the scope; a count never wraps.
+- An observer fault, a counter overflow, a pending snapshot, and an absent, unreadable or malformed capture, line or
+  count are unknown or invalid census evidence, never a zero-opportunity finding.
+
+### Reading the counters
+
+Each wire snapshot is independent: a reader parses each line's envelope on its own. Within one immutable read result,
+a reader may reuse the counter trees it has parsed, for example the envelopes that a declaration, a printed
+conversion and the `last_gc` object keep, instead of copying them. It never reuses a mutable buffer across captured
+snapshots, and never changes an earlier parsed snapshot while it processes a later one. The writer likewise makes
+each line in a new buffer.
+
+## Native census rows: `bench/preforce_probe`
+
+Plan v31: real native captures come before the parser work. `bench/preforce_probe/` sits beside
+`bench/schedule_probe/`, which targets the failed candidate's format 3 and does not build against F. In the H1 build
+Job, after the plugin is installed, `bench/build/build.sh` runs:
+
+```sh
+BET2428_PROBE=1 make -C bench/preforce_probe capture
+```
+
+The Makefile builds `preforce_probe.exe` from `preforce_support.mli`, `preforce_support.ml` and `preforce_probe.ml`,
+linked with the packed plugin through its findlib package: the actual extracted F modules, the patched observer and
+the writer. Each row below is one process, `./preforce_probe.exe <row>`, run with the probe on and then with
+`env -u BET2428_PROBE`. A row runs one or more `checking` phases with the real phase hook, and one declaration
+`Bet2428PreforceProbe.<case>` with the real declaration hooks for each case. A case runs the actual observer on a
+machine state that the harness builds through the generated interface (`cbn_init`, `cbn_alloc_now`,
+`cbn_memo_add_entry`), or the actual `cbn_run` or `convert` on synthetic terms. The harness classifies nothing and
+prints no probe line: the writer's lines carry the counts, and `bench/test_preforce_read.py::test_preforce_class_rows`
+checks them against the plan's table. Stdout has one line per case, the same with the probe on and off.
+
+| Row | Process: cases | What each case runs |
+| --- | --- | --- |
+| P1 | `P1`: `P1` | `cbn_run` on `f x` against `f x`, with `x := Prop` a definition and `f` an assumption of the context: both spines hold `x`'s one cell, so `cbn_conv_slot` takes its alias arm and calls no observer |
+| P2 | `P2`: `P2.<first>.<second>`, 25 cases | the observer on two cells of those kinds; `susp` is P5's suspension, `missing` an address that no state allocates |
+| P3 | `P3`: `P3.goff`, `P3.nvals`, `P3.goff-and-code` | the observer on two suspensions whose `goff` or `nvals` differ, the last with different code IDs too |
+| P4 | `P4`: `P4.entry`, `P4.path`, `P4.environment-too` | the same shape and different code IDs: another entry key, another path key, or different environments too |
+| P5 | `P5`: `P5` | one code ID, two empty environments, `nvals` 0 |
+| P6 | `P6`: `P6.1`, `P6.8`, `P6.256`, `P6.shared`, `P6.goff` | equal addresses at 1, 8 and 256 positions in physically separate lists, at 3 in one shared list, and at 2 with `goff` 2 |
+| P7 | `P7`: `P7.address`, `P7.inline-left`, `P7.inline-right`, `P7.inline-both` | a differing address at position 3 of 5, an inline slot at position 0 on either side or both |
+| P8 | `P8`: `P8.left-short`, `P8.right-short`, `P8.nvals-above`, `P8.nvals-below`, `P8.255-256` | lengths 2/3 and 3/2 with `nvals` 3, 2/2 with `nvals` 3, 3/3 with `nvals` 2, 255/256 with `nvals` 256 |
+| P9 | `P9`: `P9.255`, `P9.256`, `P9.257`, `P9.256-257`, `P9.257-300`, `P9.100-300`, `P9.300-nvals-10`, `P9.256-nvals-300` | equal addresses at those lengths; the last three meet a length error before position 256, or at 256 with both lists ended |
+| P10 | `P10`: `P10.equal-structure`, `P10.different-structure`, `P10.ill-formed` | different code IDs with one term and equal environments, with two terms, and with two entries that the state's memo records as not well formed |
+| P11 | `P11`: `P11.inline-inline`, `P11.address-inline`, `P11.inline-address`, `P11.direct` | `cbn_run` on `K a` against `K b`, `K := fun y z => y`: both sides unfold `K`'s one code, so the machine compares the two environments' slots for `y`, here `Prop` (inline) or a context definition (an address); and `Prop` against `Prop`, which compares no slot |
+| P12 | `P12-fault`: `P12.fault` | P5's observer call; the support module raises `Failure` at the observer's first allocation: counted as a fault, the observer returns |
+| P12 | `P12-critical`: `P12.critical` | the same with `Sys.Break`: counted as a fault, and it comes out of the observer |
+| P12 | `P12-overflow`: `P12.max-1`, `P12.max`, `P12.max+1` | P5's observer call after the support module presets the declaration's `visits`, `susp/susp` and `free_same_id` to max−2, max−1 and max: the counts reach max−1 and max, and the third attempt, max+1, sets `overflow` |
+| P12 | `P12-pending`: `P12.pending` | P5's observer call 31 s after the phase start; the support module runs `Gc.full_major` at the observer's first allocation, whose end runs the writer's alarm: a `gc` line with `pending: true` |
+| — | `PROTO-scopes`: `PROTO.D1`, `PROTO.D2`, and cases outside a declaration | an observer call and refused `convert` calls outside a declaration, two declarations with refused calls, then a second `checking` phase: the scopes, numbers and resets through actual events |
+| — | `PROTO-gc`: `PROTO.gc.conversion`, and a case outside a declaration | a `gc` line outside a declaration after an observer call, then one inside a refused `convert` whose oracle runs `Gc.full_major` 31 s later |
+
+The refused conversions use an oracle that answers one ordinary error. Their terms are, in a context with
+`f : Prop -> Prop`: `f (id Prop)` against `f (id (Prop -> Prop))`, and `A2 H Prop` against `A2 (id H) (Prop -> Prop)`,
+with `A`, `A2` constants without body and `H := A (id Prop)`. Counter presets and fault injection live only in the
+harness's support module, `preforce_support.ml`: a preset calls `Bet2428_probe.preforce_set` before an observer call,
+and an injection runs from OCaml 4.14's allocation profiler (`Gc.Memprof`, every word sampled) at the observer's own
+first allocation. Neither adds a flag or a branch to the observer's path. The harness fails when an injection did not
+run inside the observer, or when `Sys.Break` did not come out of it.
+
+After the rows, two actual `MetaRocq SafeCheck` controls run, each `rocq compile -native-compiler no <control>.v` in
+the capture directory, with the probe on and then off:
+
+| Control | Declaration | Why |
+| --- | --- | --- |
+| `control_positive` | `bet2428_h := S (bet2428_big bet2428_k)`; `bet2428_positive : (bet2428_h, 0) = (bet2428_h, 1 - 1) := eq_refl` | the candidate positive control: each side has its own cell for `bet2428_h`, and forcing each one evaluates `bet2428_h`'s one code, so the machine compares two suspensions of `S`'s argument with one code ID and one empty environment. Its `decl-end` must show a `free_same_id` visit; else the control is replaced by one that reaches the site. |
+| `control_blind` | `bet2428_blind : (bet2428_big bet2428_k, 0) = (bet2428_big bet2428_k, 1 - 1) := eq_refl` | the separate-root blind-spot control: each side writes the argument itself, so its two suspensions have two roots' codes. It is not assumed positive. |
+
+All captured contents are synthetic, never r188 text. In `CAPTURE_DIR` (default `/scratch/out/preforce-probe`) the
+target writes `<row>.stdout`, `.stderr`, `.exit` and `<row>.off.stdout`, `.off.stderr`, `.off.exit` for each row; the
+copy `<control>.v` and the same six files for each control; `commands.txt`, each command line as it runs, in order;
+`source-sha256.txt` before any run; and `raw-sha256.txt` after the last run. It removes each control's `.vo`,
+`.vok`, `.vos`, `.glob` and `.aux`. It fails (make's exit 2), keeping every file, when a run exits otherwise than 0,
+a row's stdout differs with the probe off or a probe-off row writes stderr, a control's stdout differs with the probe
+off or its stderr without the probe lines differs, `P12-pending.stderr` has no `"pending":true`, the
+`decl-end` of `control_positive.bet2428_positive` has no `free_same_id` above 0, or a hash cannot be written.
+`bench/test_preforce_probe.py::test_preforce_class_inventory` requires these real captures of every row P1–P12 in the
+private fixture store's `probe/preforce-v4/` and fails, naming each missing one, until they are there.
 
 ## Where the hooks are
 
 `safechecker-plugin/clean_extraction.sh` runs `python3 probe_patch.py src` after the extraction and on each later
-build. Each rewrite must occur exactly once, or already be present exactly once; missing or ambiguous anchors and
-partly patched files refuse before writing. The machine rewrites pin all ten `cbn_why` constructors. The patch tests
-require two real extractions and fail, never skip, without either. The patch and cleanup checks run the production
-`probe_patch.py` and `clean_extraction.sh` over the candidate's extraction. F's frozen extraction lacks the new entry
-points: the patch must refuse it and write no file.
-
-The pinned candidate extraction in the patch tests is workbench `45880eb9ea16`, request 2, based on F. Its source
-tarball sha256 is `2f15817d81e24743f73ac13cab12f23e7bfcc5723a93f36ea82ddc00b991d7c9`; the output archive is
-`bench/workbench/45880eb9ea16/2/outputs.tar.gz`, sha256
-`053ee6c24fd90d116394ac99cee0ac1a66c11503373472628044baf21475a941`, under the issue's results prefix.
-This validates extracted source anchors, not an H1 build or capture of these probe changes. The rewrites include:
+build. Each rewrite replaces one text of F's extraction that must be found exactly once in its file (or its result
+once, in a tree already patched: then the patch writes nothing and prints `already made`). Any other count refuses.
+So does a file in which some rewrites are made and others are not, and a tree in which some files are patched and
+others are not, such as a patched `pCUICCallByNeedEta.ml` beside an unpatched `pCUICCallByNeedEta.mli`. The machine
+rewrite also requires the declaration `type cbn_why` with exactly its ten constructors, which its `match` lists. A
+refusal names its reason and writes no file, and the build stops. `bench/test_probe_patch.py` runs the patch over F's
+real extracted files (`BET2428_EXTRACTED_SRC`, each file pinned by its sha256), and fails, never skips, without them.
+The rewrites, in their order:
 
 | File | Function | Rewrite (name printed by `probe_patch.py`) | Hook |
 | --- | --- | --- | --- |
 | `safeTemplateCheckerEta.ml` | `infer_and_print_template_program` | phases translation and checking | `Bet2428_probe.phase` around `trans_program p` and `infer_translated_program` |
 | `pCUICSafeCheckerEta.ml` | `check_wf_decls` | declaration start, steps and end | `decl_start` and `fresh_done` around `check_fresh`; `decl_step` before `make_abstract_env_ext`, `check_wf_decl` and `check_prim_op_decl`; `decl_end` on the bind chain's result |
-| `pCUICTypeCheckerEta.ml` | `convert` | ordered conversion attempts and final outcome | begin, transitions, oracle answer with original fuel site, final result; exception cleanup re-raises with the original backtrace |
-| `pCUICCallByNeedEta.ml` | `cbn_run`, `cbn_run_budget` | actual starting budget, answer, reason and steps | `machine_begin budget`, `machine_ok b budget left`, `machine_fail why steps` |
+| `pCUICTypeCheckerEta.ml` | `convert` | conversion stages and outcome | `conv_begin t0 u`, `conv_to_machine`, `conv_to_oracle`, then `conv_ok`, `conv_refused_fuel t0 u` or `conv_refused t0 u t' u'` |
+| `pCUICCallByNeedEta.ml` | `cbn_run` | machine answer, reason and steps | `machine_ok b cbn_steps s.cbn_st_steps`, or `machine_fail` with the reason's name and, for `CbnWSteps` only, `Some cbn_steps` |
 | `pCUICCallByNeedEta.ml` | `cbn_tick` | machine steps so far | `if Bet2428_probe.on then Stdlib.incr Bet2428_probe.machine_ticks;` at the start of the `Npos p` branch: one test and one increment for each allowed step, no allocation |
 | `pCUICCallByNeedEta.ml` | `cbn_delta` | stuck machine: an axiom in the memo | `machine_stuck kn` |
 | `pCUICCallByNeedEta.ml` | `cbn_delta` | stuck machine: a constant with no body | `machine_stuck kn` |
+| `pCUICCallByNeedEta.ml` | `bet2428_preforce_observe` (new) | pre-force census observer | the observer's definition, between the last arm of `cbn_slot_same` and `cbn_conv_term`; the text to rewrite spans both, through the first lines of `cbn_conv_slot`, so an extraction where they are apart or in another order refuses |
+| `pCUICCallByNeedEta.ml` | `cbn_conv_term` | pre-force census visit | on `cbn_conv_slot`'s unequal-address arm, `if Bet2428_probe.on then bet2428_preforce_observe a1 a2 s;` before the arm's unchanged tail call `cbn_conv_eval d0 lvl le x1 x2 rs s` |
+| `pCUICCallByNeedEta.mli` | `bet2428_preforce_observe` (new) | pre-force census observer signature | `val bet2428_preforce_observe : cbn_haddr -> cbn_haddr -> cbn_state -> unit` after `cbn_slot_same`, for the native harness |
 | `pCUICSafeReduceEta.ml` | `_reduce_stack` | stuck reducer: no denotation | `reducer_stuck Prim_no_denotation c` |
 | `pCUICSafeReduceEta.ml` | `_reduce_stack` | stuck reducer: an argument not a literal | `reducer_stuck Prim_not_literal c` |
 | `pCUICSafeReduceEta.ml` | `_reduce_stack` | stuck reducer: fewer arguments than the arity | `reducer_stuck Prim_partial c` |
@@ -288,10 +510,11 @@ Each hook is a statement of type `unit` placed before the expression it precedes
 argument (`phase`, `fresh_done`). The value that each function returns is the value that F's extraction returns.
 
 `bench/test_probe_patch.py` also scans OCaml brackets outside nested comments, strings and character literals.
-Each rewrite must preserve its original bracket balance and lowest depth. The candidate's complete files and their
-patched copies must have balanced brackets and every top-level phrase at depth zero. Dropping one `)` from a rewrite
-must fail these checks; the test includes the missing `)` in the declaration rewrite that made the `cd5d0867` build
-fail. These are lexical checks, not an OCaml parser or typechecker.
+Each rewrite must preserve its original bracket balance and lowest depth. F's complete files and their patched
+copies must have balanced brackets and every top-level phrase at depth zero, as many as in F's file plus the
+observer's. Dropping one `)` from a rewrite must fail these checks; the test includes the missing `)` in the
+declaration rewrite that made the `cd5d0867` build fail. These are lexical checks, not an OCaml parser or
+typechecker: the H1 build compiles and links the patched files.
 
 ## H1 capture surface
 

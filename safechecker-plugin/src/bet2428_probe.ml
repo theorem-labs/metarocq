@@ -1,7 +1,25 @@
-(* BET-2428's probe: see bet2428_probe.mli, and bench/PROBE.md for the lines it prints.  Each
-   field's unit and source is in PROBE.md; this file follows its tables in their order. *)
+(* BET-2428's probe: see bet2428_probe.mli, and bench/PROBE.md for the lines it prints (format 4).
+   Each field's unit and source is in PROBE.md; this file follows its tables in their order. *)
 
 let on = match Sys.getenv_opt "BET2428_PROBE" with Some "1" -> true | _ -> false
+
+(* Probe errors stay inside the probe.  Critical runtime and control exceptions, those that
+   [CErrors.noncritical] rejects, propagate with their backtrace.  [observing] is true while a
+   hook or a line runs: the GC alarm writes nothing then, so that its line can neither take a
+   [seq] out of order nor be written inside another line; it tries again at the end of the next
+   major cycle.  The census observer's update does not set it (see [pf_pending]). *)
+let observing = ref false
+
+let observe f =
+  let previous = !observing in
+  observing := true;
+  match f () with
+  | () -> observing := previous
+  | exception e when CErrors.noncritical e -> observing := previous
+  | exception e ->
+    let bt = Printexc.get_raw_backtrace () in
+    observing := previous;
+    Printexc.raise_with_backtrace e bt
 
 (* The clocks of PROBE.md: wall is [Tm_util.time]'s clock; CPU is the process's user plus
    system seconds. *)
@@ -12,11 +30,6 @@ let cpu () = Sys.time ()
 
 (* The [seq] of the next line. *)
 let seq = ref 0
-
-(* [true] while a line is being made.  The GC alarm prints nothing then, so that its line can
-   neither take a [seq] out of order nor be written inside another line; it tries again at the
-   end of the next major cycle. *)
-let writing = ref false
 
 let add_json_string b s =
   Buffer.add_char b '"';
@@ -54,17 +67,18 @@ let f_null w k = key w k; Buffer.add_string w.b "null"
 let f_obj w k f = key w k; obj w f
 
 (* One line: the prefix, then [{"ev", "seq", "t", <fields>}], written in one [output_string] and
-   flushed.  A write that fails with [Sys_error] loses the line and keeps its [seq], so the
-   reader sees a gap. *)
+   flushed.  The line takes its [seq] first: a noncritical exception while it is made or written,
+   from [fields] or from the write, loses the line and keeps its [seq], so the reader sees a
+   gap. *)
 let line ~t ev fields =
-  writing := true;
-  Fun.protect ~finally:(fun () -> writing := false) @@ fun () ->
+  observe (fun () ->
+  let current_seq = !seq in
+  incr seq;
   let w = { b = Buffer.create 512; first = true } in
   Buffer.add_string w.b "BET2428-PROBE ";
-  obj w (fun () -> f_str w "ev" ev; f_int w "seq" !seq; f_secs w "t" t; fields w);
+  obj w (fun () -> f_str w "ev" ev; f_int w "seq" current_seq; f_secs w "t" t; fields w);
   Buffer.add_char w.b '\n';
-  incr seq;
-  try output_string stderr (Buffer.contents w.b); flush stderr with Sys_error _ -> ()
+  output_string stderr (Buffer.contents w.b); flush stderr)
 
 (* ---------------------------------------------------------------- what the lines read *)
 
@@ -212,6 +226,8 @@ type decl = {
 
 let cur_decl : decl option ref = ref None
 
+let in_decl () = match !cur_decl with Some _ -> true | None -> false
+
 let cur_acc () = match !cur_decl with Some _ -> decl_acc | None -> outside_acc
 
 let stuck_add a place kn =
@@ -335,6 +351,153 @@ let no_term = PCUICAst.Coq_tRel Datatypes.O
 let conv_lhs = ref no_term
 let conv_rhs = ref no_term
 
+(* ---------------------------------------------------------------- the pre-force census *)
+
+(* PROBE.md, "The pre-force census".  The observer [bet2428_preforce_observe], which
+   probe_patch.py writes into pCUICCallByNeedEta.ml, classifies one visit and calls
+   [preforce_pair], [preforce_susp] or [preforce_failed]; this part keeps the counts.  It keeps
+   only integers and booleans: no heap, term, code, environment, address or root. *)
+
+let preforce_env_limit = 256
+let preforce_counter_max = max_int
+
+type preforce_cell = Susp | Done | Busy | Fwd | Missing
+
+type preforce_class =
+  | Shape_mismatch
+  | Unknown_code
+  | Free_same_id
+  | Unknown_environment
+  | Invalid_environment
+  | Inspection_limit
+
+type preforce_scope = Conversion | Declaration | Outside
+
+let cell_names = [| "susp"; "done"; "busy"; "fwd"; "missing" |]
+
+let class_names =
+  [| "shape_mismatch"; "unknown_code"; "free_same_id"; "unknown_environment";
+     "invalid_environment"; "inspection_limit" |]
+
+let cell_index = function Susp -> 0 | Done -> 1 | Busy -> 2 | Fwd -> 3 | Missing -> 4
+
+let class_index = function
+  | Shape_mismatch -> 0
+  | Unknown_code -> 1
+  | Free_same_id -> 2
+  | Unknown_environment -> 3
+  | Invalid_environment -> 4
+  | Inspection_limit -> 5
+
+(* The counts of one scope, by index: [i_visits], then the 25 cell pairs (left, right) at
+   [i_pair left right], then the six classes at [i_class c], then [i_faults].  [count_keys]
+   names each index by its key in the wire object. *)
+let n_cells = Array.length cell_names
+let i_visits = 0
+let i_pair l r = 1 + (n_cells * l) + r
+let i_class c = 1 + (n_cells * n_cells) + c
+let i_faults = i_class (Array.length class_names)
+let n_counts = i_faults + 1
+
+let count_keys =
+  Array.concat
+    [ [| "visits" |];
+      Array.init (n_cells * n_cells) (fun i ->
+          cell_names.(i / n_cells) ^ "/" ^ cell_names.(i mod n_cells));
+      class_names;
+      [| "faults" |] ]
+
+type counts = { c : int array; mutable overflow : bool }
+
+let new_counts () = { c = Array.make n_counts 0; overflow = false }
+let reset_counts p = Array.fill p.c 0 n_counts 0; p.overflow <- false
+
+(* The running conversion's counts (reset by [conv_begin]), the open declaration's (reset by
+   [decl_start]) and those of the time no declaration is open (reset when a [checking] phase
+   starts). *)
+let pf_conversion = new_counts ()
+let pf_declaration = new_counts ()
+let pf_outside = new_counts ()
+
+(* True from [preforce_enter] until the observer's counts are added: a snapshot taken then (a
+   [gc] line from an alarm during the observer's update) prints no counts. *)
+let pf_pending = ref false
+
+(* The conversions begun in the open declaration, and outside one since the [checking] phase
+   started; [conv_index] is the running or last conversion's number (0: none yet). *)
+let decl_conversions = ref 0
+let outside_conversions = ref 0
+let conv_index = ref 0
+
+(* A count reaches [preforce_counter_max] at most: one more sets [overflow] and keeps it. *)
+let bump p i =
+  let v = p.c.(i) in
+  if v >= preforce_counter_max then p.overflow <- true else p.c.(i) <- v + 1
+
+(* Count [i] of each scope a visit counts in now: the running conversion's, and the open
+   declaration's or, with none open, the outside one. *)
+let bump_scopes i =
+  if !conv_stage >= 0 then bump pf_conversion i;
+  match !cur_decl with Some _ -> bump pf_declaration i | None -> bump pf_outside i
+
+let preforce_enter () = pf_pending := true
+
+let preforce_pair l r =
+  bump_scopes i_visits;
+  bump_scopes (i_pair (cell_index l) (cell_index r));
+  pf_pending := false
+
+let preforce_susp cls =
+  bump_scopes i_visits;
+  bump_scopes (i_pair 0 0);
+  bump_scopes (i_class (class_index cls));
+  pf_pending := false
+
+let preforce_failed e =
+  let bt = Printexc.get_raw_backtrace () in
+  bump_scopes i_visits;
+  bump_scopes i_faults;
+  pf_pending := false;
+  if not (CErrors.noncritical e) then Printexc.raise_with_backtrace e bt
+
+let preforce_set scope k v =
+  let p =
+    match scope with
+    | Conversion -> pf_conversion
+    | Declaration -> pf_declaration
+    | Outside -> pf_outside
+  in
+  let rec find i =
+    if i = n_counts then invalid_arg ("Bet2428_probe.preforce_set: no count " ^ k)
+    else if String.equal count_keys.(i) k then p.c.(i) <- v
+    else find (i + 1)
+  in
+  find 0
+
+let add_counts w k p =
+  f_obj w k @@ fun () ->
+  f_int w "visits" p.c.(i_visits);
+  f_obj w "cell_pairs" (fun () ->
+      for i = i_pair 0 0 to i_pair (n_cells - 1) (n_cells - 1) do f_int w count_keys.(i) p.c.(i) done);
+  f_obj w "classes" (fun () ->
+      Array.iteri (fun c name -> f_int w name p.c.(i_class c)) class_names);
+  f_int w "faults" p.c.(i_faults);
+  f_bool w "overflow" p.overflow
+
+(* The [preforce] envelope of a line: each scope's counts when it applies to the line, else
+   null; all three null while the observer's update is pending. *)
+let add_preforce w ~declaration ~conversion ~outside ~index =
+  f_obj w "preforce" @@ fun () ->
+  let pending = !pf_pending in
+  let scope k p applies = if applies && not pending then add_counts w k p else f_null w k in
+  scope "declaration" pf_declaration declaration;
+  scope "conversion" pf_conversion conversion;
+  scope "outside" pf_outside outside;
+  if index > 0 then f_int w "conversion_index" index else f_null w "conversion_index";
+  f_bool w "pending" pending
+
+(* ---------------------------------------------------------------- the gc line *)
+
 let gc_line now =
   line ~t:now "gc" @@ fun w ->
   (match !phases with p :: _ -> f_str w "phase" p | [] -> f_null w "phase");
@@ -368,17 +531,18 @@ let gc_line now =
   f_int w "major_collections" g.Gc.major_collections;
   f_int w "heap_words" g.Gc.heap_words;
   f_int w "top_heap_words" g.Gc.top_heap_words;
-  add_proc w
+  add_proc w;
+  add_preforce w ~declaration:(in_decl ()) ~conversion:(st >= 0) ~outside:(not (in_decl ()))
+    ~index:(if st >= 0 then !conv_index else 0)
 
-(* Called at the end of each major cycle.  It catches every exception: one raised from an alarm
-   would come out of the checker's code at an allocation and change its run. *)
+(* Called at the end of each major cycle.  It writes nothing while a hook or a line runs
+   ([observing]).  Probe errors stay here; a critical exception comes out at this allocation as
+   it would without the probe. *)
 let on_alarm () =
-  try
-    if not !writing then begin
+  if not !observing then
+    observe (fun () ->
       let now = wall () in
-      if now -. last_gc.(0) >= 30.0 then begin last_gc.(0) <- now; gc_line now end
-    end
-  with _ -> ()
+      if now -. last_gc.(0) >= 30.0 then begin last_gc.(0) <- now; gc_line now end)
 
 let start_alarm t0 =
   last_gc.(0) <- t0;
@@ -393,19 +557,24 @@ let phase name f =
   if not on then f ()
   else begin
     let t0 = wall () and c0 = cpu () in
-    if !phases = [] then start_alarm t0;
-    phases := name :: !phases;
-    line ~t:t0 "phase" (fun w -> f_str w "phase" name; f_str w "edge" "start"; f_secs w "cpu" c0);
-    let finish exn =
+    observe (fun () ->
+      if !phases = [] then start_alarm t0;
+      phases := name :: !phases;
+      if String.equal name "checking" then begin
+        reset_counts pf_outside; outside_conversions := 0
+      end;
+      line ~t:t0 "phase" (fun w -> f_str w "phase" name; f_str w "edge" "start"; f_secs w "cpu" c0));
+    let finish exn = observe (fun () ->
       let t1 = wall () and c1 = cpu () in
       (match !phases with _ :: rest -> phases := rest | [] -> ());
       line ~t:t1 "phase" (fun w ->
           f_str w "phase" name; f_str w "edge" "end"; f_secs w "cpu" c1;
           f_secs w "wall_s" (t1 -. t0); f_secs w "cpu_s" (c1 -. c0);
           (match exn with None -> f_null w "exn" | Some e -> f_str w "exn" (Printexc.to_string e));
-          f_obj w "outside" (fun () -> add_stuck w "stuck" outside_acc; add_conv w "conv" outside_acc));
+          f_obj w "outside" (fun () -> add_stuck w "stuck" outside_acc; add_conv w "conv" outside_acc);
+          add_preforce w ~declaration:false ~conversion:false ~outside:true ~index:0);
       reset outside_acc;
-      if !phases = [] then stop_alarm ()
+      if !phases = [] then stop_alarm ())
     in
     match f () with
     | v -> finish None; v
@@ -418,23 +587,23 @@ let phase name f =
 (* ---------------------------------------------------------------- declarations *)
 
 let decl_start kn decls =
-  if on then begin
+  if on then observe (fun () ->
     let name = kn_name kn and pos = List.length decls in
     let t0 = wall () and c0 = cpu () in
     reset decl_acc;
+    reset_counts pf_declaration; decl_conversions := 0;
     line ~t:t0 "decl-start" (fun w -> f_str w "name" name; f_int w "pos" pos; f_secs w "cpu" c0);
     cur_decl :=
-      Some { name; pos; t0; c0; gc0 = Gc.quick_stat (); fresh_t = Float.nan; step = Check_fresh }
-  end
+      Some { name; pos; t0; c0; gc0 = Gc.quick_stat (); fresh_t = Float.nan; step = Check_fresh })
 
 let fresh_done r =
-  if on then (match !cur_decl with Some d -> d.fresh_t <- wall () | None -> ());
+  if on then observe (fun () -> match !cur_decl with Some d -> d.fresh_t <- wall () | None -> ());
   r
 
 let decl_step s = if on then match !cur_decl with Some d -> d.step <- s | None -> ()
 
 let decl_end ok =
-  if on then
+  if on then observe (fun () ->
     match !cur_decl with
     | None -> ()
     | Some d ->
@@ -456,30 +625,35 @@ let decl_end ok =
           f_int w "top_heap_words" g.Gc.top_heap_words;
           add_proc w;
           add_stuck w "stuck" decl_acc;
-          add_conv w "conv" decl_acc);
-      reset decl_acc
+          add_conv w "conv" decl_acc;
+          add_preforce w ~declaration:true ~conversion:false ~outside:false ~index:0);
+      reset decl_acc)
 
 (* ---------------------------------------------------------------- conversions and the machine *)
 
 let conv_begin t u =
-  if on then begin
+  if on then observe (fun () ->
     let now = wall () in
     conv_times.(0) <- now; conv_times.(1) <- now;
     Array.fill conv_stage_dur 0 3 0.0;
     conv_stage := 0;
     m_ran := false;
     machine_ticks := 0;
-    conv_lhs := t; conv_rhs := u
-  end
+    conv_lhs := t; conv_rhs := u;
+    reset_counts pf_conversion;
+    match !cur_decl with
+    | Some _ -> incr decl_conversions; conv_index := !decl_conversions
+    | None -> incr outside_conversions; conv_index := !outside_conversions)
 
 (* The stage before [stage] said no: [stage] starts. *)
 let conv_next stage =
-  if on && !conv_stage = stage - 1 then begin
-    let now = wall () in
-    conv_stage_dur.(stage - 1) <- now -. conv_times.(1);
-    conv_times.(1) <- now;
-    conv_stage := stage
-  end
+  if on then observe (fun () ->
+    if !conv_stage = stage - 1 then begin
+      let now = wall () in
+      conv_stage_dur.(stage - 1) <- now -. conv_times.(1);
+      conv_times.(1) <- now;
+      conv_stage := stage
+    end)
 
 let conv_to_machine () = conv_next 1
 let conv_to_oracle () = conv_next 2
@@ -526,40 +700,41 @@ let conv_end ~refused ~fuel heads =
           end else begin
             f_null w "machine_answer"; f_null w "machine_why"; f_null w "steps"
           end;
-          heads w)
+          heads w;
+          add_preforce w ~declaration:(in_decl ()) ~conversion:true ~outside:(not (in_decl ()))
+            ~index:!conv_index)
   end
 
-let conv_ok () = if on then conv_end ~refused:false ~fuel:false no_heads
+let conv_ok () = if on then observe (fun () -> conv_end ~refused:false ~fuel:false no_heads)
 
 let conv_refused_fuel t u =
-  if on then
+  if on then observe (fun () ->
     conv_end ~refused:true ~fuel:true (fun w ->
         head_obj w "lhs_head" t; head_obj w "rhs_head" u;
-        f_null w "lhs_whnf_head"; f_null w "rhs_whnf_head")
+        f_null w "lhs_whnf_head"; f_null w "rhs_whnf_head"))
 
 let conv_refused t u t' u' =
-  if on then
+  if on then observe (fun () ->
     conv_end ~refused:true ~fuel:false (fun w ->
         head_obj w "lhs_head" t; head_obj w "rhs_head" u;
-        head_obj w "lhs_whnf_head" t'; head_obj w "rhs_whnf_head" u')
+        head_obj w "lhs_whnf_head" t'; head_obj w "rhs_whnf_head" u'))
 
 let add_steps a s =
   a.steps_sum <- a.steps_sum + s;
   if s > a.steps_max then a.steps_max <- s
 
 let machine_ok yes budget left =
-  if on then begin
+  if on then observe (fun () ->
     let steps = int_of_n budget - int_of_n left in
     let i = if yes then 0 else 1 in
     let a = cur_acc () in
     a.runs <- a.runs + 1;
     a.answers.(i) <- a.answers.(i) + 1;
     add_steps a steps;
-    m_ran := true; m_answer := answer_names.(i); m_why := ""; m_steps := steps
-  end
+    m_ran := true; m_answer := answer_names.(i); m_why := ""; m_steps := steps)
 
 let machine_fail why steps =
-  if on then begin
+  if on then observe (fun () ->
     let a = cur_acc () in
     a.runs <- a.runs + 1;
     a.answers.(2) <- a.answers.(2) + 1;
@@ -569,23 +744,25 @@ let machine_fail why steps =
     (match steps with
      | Some budget -> let s = int_of_n budget in add_steps a s; m_steps := s
      | None -> a.steps_unknown <- a.steps_unknown + 1; m_steps := -1);
-    m_ran := true; m_answer := answer_names.(2); m_why := why
-  end
+    m_ran := true; m_answer := answer_names.(2); m_why := why)
 
-let machine_stuck kn = if on then stuck_add (cur_acc ()) 0 kn
+let machine_stuck kn = if on then observe (fun () -> stuck_add (cur_acc ()) 0 kn)
 
 type reducer_stop = Axiom | Prim_partial | Prim_no_denotation | Prim_not_literal
 
 let reducer_stuck why kn =
-  if on then
+  if on then observe (fun () ->
     stuck_add (cur_acc ())
       (match why with
        | Axiom -> 1 | Prim_partial -> 2 | Prim_no_denotation -> 3 | Prim_not_literal -> 4)
-      kn
+      kn)
 
 (* ---------------------------------------------------------------- the first line *)
 
 let () =
   if on then
     line ~t:(wall ()) "probe" (fun w ->
-        f_int w "format" 2; f_int w "pid" (Unix.getpid ()); f_str w "ocaml" Sys.ocaml_version)
+        f_int w "format" 4; f_int w "pid" (Unix.getpid ()); f_str w "ocaml" Sys.ocaml_version;
+        f_int w "preforce_schema" 1;
+        f_int w "preforce_env_limit" preforce_env_limit;
+        f_int w "preforce_counter_max" preforce_counter_max)

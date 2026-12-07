@@ -1,4 +1,4 @@
-"""``safechecker-plugin/probe_patch.py`` over F's real extracted OCaml (plan.md v20, T2; ``bench/PROBE.md``).
+"""``safechecker-plugin/probe_patch.py`` over F's real extracted OCaml (plan v31, G1 census; ``bench/PROBE.md``).
 
 The inputs are the extracted files that F's plugin is built from: ``extracted-src.tar.gz`` of F's build Job
 ``builds-bet/bet2428-bench-build-66799c56d6f7-d55f4`` (``gs://theorem-build-io/results/BET-2428/bench/build-outputs/
@@ -7,7 +7,10 @@ The inputs are the extracted files that F's plugin is built from: ``extracted-sr
 A run without the variable, or with other files, fails this module: it is never skipped.
 
 The patch runs as the build runs it: ``python3 probe_patch.py <src>`` in a subprocess, and ``clean_extraction.sh``
-over a copy of the plugin directory with the files as the extraction writes them (capitalized).
+over a copy of the plugin directory with the files as the extraction writes them (capitalized). The pre-force census
+rewrites (the observer next to ``cbn_slot_same``, its call in ``cbn_conv_slot`` and its signature in the ``.mli``) go
+through the same checks as every other rewrite, and through the refusals of a tree patched in some files only and of
+an observer anchor that is not in its place.
 """
 
 from __future__ import annotations
@@ -46,11 +49,14 @@ FILES = sorted({rw.file for rw in REWRITES})
 #: sha256 of each extracted file of F that the patch reads (from F's extracted-src.tar.gz).
 F_SHA256: dict[str, str] = {
     "pCUICCallByNeedEta.ml": "ad82f710599bceee04fbc822d15bcbf4ab78f3be9f2ed8fe76d157786bdfd6b9",
+    "pCUICCallByNeedEta.mli": "cdc9ffc218576b12050f8eb5917877a9d2483bcf777de7d50cfc8c523d83f408",
     "pCUICSafeCheckerEta.ml": "c15d33cb3e2607872356c8a7d0e1581d8c85f652cc72d6767a67710a1c096cb0",
     "pCUICSafeReduceEta.ml": "adebe535681b07e00410c96ab80ba7739c4056c59babe00d8a5786148b477394",
     "pCUICTypeCheckerEta.ml": "ee2bbdc498c750d8e61a2e8feb4eb22928efcaeb4c473fa4921a665351712eef",
     "safeTemplateCheckerEta.ml": "c49e57ac4c0fd982554ce292748bc86d802639d6046f5e26a6e79c89c40549ba",
 }
+#: The rewrites of the pre-force census (plan v31, G1 census).
+CENSUS = [rw for rw in REWRITES if rw.name.startswith("pre-force census ")]
 
 
 def _extracted_dir() -> Path:
@@ -92,13 +98,40 @@ def _run_patch(directory: Path) -> subprocess.CompletedProcess:
     )
 
 
+_DEFINITION_START = r"^(?:let|let rec|and|val) {}\b"
+#: A line in column 0 that starts another top-level phrase, in an implementation or an interface.
+_DEFINITION_END = re.compile(r"^(?:let|and|type|module|exception|open|include|val)\b", re.M)
+
+
+def _defines(text: str, function: str) -> bool:
+    return re.search(_DEFINITION_START.format(re.escape(function)), text, re.M) is not None
+
+
 def _top_level_definition(text: str, function: str) -> str:
-    """The text of the top-level definition of ``function``: from its ``let``/``let rec``/``and`` line in column 0 to
-    the next line in column 0 that starts another definition."""
-    start = re.search(rf"^(?:let|let rec|and) {re.escape(function)}\b", text, re.M)
+    """The text of the top-level definition of ``function``: from its ``let``/``let rec``/``and`` line (``val`` in an
+    interface) in column 0 to the next line in column 0 that starts another definition."""
+    start = re.search(_DEFINITION_START.format(re.escape(function)), text, re.M)
     assert start, f"no top-level definition of {function}"
-    end = re.compile(r"^(?:let|and|type|module|exception|open|include)\b", re.M).search(text, start.end())
+    end = _DEFINITION_END.search(text, start.end())
     return text[start.start() : end.start() if end else len(text)]
+
+
+def _added_lines(before: str, after: str) -> str:
+    """The lines that a rewrite adds: ``after`` without the lines it shares with ``before`` at its start and at its
+    end, and without the blank lines at either end of what remains."""
+    old, new = before.splitlines(), after.splitlines()
+    head = 0
+    while head < min(len(old), len(new)) and old[head] == new[head]:
+        head += 1
+    tail = 0
+    while tail < min(len(old), len(new)) - head and old[-1 - tail] == new[-1 - tail]:
+        tail += 1
+    added = new[head : len(new) - tail]
+    while added and not added[0].strip():
+        added.pop(0)
+    while added and not added[-1].strip():
+        added.pop()
+    return "\n".join(added)
 
 
 # ---------------------------------------------------------------------------------- OCaml brackets, outside literals
@@ -261,7 +294,14 @@ def test_the_patch_makes_each_rewrite_in_its_function(tmp_path):
             expected = expected.replace(rw.before, rw.after)
             assert text.count(rw.after) == 1, (name, rw.name)
             assert text.count(rw.before) == rw.after.count(rw.before), (name, rw.name)
-            assert rw.after in _top_level_definition(text, rw.function), (name, rw.name, rw.function)
+            if _defines(originals[name].decode(), rw.function):
+                assert rw.after in _top_level_definition(text, rw.function), (name, rw.name, rw.function)
+            else:
+                # A new definition (the census observer): F's file has none, and the lines that the rewrite adds are
+                # that definition, in the patched file.
+                added = _added_lines(rw.before, rw.after)
+                assert added.startswith(("let ", "val ")), (name, rw.name, added[:40])
+                assert added in _top_level_definition(text, rw.function), (name, rw.name, rw.function)
         assert text == expected, name
         # Every call of the probe in the file comes from a rewrite.
         assert originals[name].decode().count("Bet2428_probe.") == 0
@@ -269,10 +309,15 @@ def test_the_patch_makes_each_rewrite_in_its_function(tmp_path):
 
 
 def test_every_function_of_the_probe_is_called():
-    """Each ``val`` of ``bet2428_probe.mli`` is called by a rewrite or by the glue: no hook is left unused."""
+    """Each ``val`` of ``bet2428_probe.mli`` is called by a rewrite, by the glue or by the native census harness's
+    support module (``bench/preforce_probe/preforce_support.ml``, which presets census counts): none is left unused."""
     mli = (PLUGIN / "src" / "bet2428_probe.mli").read_text()
     vals = re.findall(r"^val (\w+)", mli, re.M)
-    callers = "".join(rw.after for rw in REWRITES) + (PLUGIN / "src" / "g_metarocq_safechecker.mlg").read_text()
+    callers = (
+        "".join(rw.after for rw in REWRITES)
+        + (PLUGIN / "src" / "g_metarocq_safechecker.mlg").read_text()
+        + (REPO / "bench" / "preforce_probe" / "preforce_support.ml").read_text()
+    )
     assert vals
     assert [v for v in vals if not re.search(rf"\bBet2428_probe\.{v}\b", callers)] == []
 
@@ -337,14 +382,17 @@ def test_each_rewrite_keeps_the_bracket_balance(rw):
 
 def test_the_patched_files_keep_every_top_level_phrase_at_depth_zero(tmp_path):
     """Over F's real files, as the build patches them: every bracket closed, and each top-level phrase (``let``,
-    ``and``, ``type``, ``(** val``, ...) at depth 0 and as many of them as in F's file."""
+    ``and``, ``type``, ``(** val``, ...) at depth 0, and as many of them as in F's file plus those that the rewrites'
+    results add to their texts (the census observer's ``let``)."""
     originals = _copy_inputs(tmp_path)
     assert _run_patch(tmp_path).returncode == 0
     for name in FILES:
         original, patched = originals[name].decode(), (tmp_path / name).read_text()
         assert _file_bracket_errors(original) == [], name
         assert _file_bracket_errors(patched) == [], name
-        assert _top_level_count(patched) == _top_level_count(original) > 0, name
+        added = sum(_top_level_count(rw.after) - _top_level_count(rw.before) for rw in REWRITES if rw.file == name)
+        assert _top_level_count(original) > 0, name
+        assert _top_level_count(patched) == _top_level_count(original) + added, name
 
 
 def _without_last_close_paren(text: str) -> str:
@@ -457,6 +505,66 @@ def test_a_partly_patched_file_refuses(tmp_path):
     result = _run_patch(tmp_path)
     assert result.returncode == 1
     assert result.stderr.startswith(f"probe_patch: refused: {name}: partly patched: only [{first.name!r}] are already made")
+    assert _snapshot(tmp_path) == before
+
+
+def _patched_alone(name: str) -> bytes:
+    """F's file ``name`` with every rewrite of that file made, as one file of a patched tree."""
+    text = (SRC / name).read_text()
+    for rw in [rw for rw in REWRITES if rw.file == name]:
+        text = text.replace(rw.before, rw.after)
+    return text.encode()
+
+
+@pytest.mark.parametrize("patched", ["pCUICCallByNeedEta.mli", "pCUICCallByNeedEta.ml"])
+def test_a_tree_patched_in_some_files_only_refuses(tmp_path, patched):
+    """The census observer's definition and its signature are in two files: a patched one beside an unpatched one (an
+    interface or an implementation copied from another tree) refuses, and nothing is written."""
+    _copy_inputs(tmp_path)
+    (tmp_path / patched).write_bytes(_patched_alone(patched))
+    before = _snapshot(tmp_path)
+    result = _run_patch(tmp_path)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == (
+        f"probe_patch: refused: partly patched: the files {[patched]} are patched and the files "
+        f"{sorted(set(FILES) - {patched})} are not; extract again\n"
+    )
+    assert _snapshot(tmp_path) == before
+
+
+def test_a_census_observer_out_of_its_place_refuses(tmp_path):
+    """An extraction whose ``cbn_slot_same`` is not just before ``cbn_conv_term`` (here: moved to the end of the file)
+    has no place for the observer before its caller: the patch refuses it and writes nothing."""
+    rw = next(rw for rw in CENSUS if rw.file == "pCUICCallByNeedEta.ml" and rw.function == "bet2428_preforce_observe")
+    originals = _copy_inputs(tmp_path)
+    text = originals[rw.file].decode()
+    start = text.index("(** val cbn_slot_same :")
+    end = text.index("(** val cbn_conv_term :")
+    moved = text[:start] + text[end:] + "\n" + text[start:end]
+    assert moved.count("let cbn_slot_same x1 x2 =") == 1 and len(moved) == len(text) + 1
+    (tmp_path / rw.file).write_text(moved)
+    before = _snapshot(tmp_path)
+    result = _run_patch(tmp_path)
+    assert result.returncode == 1
+    assert result.stderr.startswith(f"probe_patch: refused: {rw.file}: rewrite {rw.name!r} in {rw.function}: ")
+    assert "found 0 times and its result 0 times" in result.stderr
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    "rw", [rw for rw in CENSUS if sum(other.file == rw.file for other in REWRITES) >= 2],
+    ids=lambda rw: f"{rw.file}:{rw.name}",
+)
+def test_each_census_rewrite_alone_is_partly_patched(tmp_path, rw):
+    """Each census rewrite of ``pCUICCallByNeedEta.ml`` made without the other rewrites of that file (a partly applied
+    census) refuses, writing nothing. The interface's one rewrite is the case of a tree patched in some files only."""
+    originals = _copy_inputs(tmp_path)
+    (tmp_path / rw.file).write_bytes(originals[rw.file].decode().replace(rw.before, rw.after).encode())
+    before = _snapshot(tmp_path)
+    result = _run_patch(tmp_path)
+    assert result.returncode == 1
+    assert result.stderr.startswith(f"probe_patch: refused: {rw.file}: partly patched: only [{rw.name!r}] are already made")
     assert _snapshot(tmp_path) == before
 
 

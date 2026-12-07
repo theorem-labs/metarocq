@@ -707,23 +707,36 @@ without the store fails (it is never skipped).
 
 ## The probe build: `PROBE.md`, `../safechecker-plugin/probe_patch.py`
 
-Plan.md v20, T2 and C1; plan.md v27, G1. The current probe build is this branch's head: F with the candidate
-conversion schedule (`3d91392c`, merged at `925fb26e`), plus hooks that only print, and only when `BET2428_PROBE=1`
-reaches the `rocq` process (`render_job.py --probe` sets it). `safechecker-plugin/probe_patch.py` writes the hooks
-into the extracted OCaml after extraction, and `safechecker-plugin/clean_extraction.sh` runs it: each text it
-rewrites must be found exactly once, else the build stops. The patch needs the candidate's new entry points, so it
-refuses F's extraction; F's frozen format-2 probe tarball is never rebuilt. The hooks change no Rocq source and no
-proof. The module the hooks call is `safechecker-plugin/src/bet2428_probe.ml`; `PROBE.md` is the format of every
-line it prints, written before its writer and its reader (`probe_read.py`, plan 5.4).
+Plan.md v20, T2 and C1; plan v31, G1 census. The census branch `bet-2428/preforce-census` builds F with hooks that
+only print and count, and only when `BET2428_PROBE=1` reaches the `rocq` process (`render_job.py --probe` sets it).
+`safechecker-plugin/probe_patch.py` writes the hooks into F's extracted OCaml after extraction, and
+`safechecker-plugin/clean_extraction.sh` runs it: each text it rewrites must be found exactly once, else the patch
+refuses, writes no file, and the build stops. It also refuses a partly patched file or tree. The hooks change no Rocq
+source and no proof: `git diff --exit-code 66799c56d6f73adcaef876c1328b96e2180c5837 <commit> -- safechecker/theories
+pcuic common template-rocq template-pcuic utils safechecker-plugin/theories` prints nothing. The module the hooks call
+is `safechecker-plugin/src/bet2428_probe.ml`; `PROBE.md` is the format of every line it prints: format 4, which is
+format 2 with the pre-force census. Formats 2 and 3 keep their own specifications, linked from `PROBE.md`, and their
+decoding in `probe_read.py`.
 
-`test_probe_patch.py` requires two real extractions, each file pinned by its sha256. With either variable unset, the
-test fails; it never skips.
+The census observer `bet2428_preforce_observe` is written into `pCUICCallByNeedEta.ml` next to F's `cbn_slot_same`,
+its signature into `pCUICCallByNeedEta.mli`, and its one call into the unequal-address arm of `cbn_conv_slot`,
+before that arm's unchanged tail call. With the probe off, the call costs one test. The observer counts, for each
+such visit, the pair of cell kinds and, for two suspensions, one class: `shape_mismatch`, `unknown_code`,
+`free_same_id`, `unknown_environment`, `invalid_environment` or `inspection_limit` (`PROBE.md`, "The pre-force
+census"). `decl-end`, the `phase` end line, `convert` and `gc` carry the counts of the declaration, the running
+conversion and the time outside a declaration in their `preforce` envelope.
 
-- F's extraction, from `BET2428_EXTRACTED_SRC` (the `src/` of `extracted-src.tar.gz` of F's build,
-  `results/BET-2428/bench/build-outputs/66799c56d6f73adcaef876c1328b96e2180c5837/`): the patch must refuse it and
-  write no file.
-- The unpatched candidate extraction, from `BET2428_CANDIDATE_EXTRACTED_SRC` (`PROBE.md`, "Where the hooks are"):
-  the patch and cleanup checks run the production `probe_patch.py` and `clean_extraction.sh` over it.
+`test_probe_patch.py` requires F's real extraction, from `BET2428_EXTRACTED_SRC` (the `src/` of
+`extracted-src.tar.gz` of F's build, `results/BET-2428/bench/build-outputs/66799c56d6f73adcaef876c1328b96e2180c5837/`),
+each file it patches pinned by its sha256, the `.mli` included. Without it the test fails; it never skips. It runs
+the production `probe_patch.py` and `clean_extraction.sh` over copies of those files.
+
+The native census rows (`PROBE.md`, "Native census rows") are captured in the H1 build Job by `BET2428_PROBE=1 make
+-C bench/preforce_probe capture`: the harness runs every row P1–P12 of the plan through the actual observer, `cbn_run`
+or `convert`, and two actual `MetaRocq SafeCheck` controls, each with the probe on and off. `bench/schedule_probe/` is
+the failed candidate's format-3 harness and does not build against F.
+`test_preforce_probe.py::test_preforce_class_inventory` requires the real captures of every row in the private fixture
+store's `probe/preforce-v4/` and fails, naming each missing capture, until they are there.
 
 ## The probe's reading: `probe_read.py`
 
