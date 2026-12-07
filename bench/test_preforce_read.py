@@ -245,7 +245,9 @@ FAULT = (1, {}, {}, 1, False)
 #: The plan's table (P1 to P12), case by case: the harness process that captures each row and, for each of its cases
 #: (PROBE.md, "Native census rows"), the counts the plan's recorded class gives its declaration. P2's ``susp`` cell
 #: is P5's suspension, so ``susp/susp`` is P5's ``free_same_id``; no other cell pair has a class. P11 compares slots
-#: that are inline, or no slot at all: the observer is not called. ``limits`` is Section 13's limit rule (plan v31,
+#: that are inline, or no slot at all: the observer is not called. Its positive path control builds the same closures
+#: with two distinct address slots of two ``CbnCDone`` cells: one visit, ``done/done``, no class, which shows that the
+#: construction reaches ``cbn_conv_slot`` on environment position 0. ``limits`` is Section 13's limit rule (plan v31,
 #: "Census implementation notes"): lengths 255/256 are invalid, 256/257 and 257/300 at the inspection limit, and a
 #: length error before position 256 stays invalid.
 CLASS_ROWS = {
@@ -266,7 +268,9 @@ CLASS_ROWS = {
                   "P9.256-nvals-300": _one("invalid_environment")}),
     "P10": ("P10", {f"P10.{case}": _one("unknown_code")
                     for case in ("equal-structure", "different-structure", "ill-formed")}),
-    "P11": ("P11", {f"P11.{case}": NOT_CALLED for case in ("inline-inline", "address-inline", "inline-address", "direct")}),
+    "P11": ("P11", {**{f"P11.{case}": NOT_CALLED for case in ("inline-inline", "address-inline", "inline-address",
+                                                               "direct")},
+                    "P11.address-address-control": _one(None, "done/done")}),
     "P12-fault": ("P12-fault", {"P12.fault": FAULT}),
     "P12-critical": ("P12-critical", {"P12.critical": FAULT}),
     "limits": (("P8", "P9"), {"P8.255-256": _one("invalid_environment"), "P9.256-257": _one("inspection_limit"),
@@ -321,10 +325,12 @@ def _class_row(row: str) -> None:
 
 
 def _p1_p11(row: str) -> None:
-    """P1 and P11 are negative controls of the observation scope: F's own path runs and answers, unchanged."""
+    """P1 and P11 are controls of the observation scope: F's own path runs and answers, unchanged. P1 runs ``cbn_run``
+    (``CbnYes``); P11 runs ``cbn_conv_term`` itself (``CbnCOk true``), its control included."""
     _class_row(row)
     process = CLASS_ROWS[row][0]
-    assert _raw(f"{process}.stdout") == "".join(f"{case} CbnYes\n" for case in CLASS_ROWS[row][1])
+    answer = {"P1": "CbnYes", "P11": "CbnCOk true"}[row]
+    assert _raw(f"{process}.stdout") == "".join(f"{case} {answer}\n" for case in CLASS_ROWS[row][1])
 
 
 def _p12_fault(row: str) -> None:

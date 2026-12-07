@@ -125,14 +125,16 @@ let t2 = app (app a2 h) prop and u2 = app (app a2 (app id h)) pp
 (* P11's inputs, for the actual [cbn_conv_term] (the entry of F's mutual conversion, as
    [cbn_run] calls it) on constructed environments.  [lam] is one code of
    [fun z : Prop => Rel 1], whose body uses environment position 0; [sort] one code of Prop.
-   Both are made by [cbn_new_entry], as [cbn_run] makes its two codes.  [addr] is the address
-   of a cell holding Prop's value, as [cbn_materialize] allocates a sort; [inl] is Prop as an
-   inline slot.  The state is [cbn_init] with these entries and that cell. *)
+   Both are made by [cbn_new_entry], as [cbn_run] makes its two codes.  [addr] and [addr'] are
+   the addresses of two distinct cells, each holding Prop's value, as [cbn_materialize]
+   allocates a sort; [inl] is Prop as an inline slot.  The state is [cbn_init] with these
+   entries and those two cells. *)
 let p11_inputs () =
   let (lam, s) = cbn_new_entry cf implementation ext (Coq_tLambda (na, prop, rel1)) [] cbn_init in
   let (sort, s) = cbn_new_entry cf implementation ext prop [] s in
   let (a, s) = cbn_alloc_now (CbnCDone (CbnVOpen (cbn_env_empty, sort))) s in
-  (lam, sort, CbnSInl ([], O, O, sort), CbnSAddr a, s)
+  let (a', s) = cbn_alloc_now (CbnCDone (CbnVOpen (cbn_env_empty, sort))) s in
+  (lam, sort, CbnSInl ([], O, O, sort), CbnSAddr a, CbnSAddr a', s)
 
 (* [cbn_conv_term] at depth [cbn_depth], level 0, in the empty context: its answer. *)
 let conv_term e1 c1 e2 c2 s =
@@ -142,16 +144,19 @@ let conv_term e1 c1 e2 c2 s =
 
 (* Two closures of [lam] whose environments hold one slot each, [left] and [right]: the
    machine compares them with cbn_conv_same_code and cbn_same_code_cells, which call
-   cbn_conv_slot on the two slots of environment position 0. *)
+   cbn_conv_slot on the two slots of environment position 0.  [`Address] and
+   [`Other_address] are the two distinct cells: the control P11.address-address-control
+   compares them, so cbn_conv_slot takes its unequal-address arm and calls the observer
+   once. *)
 let p11_slots left right () =
-  let (lam, _, inl, addr, s) = p11_inputs () in
-  let env x = { cbn_ev_vals = [ (match x with `Inline -> inl | `Address -> addr) ];
-                cbn_ev_nvals = S O; cbn_ev_goff = O } in
+  let (lam, _, inl, addr, addr', s) = p11_inputs () in
+  let slot = function `Inline -> inl | `Address -> addr | `Other_address -> addr' in
+  let env x = { cbn_ev_vals = [ slot x ]; cbn_ev_nvals = S O; cbn_ev_goff = O } in
   conv_term (env left) lam (env right) lam s
 
 (* Prop against Prop, two codes of two entries in empty environments: no slot is compared. *)
 let p11_direct () =
-  let (_, sort, _, _, s) = p11_inputs () in
+  let (_, sort, _, _, _, s) = p11_inputs () in
   let (sort', s) = cbn_new_entry cf implementation ext prop [] s in
   conv_term cbn_env_empty sort cbn_env_empty sort' s
 
@@ -328,13 +333,16 @@ let rows : (string * (unit -> unit)) list = [
 
   (* P11: inline/inline, address/inline and inline/address slots, which cbn_conv_slot compares
      without the observer, and a comparison with no slot (the direct cbn_conv_term site).  Each
-     case calls cbn_conv_term itself, on p11_inputs' codes and environments. *)
+     case calls cbn_conv_term itself, on p11_inputs' codes and environments.  The positive path
+     control, last, builds the same closures with two distinct address slots: its one visit
+     shows that this construction reaches cbn_conv_slot on environment position 0. *)
   "P11", (fun () ->
       cases [
         "P11.inline-inline", p11_slots `Inline `Inline;
         "P11.address-inline", p11_slots `Address `Inline;
         "P11.inline-address", p11_slots `Inline `Address;
-        "P11.direct", p11_direct ]);
+        "P11.direct", p11_direct;
+        "P11.address-address-control", p11_slots `Address `Other_address ]);
 
   (* P12: a noncritical exception inside the observer (counted as a fault, the observer
      returns), a critical one (counted, raised again), and P5 visits at the counter limit. *)

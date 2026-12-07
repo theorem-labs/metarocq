@@ -453,13 +453,50 @@ checks them against the plan's table. Stdout has one line per case, the same wit
 | P8 | `P8`: `P8.left-short`, `P8.right-short`, `P8.nvals-above`, `P8.nvals-below`, `P8.255-256` | lengths 2/3 and 3/2 with `nvals` 3, 2/2 with `nvals` 3, 3/3 with `nvals` 2, 255/256 with `nvals` 256 |
 | P9 | `P9`: `P9.255`, `P9.256`, `P9.257`, `P9.256-257`, `P9.257-300`, `P9.100-300`, `P9.300-nvals-10`, `P9.256-nvals-300` | equal addresses at those lengths; the last three meet a length error before position 256, or at 256 with both lists ended |
 | P10 | `P10`: `P10.equal-structure`, `P10.different-structure`, `P10.ill-formed` | different code IDs with one term and equal environments, with two terms, and with two entries that the state's memo records as not well formed |
-| P11 | `P11`: `P11.inline-inline`, `P11.address-inline`, `P11.inline-address`, `P11.direct` | the actual `cbn_conv_term` on two closures of one code of `fun z : Prop => Rel 1`, whose body uses environment position 0, with one slot in each environment: `Prop` inline on both sides, or on one side the address of a cell holding `Prop`'s value (as `cbn_materialize` allocates a sort). `cbn_same_code_cells` compares position 0 with `cbn_conv_slot`, which takes its inline/inline, address/inline or inline/address arm and calls no observer. `P11.direct`: `cbn_conv_term` on two codes of `Prop` in empty environments, which compares no slot. The codes are made by `cbn_new_entry`, as `cbn_run` makes them. |
+| P11 | `P11`: `P11.inline-inline`, `P11.address-inline`, `P11.inline-address`, `P11.direct`, `P11.address-address-control` | the actual `cbn_conv_term` on two closures of one code of `fun z : Prop => Rel 1`, whose body uses environment position 0, with one slot in each environment: `Prop` inline on both sides, or on one side the address of a cell holding `Prop`'s value (as `cbn_materialize` allocates a sort). `cbn_same_code_cells` compares position 0 with `cbn_conv_slot`, which takes its inline/inline, address/inline or inline/address arm and calls no observer: 0 visits. `P11.direct`: `cbn_conv_term` on two codes of `Prop` in empty environments, which compares no slot: 0 visits. `P11.address-address-control`, the positive path control: the same closures with two distinct cells holding `Prop`'s value, so `cbn_conv_slot` takes its unequal-address arm and calls the observer once: 1 visit, `done/done`, no class. The codes are made by `cbn_new_entry`, as `cbn_run` makes them. Each case prints `CbnCOk true`. The source path of each case is below the table. |
 | P12 | `P12-fault`: `P12.fault` | P5's observer call; the support module raises `Failure` at the observer's first allocation: counted as a fault, the observer returns |
 | P12 | `P12-critical`: `P12.critical` | the same with `Sys.Break`: counted as a fault, and it comes out of the observer |
 | P12 | `P12-overflow`: `P12.max-1`, `P12.max`, `P12.max+1` | P5's observer call after the support module presets the declaration's `visits`, `susp/susp` and `free_same_id` to max−2, max−1 and max: the counts reach max−1 and max, and the third attempt, max+1, sets `overflow` |
 | P12 | `P12-pending`: `P12.pending` | P5's observer call 31 s after the phase start; the support module runs `Gc.full_major` at the observer's first allocation, whose end runs the writer's alarm: a `gc` line with `pending: true` |
 | — | `PROTO-scopes`: `PROTO.D1`, `PROTO.D2`, and cases outside a declaration | an observer call and refused `convert` calls outside a declaration, two declarations with refused calls, then a second `checking` phase: the scopes, numbers and resets through actual events |
 | — | `PROTO-gc`: `PROTO.gc.conversion`, and a case outside a declaration | a `gc` line outside a declaration after an observer call, then one inside a refused `convert` whose oracle runs `Gc.full_major` 31 s later |
+
+P11's source paths. Lines are of F's `safechecker/theories/PCUICCallByNeedEta.v` (`.v`) and of the patched extraction
+`pCUICCallByNeedEta.ml` that the census build compiles (`ml`, sha256
+`53b0a17c9d8371b722c89eea85998a69c4ae144995345c02cc92262e806c0810`: F's frozen extraction, sha256 `ad82f710…`, after
+`probe_patch.py`). In F's frozen extraction, `cbn_conv_slot`'s arms are at 3074–3080, where the patched file has them
+at 3137–3144 (the observer's definition comes before them, and its call adds one line); the lines before
+`cbn_slot_same` shift by at most 2.
+
+- The four closure cases share this start. `cbn_conv_term` (`.v` 2657–2671; `ml` 3127) runs `cbn_whnf` on `lam`
+  with an empty stack twice: `CbnVLam e1 lam` and `CbnVLam e2 lam` (`.v` 2292, 2301; `ml` 2452). `cbn_conv_value`
+  (`.v` 2906; `ml` 3882) ticks and, for two closures, runs `same … false` (`.v` 2927; `ml` 3924), then
+  `cbn_conv_same_code` (`.v` 2678–2690; `ml` 3264). There `goff` 0 = 0 and `nvals` 1 = 1, and `cbn_code_eq lam lam`
+  (`.v` 1980–1981; `ml` 1420–1421) is `cbn_same_id` (`.v` 293–294), true. So `cbn_same_code_cells … 0 [x1] [x2]`
+  runs (`.v` 2687; `ml` 3273). At position 0 (`.v` 2702; `ml` 3291), `cbn_slot_same x1 x2` (`.v` 2591–2595) is false:
+  one slot is inline, or the two addresses differ. `noccur_between 0 1 (tLambda _ Prop (tRel 1))` is false too
+  (`pcuic/theories/PCUICAst.v` 376–379: under the binder, `tRel 1` at k = 1 is in [1, 2)). So `cbn_conv_slot Conv x1
+  x2` runs (`.v` 2705; `ml` 3293).
+- `P11.inline-inline`: the inline/inline arm (`.v` 2606–2613; `ml` 3142–3170) runs `cbn_conv_same_code` on two empty
+  environments with one code of `Prop`. That is true with no cell to compare (`.v` 2697). It answers true at `.v` 2612
+  and runs no `cbn_conv_eval`.
+- `P11.address-inline`: the arm of an address slot against an inline slot (`.v` 2615; `ml` 3141) runs `cbn_conv_eval`
+  (`.v` 2619–2634; `ml` 3171). `cbn_eval_slot` forces the address (`.v` 2259–2264, then `cbn_force`'s `CbnCDone` at
+  2230; `ml` 1816) and evaluates the inline slot in place (`.v` 2265), a sort with an empty stack: `CbnVOpen` (`.v`
+  2400–2402; `ml` 2142). `cbn_conv_value` on the two `CbnVOpen` of one code and two empty environments is true (`.v`
+  2927; `ml` 3944). `cbn_same_code_cells` then ends with both lists empty (`.v` 2707, 2697).
+- `P11.inline-address`: the same as `P11.address-inline`, mirrored, through the arm of an inline slot against an
+  address slot (`.v` 2615; `ml` 3144).
+- `P11.direct`: `cbn_whnf` on each code of `Prop` gives `CbnVOpen` (`.v` 2400–2402; `ml` 2728). `cbn_conv_value`
+  runs `same` on two empty environments; whichever way `cbn_code_eq` answers for the two entries, no slot is compared.
+- `P11.address-address-control`: at position 0, two distinct addresses take the unequal-address arm (`.v` 2604–2605;
+  `ml` 3137–3140). There, with the probe on, the observer runs before F's tail call of `cbn_conv_eval`. It reads two
+  `CbnCDone` cells: one visit, `done/done`. `cbn_conv_eval` then forces both cells and compares the two `CbnVOpen` of
+  one code, as in `P11.address-inline`: true.
+
+`cbn_conv_slot` runs once in each closure case, on position 0. Only the control reaches the unequal-address arm, and
+its one visit shows that this construction reaches `cbn_conv_slot` on position 0. So the three inline cases' 0 visits
+come from the arm they take, not from skipping the slot.
 
 The refused conversions use an oracle that answers one ordinary error. Their terms are, in a context with
 `f : Prop -> Prop`: `f (id Prop)` against `f (id (Prop -> Prop))`, and `A2 H Prop` against `A2 (id H) (Prop -> Prop)`,
