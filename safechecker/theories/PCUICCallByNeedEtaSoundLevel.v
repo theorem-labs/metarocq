@@ -505,13 +505,6 @@ Section Master.
     - intros a cl ha. unfold cbn_heap_get in ha. rewrite e1 in ha. exact (hw a cl ha).
   Qed.
 
-  Lemma cbn_minv_set_steps steps L Q lo G s :
-    cbn_minv L Q lo G s -> cbn_minv L Q lo G (cbn_set_steps steps s).
-  Proof.
-    intros hm.
-    eapply cbn_minv_same; [exact hm|reflexivity|reflexivity|reflexivity|reflexivity].
-  Qed.
-
   (** The machine's initial state is an instance of [cbn_minv] with the empty ghost: the
     satisfying instance of [cbn_minv] at [cbn_init]. *)
   Lemma cbn_minv_init : cbn_minv nctx nctx xH

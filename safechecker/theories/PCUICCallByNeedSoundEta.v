@@ -12,11 +12,11 @@ From MetaRocq.SafeChecker Require Import PCUICWfEnvEta PCUICCallByNeedEta.
   Base [PCUICTypeChecker.convert] (integ-all8 1a92b56c) tries the call-by-need machine ([cbn_conv],
   BET-298) before [isconv_term]; a [true] answer is accepted with the proof
   [PCUICCallByNeedSoundHookProof.convert_cbn_sound], which needs base [welltyped] premises.
-  [PCUICTypeCheckerEta.convert] uses two entries of the η copy [PCUICCallByNeedEta] of the
-  machine: the full entry [cbn_conv] and the budgeted entry [cbn_conv_budget]. It holds only
-  [welltypedE] premises, which do not give [welltyped] (E typing accepts strictly more). So the
-  full entry's [true] needs the E statement [cbn_conv_soundE] below, and the budgeted entry's
-  [true], at every budget, the closed lemma [cbn_conv_budget_soundE].
+  [PCUICTypeCheckerEta.convert] keeps the same branch (over [PCUICCallByNeedEta.cbn_conv], the η
+  environment's copy of the same machine), but it holds only [welltypedE] premises, which do not give
+  [welltyped] (E typing accepts strictly more).  So the branch needs the statement [cbn_conv_soundE]
+  below, a [Prop] class (erased by extraction): the E statement of
+  [PCUICCallByNeedSoundHookProof.convert_cbn_sound] over [welltypedE] and [PCUICCallByNeedEta].
 
   [frac/eta] has no call-by-need fast path (it branched before the machine existed); the ship tree
   (integ-all8 with the η checker) does.  The statement is PROVED: [cbn_conv_soundE_proved] below
@@ -43,23 +43,11 @@ Class CbnConvSoundE {cf : checker_flags} : Prop :=
   with [wf Σ] threaded as [wfE Σ] (from [abstract_env_ext_sq_wf]), base's reduction and
   [ws_cumul_pb] lemmas replaced by their [ClosedBodies]/E twins, and the hook's typed facts read
   over [typingE] (the list: the header of [PCUICCallByNeedEtaSoundHookProof]).  The proof uses no
-  subject reduction, no validity and no inversion; its only premises are the E well-typedness of
-  [t] and [u] and the machine's answer [true]. *)
+  subject reduction, no validity and no inversion; its only premises are the obligation's [ht],
+  [hu] and [Hcbn]. *)
 (* instance: PROVED — the E statement itself, over PCUICCallByNeedEta.cbn_conv and a PCUICWfEnvEta environment; no premise beyond the statement's own. *)
 #[global] Instance cbn_conv_soundE_proved {cf : checker_flags} : CbnConvSoundE.
 Proof. red. exact (@PCUICCallByNeedEtaSoundHookProof.convert_cbn_sound cf). Qed.
-
-(** The budgeted entry's [true] is an E conversion, at every budget [steps], from the premises of
-    [cbn_conv_soundE]: the E well-typedness of [t] and [u] for every [Σ] related to [X]. The
-    lemma is closed: unlike [CbnConvSoundE], it introduces no class. *)
-Lemma cbn_conv_budget_soundE {cf : checker_flags}
-    (X_type : abstract_env_impl) (X : X_type.π2.π1) (steps : N)
-    (le : conv_pb) (Γ : context) (t u : term) :
-  (forall Σ, abstract_env_ext_rel X Σ -> welltypedE Σ Γ t) ->
-  (forall Σ, abstract_env_ext_rel X Σ -> welltypedE Σ Γ u) ->
-  true = cbn_conv_budget X_type X steps le Γ t u ->
-  forall Σ, abstract_env_ext_rel X Σ -> ∥ Σ ;;; Γ ⊢E t ≤[le] u ∥.
-Proof. exact (PCUICCallByNeedEtaSoundHookProof.convert_cbn_budget_sound X_type X steps le Γ t u). Qed.
 
 (** ** The base instance
 
