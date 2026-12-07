@@ -1,8 +1,8 @@
-# PROBE.md: the probe lines of `bet-2428/probe` (plan.md v20, T2)
+# PROBE.md: format-3 writer on `bet-2428/probe` (plan.md v25, G1)
 
-The probe build is F (or a later head) with hooks that only print. This file is the format of what they print. It
-was written before the code that prints it (`safechecker-plugin/src/bet2428_probe.ml`) and before any reader of it
-(`bench/probe_read.py`, plan 5.4). Each field below names its unit and its source.
+The probe branch never merges into shipping source. `safechecker-plugin/src/bet2428_probe.ml` writes the lines
+specified here. Format-3 captures must exist before `bench/probe_read.py` changes. The existing format-2 BASE
+tarball and raw fixtures are frozen; A/B measurements use that tarball, not a newly instrumented baseline.
 
 The hooks print and return their argument: they change no value, so the probe build's verdicts and output, without
 the probe lines, are the base's. `safechecker-plugin/probe_patch.py` writes them into the extracted OCaml (section
@@ -12,7 +12,11 @@ the probe lines, are the base's. `safechecker-plugin/probe_patch.py` writes them
 
 Only when the variable `BET2428_PROBE` is exactly `1` in the environment of the Rocq process when the plugin is
 loaded (`Bet2428_probe.on`, read once). Unset, empty or any other value: the probe prints nothing, and each hook
-costs one test of that boolean. A run without probe lines is not a probe run (plan 5.4, row 3).
+costs a boolean test. `BET2428_PROBE_ALL=1`, with the probe on, removes the conversion-output filter: every
+conversion prints a `convert` line. The plugin reads this variable in any process that loads it; nothing in the
+plugin limits it to the harness. Only the commands that run the capture targets of `bench/schedule_probe/`,
+`capture` and `capture-gc` (below), set it. Ordinary probes leave it unset and keep the >=1 s/refusal filter.
+Neither variable selects a solver.
 
 ## The form of a line
 
@@ -36,7 +40,7 @@ BET2428-PROBE {"ev":"decl-start","seq":7,"t":1765000000.123456,...}
 | Field | Type | Unit | Source |
 | --- | --- | --- | --- |
 | `ev` | string | | the event: `probe`, `phase`, `decl-start`, `decl-end`, `convert`, `gc` |
-| `seq` | int | | 0 on the process's first line, then 1 more on each line that the probe tries to write. A gap means that a write failed with `Sys_error`: that line is lost, and the probe keeps running. |
+| `seq` | int | | 0 on the process's first line, then 1 more on each line attempted. A gap means a line failed to be made or written. Probe errors stay inside the observer; critical runtime/control exceptions propagate with their backtrace. |
 | `t` | number | s since the Unix epoch | `Unix.gettimeofday ()` when the line is made: the clock of `Tm_util.time`, which prints the `Set MetaRocq Timing.` lines |
 
 Two clocks are used in the tables below:
@@ -44,13 +48,17 @@ Two clocks are used in the tables below:
 - **wall**: `Unix.gettimeofday ()`.
 - **CPU**: `Sys.time ()`, the process's user plus system CPU seconds (`getrusage`).
 
+The [frozen format-2 specification](https://github.com/theorem-labs/metarocq/blob/8bb102f33bdd89d3b0aebd301e3f484cac7c705d/bench/PROBE.md)
+defines the historical single-machine conversion and GC fields, including `machine_answer`, `machine_why`,
+`steps` and the old null meanings. The tables below define format 3; they do not replace those historical meanings.
+
 ## The events
 
 ### `probe`: once, when the plugin is loaded
 
 | Field | Type | Unit | Source |
 | --- | --- | --- | --- |
-| `format` | int | | `2`, the version of this file's format. Version 1 (the probe build at `cd5d0867`) printed `gc` lines without the fields `decl_conv`, `decl_steps`, `decl_stuck`, `conv_steps`, `conv_lhs_head` and `conv_rhs_head`. |
+| `format` | int | | `3`. Historical format 2 has the old single-machine fields and no attempt budget. Its bytes and meanings are unchanged; readers must not invent budgets for it. |
 | `pid` | int | | `Unix.getpid ()` |
 | `ocaml` | string | | `Sys.ocaml_version` |
 
@@ -154,62 +162,56 @@ the oracle runs before it unfolds constants itself) stops at every constant; suc
 
 #### `conv`: conversions
 
-`PCUICTypeCheckerEta.convert` (`PCUICTypeCheckerEta.v:603-626`) runs up to three stages and stops at the first
-that decides: `syntactic` (`eqb_term_upto_univ`), then `machine` (`PCUICCallByNeedEta.cbn_conv`, whose
-`cbn_run` gives the `cbn_answer`), then `oracle` (`oracle_conv`). The syntactic test and the machine decide only
-"convertible". The oracle decides "convertible" (`None`) or a refusal (`Some e`). A refusal is for lack of fuel when
-`conv_error_fuel e` is `Some _`, and otherwise "not convertible" (`NotCumulSmaller`). The seconds of a conversion and
-of its stages are wall seconds.
+`PCUICTypeCheckerEta.convert` runs syntactic comparison, the short machine (1,000,000 ticks), the existing
+oracle, and the unchanged full machine (4e9 ticks) on **any** oracle error. Only positive solver answers accept.
+The full pass may rescue an ordinary or nested fuel error. Otherwise the original oracle diagnostic is preserved.
 
-| Field | Type | Unit | Source |
-| --- | --- | --- | --- |
-| `n` | int | | the `convert` calls that returned |
-| `decided` | object | | `{"syntactic": {"n", "s"}, "machine": {"n", "s"}, "oracle": {"n", "s"}}`: for each stage, the conversions it decided (`n`) and their whole seconds, all their stages included (`s`) |
-| `refused` | int | | the conversions whose result is a refusal (all of them are decided by the oracle) |
-| `refused_fuel` | int | | the refusals for lack of fuel |
-| `stage_s` | object | s | `{"syntactic", "machine", "oracle"}`: the seconds spent in each stage over all the conversions |
-| `machine` | object | | the machine's answers, below |
-| `longest` | object or null | | `{"s", "stage"}`: the longest single conversion's seconds and the stage that decided it; `null` when `n` is 0 |
+The declaration and `outside` aggregates keep `n`, `decided`, `refused`, `refused_fuel`, `stage_s`, `machine` and
+`longest`. `decided` and `stage_s` now have four keys: `syntactic`, `short-machine`, `oracle`, `full-machine`.
+Each deciding-stage entry has `n` and `s`; `s` includes every attempt, including a preceding failed oracle.
+`longest` is null when no conversion returned, otherwise `{"s": seconds, "stage": deciding-stage}`.
 
-`machine`: one count for each `cbn_run` (one for each `cbn_conv` call):
+`machine` still contains `runs`, `answers` (`CbnYes`, `CbnNoRule`, `CbnFail`), `why` (positive counts by failure
+constructor), `steps_sum`, `steps_max` (null when unknown for every run), and `steps_unknown`. Both passes count.
+Each answer is counted when its machine entry returns, even if the conversion is still open.
 
-| Field | Type | Unit | Source |
-| --- | --- | --- | --- |
-| `runs` | int | | the `cbn_run` calls that returned |
-| `answers` | object | | `{"CbnYes", "CbnNoRule", "CbnFail"}`: the count of each `cbn_answer` |
-| `why` | object | | for `CbnFail`, the count of each `cbn_why` (`CbnWDepth`, `CbnWSteps`, `CbnWDangling`, `CbnWBusy`, `CbnWShape`, `CbnWCtx`, `CbnWDelta`, `CbnWGcDangling`, `CbnWGcFuel`, `CbnWRoots`). Only reasons with a count above 0 are keys: a reason that is not a key has count 0. |
-| `steps_sum` | int | machine steps | the sum of the steps used by the runs whose steps are known |
-| `steps_max` | int or null | machine steps | the largest of those; `null` when no run's steps are known |
-| `steps_unknown` | int | | the runs whose steps are not known |
+### `convert`: >=1 s or refusal; every conversion with `BET2428_PROBE_ALL=1`
 
-The steps of a run are known in two cases. When `cbn_conv_term` answers `CbnCOk (_, _, s)` (`CbnYes`, `CbnNoRule`),
-they are `cbn_steps - s.cbn_st_steps`. When it answers `CbnCFail CbnWSteps`, they are `cbn_steps` (the budget,
-`PCUICCallByNeedEta.cbn_steps`). For every other `CbnCFail`, the answer carries no state, and the steps are unknown.
+All conversions update the aggregates. A completed conversion line has:
 
-### `convert`: one line for each conversion that takes at least 1 s, or whose result is a refusal
+| Field | Type | Source |
+| --- | --- | --- |
+| `decl`, `pos` | string/int or null | the open declaration, or null outside one |
+| `stage` | string | deciding stage: syntactic, short-machine, oracle, full-machine |
+| `result`, `fuel` | string, bool | `ok` or `refused`; true only for a final fuel refusal |
+| `s` | number | sum of **all** attempt seconds |
+| `attempts` | list | completed attempts in execution order, as below |
+| `syntactic_s` | number | syntactic attempt seconds |
+| `machine_s` | number or null | sum of short and full attempt seconds; null if neither ran |
+| `oracle_s` | number or null | oracle seconds, including when the full pass later decides |
+| `lhs_head`, `rhs_head` | object or null | original terms' heads on refusal, null on success |
+| `lhs_whnf_head`, `rhs_whnf_head` | object or null | diagnostic weak-head forms for an ordinary refusal, null otherwise |
 
-**Departure from plan T2.** The plan asks for one line for each call of `convert`. A check makes millions of calls,
-and one line each would exceed the 10% overhead bound and the size of the output. So each declaration's `conv`
-aggregates count every call, and a `convert` line is printed only for a conversion of 1 s or more, or a refusal.
-The implementer sends this departure to the architect.
+Each attempt has **exactly** these six fields:
 
-The line is printed when `convert` returns, after the `conv` counts are updated.
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `stage` | string | syntactic, short-machine, oracle, full-machine |
+| `budget` | integer or null | actual N-valued starting budget supplied by the machine entry; null for other stages |
+| `answer` | string | syntactic: equal/different; machine: CbnYes/CbnNoRule/CbnFail; oracle: accepted/error/fuel |
+| `why` | string or null | machine failure constructor or original oracle fuel site; null otherwise |
+| `seconds` | number | nonnegative wall seconds for this attempt only |
+| `steps` | integer or null | nonnegative machine steps when known; null otherwise |
 
-| Field | Type | Unit | Source |
-| --- | --- | --- | --- |
-| `decl`, `pos` | string, int, or null | | the open declaration's `name` and `pos`; `null` when none is open (the top-level term) |
-| `stage` | string | | the stage that decided: `syntactic`, `machine` or `oracle` |
-| `result` | string | | `ok` (convertible) or `refused` |
-| `fuel` | bool | | `true` for a refusal for lack of fuel (`conv_error_fuel e = Some _`) |
-| `s` | number | s | wall when `convert` returned minus wall when it was called |
-| `syntactic_s` | number | s | the seconds of `eqb_term_upto_univ` |
-| `machine_s` | number or null | s | the seconds of `cbn_conv`; `null` when the syntactic test decided |
-| `oracle_s` | number or null | s | the seconds of `oracle_conv`, and for a refusal also of the weak-head normal forms that the refusal's message holds; `null` when an earlier stage decided |
-| `machine_answer` | string or null | | `CbnYes`, `CbnNoRule` or `CbnFail`; `null` when the machine did not run |
-| `machine_why` | string or null | | the `cbn_why` of a `CbnFail`; otherwise `null` |
-| `steps` | int or null | machine steps | the run's steps, as in `conv.machine`; `null` when unknown or when the machine did not run |
-| `lhs_head`, `rhs_head` | object or null | | for a refusal, the heads of the two terms that were compared (`t`, `u`); `null` for `ok` |
-| `lhs_whnf_head`, `rhs_whnf_head` | object or null | | for a "not convertible" refusal, the heads of the two weak-head normal forms (`t'`, `u'`) that its message prints; `null` otherwise |
+Transitions close the preceding attempt, so no oracle time is lost on full fallback. The deciding attempt includes
+final diagnostic construction. Successful machine steps are starting budget minus remaining steps. A CbnWSteps
+failure uses that entry's actual starting budget. Other failures carry no state and have null steps.
+Machine transitions record the short call's input budget and the full call's initial-state budget before entry
+allocation. Each machine entry then supplies its actual starting budget after both roots are built: `steps` for
+`cbn_run_budget`, `s0.cbn_st_steps` for `cbn_run`. The latter value is also used for success and exhaustion counts.
+
+Historical format-2 `machine_answer`, `machine_why` and `steps` are replaced by the per-attempt fields; they are not
+single-pass aliases in format 3.
 
 A head is the term after every `tApp` is stripped from the left. It is printed as `{"kind": <the PCUIC constructor>}`,
 with more keys for three kinds:
@@ -238,13 +240,15 @@ censored run is its evidence for R1.
 | `phase` | string or null | | the innermost open phase |
 | `decl`, `pos` | string, int, or null | | the open declaration; `null` when none is open |
 | `decl_s` | number or null | s | wall now minus wall at that declaration's `decl-start` |
-| `decl_conv` | object or null | | the open declaration's counters so far, in the form of `decl-end`'s `conv`: the count and seconds per deciding stage, refusals, seconds per stage and longest conversion include only conversions that returned. The `machine` counters include each `cbn_run` as soon as it returns, even while the conversion is still in its `oracle` stage. `null` when no declaration is open. |
-| `decl_steps` | int or null | machine steps | the open declaration's machine steps so far: `decl_conv.machine.steps_sum`, plus `conv_steps` while the running conversion is in its `machine` stage and its `cbn_run` has not answered (once it has answered, its steps are in `steps_sum`). The runs whose steps are unknown (`steps_unknown`) are not in it. `null` when no declaration is open. |
-| `decl_stuck` | list or null | | the open declaration's stuck heads so far, in the form of `decl-end`'s `stuck`; `null` when no declaration is open |
-| `conv_stage` | string or null | | the stage of the conversion that is running, or `null` when none is running |
-| `conv_s` | number or null | s | wall now minus wall when that conversion started |
-| `conv_stage_s` | number or null | s | wall now minus wall when its current stage started |
-| `conv_steps` | int or null | machine steps | `Bet2428_probe.machine_ticks`: the steps that `cbn_tick` has allowed in the running conversion's machine run, counted live (1 for each `cbn_tick` that answers `Some _`; set to 0 by `conv_begin`). When the run has returned, this equals its steps in `conv.machine`: `cbn_steps - s.cbn_st_steps` for `CbnCOk`, `cbn_steps` for `CbnWSteps`. `null` when no conversion is running, or while it is in its `syntactic` stage. |
+| `decl_conv` | object or null | | open declaration's aggregates. Conversion counts/times include returned conversions only. Machine counters include both entries as soon as each returns. |
+| `decl_steps` | int or null | machine steps | completed machine steps in `decl_conv.machine.steps_sum`, plus only the active machine's live ticks before its answer. Completed steps are never added twice. |
+| `decl_stuck` | list or null | | open declaration's stuck-head counts, null outside a declaration |
+| `conv_stage` | string or null | | current stage of the open conversion |
+| `conv_s` | number or null | s | completed attempt seconds plus active attempt seconds |
+| `conv_stage_s` | number or null | s | active attempt seconds only |
+| `conv_steps` | int or null | machine steps | sum of known completed machine steps plus active machine steps; null with no conversion |
+| `attempts` | list | | completed attempts of this conversion in execution order, empty with none open |
+| `active_attempt` | object or null | | same six fields, but answer/why are null, seconds/steps describe only the open attempt; null with no conversion |
 | `conv_lhs_head`, `conv_rhs_head` | object or null | | the heads of the two terms that `convert` was called with (`t0`, `u`), in the form of the `convert` line's heads; made when the `gc` line is printed, from the terms that `conv_begin` keeps until the conversion ends. `null` when no conversion is running. |
 | `minor_words`, `major_words` | int | words | `Gc.quick_stat`, since the process started |
 | `minor_collections`, `major_collections` | int | | `Gc.quick_stat`, since the process started |
@@ -254,17 +258,24 @@ censored run is its evidence for R1.
 ## Where the hooks are
 
 `safechecker-plugin/clean_extraction.sh` runs `python3 probe_patch.py src` after the extraction and on each later
-build. Each rewrite replaces one text of F's extraction that must be found exactly once in its file (or its result
-once, in a tree already patched); otherwise the build fails. The machine rewrite also requires the declaration
-`type cbn_why` with exactly its ten constructors, which its `match` lists. `bench/test_probe_patch.py` runs the patch
-over F's real extracted files. The rewrites, in their order:
+build. Each rewrite must occur exactly once, or already be present exactly once; missing or ambiguous anchors and
+partly patched files refuse before writing. The machine rewrites pin all ten `cbn_why` constructors. The patch tests
+require two real extractions and fail, never skip, without either. The patch and cleanup checks run the production
+`probe_patch.py` and `clean_extraction.sh` over the candidate's extraction. F's frozen extraction lacks the new entry
+points: the patch must refuse it and write no file.
+
+The pinned candidate extraction in the patch tests is workbench `45880eb9ea16`, request 2, based on F. Its source
+tarball sha256 is `2f15817d81e24743f73ac13cab12f23e7bfcc5723a93f36ea82ddc00b991d7c9`; the output archive is
+`bench/workbench/45880eb9ea16/2/outputs.tar.gz`, sha256
+`053ee6c24fd90d116394ac99cee0ac1a66c11503373472628044baf21475a941`, under the issue's results prefix.
+This validates extracted source anchors, not an H1 build or capture of these probe changes. The rewrites include:
 
 | File | Function | Rewrite (name printed by `probe_patch.py`) | Hook |
 | --- | --- | --- | --- |
 | `safeTemplateCheckerEta.ml` | `infer_and_print_template_program` | phases translation and checking | `Bet2428_probe.phase` around `trans_program p` and `infer_translated_program` |
 | `pCUICSafeCheckerEta.ml` | `check_wf_decls` | declaration start, steps and end | `decl_start` and `fresh_done` around `check_fresh`; `decl_step` before `make_abstract_env_ext`, `check_wf_decl` and `check_prim_op_decl`; `decl_end` on the bind chain's result |
-| `pCUICTypeCheckerEta.ml` | `convert` | conversion stages and outcome | `conv_begin t0 u`, `conv_to_machine`, `conv_to_oracle`, then `conv_ok`, `conv_refused_fuel t0 u` or `conv_refused t0 u t' u'` |
-| `pCUICCallByNeedEta.ml` | `cbn_run` | machine answer, reason and steps | `machine_ok b cbn_steps s.cbn_st_steps`, or `machine_fail` with the reason's name and, for `CbnWSteps` only, `Some cbn_steps` |
+| `pCUICTypeCheckerEta.ml` | `convert` | ordered conversion attempts and final outcome | begin, transitions, oracle answer with original fuel site, final result; exception cleanup re-raises with the original backtrace |
+| `pCUICCallByNeedEta.ml` | `cbn_run`, `cbn_run_budget` | actual starting budget, answer, reason and steps | `machine_begin budget`, `machine_ok b budget left`, `machine_fail why steps` |
 | `pCUICCallByNeedEta.ml` | `cbn_tick` | machine steps so far | `if Bet2428_probe.on then Stdlib.incr Bet2428_probe.machine_ticks;` at the start of the `Npos p` branch: one test and one increment for each allowed step, no allocation |
 | `pCUICCallByNeedEta.ml` | `cbn_delta` | stuck machine: an axiom in the memo | `machine_stuck kn` |
 | `pCUICCallByNeedEta.ml` | `cbn_delta` | stuck machine: a constant with no body | `machine_stuck kn` |
@@ -277,7 +288,104 @@ Each hook is a statement of type `unit` placed before the expression it precedes
 argument (`phase`, `fresh_done`). The value that each function returns is the value that F's extraction returns.
 
 `bench/test_probe_patch.py` also scans OCaml brackets outside nested comments, strings and character literals.
-Each rewrite must preserve its original bracket balance and lowest depth. F's complete files and their patched
-copies must have balanced brackets and every top-level phrase at depth zero. Dropping one `)` from a rewrite must
-fail these checks; the test includes the missing `)` in the declaration rewrite that made the `cd5d0867` build fail.
-These are lexical checks, not an OCaml parser or typechecker.
+Each rewrite must preserve its original bracket balance and lowest depth. The candidate's complete files and their
+patched copies must have balanced brackets and every top-level phrase at depth zero. Dropping one `)` from a rewrite
+must fail these checks; the test includes the missing `)` in the declaration rewrite that made the `cd5d0867` build
+fail. These are lexical checks, not an OCaml parser or typechecker.
+
+## H1 capture surface
+
+`render_build.py --schedule-capture` sets `SCHEDULE_CAPTURE=1` only for a capture build. Guard, workbench,
+report-TERM-test and planted modes are refused. It uses a distinct output folder ending `-schedule-capture`,
+so a previous ordinary build cannot skip the capture. It can be combined with `--with-test-suite`; k3's targets,
+inventory and OCAMLPATH handling are unchanged.
+
+After installing the plugin, build.sh runs this command, with the probe variables on this command only:
+
+```sh
+BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture
+```
+
+The Makefile links the actual packed plugin using its findlib package. The OCaml harness calls actual `convert`
+on the independently typed synthetic terms and error-only oracle of `test-suite/eta_cbn_schedule.v`, for Conv and
+Cumul. It covers S1–S7: S3, S4 and both S6 rows use `schedule_prod_t/u` on `schedule_slow_X` in the empty context
+(exhausted short machine, then oracle success or full-machine rescue); S7 preserves direct and nested fuel sites.
+Each call is inside real checking-phase and declaration hooks. The harness checks the actual verdict and saved
+diagnostic. No supplemental S3 no-rule row is run: `test-suite/eta_cbn_schedule.v` checks that pair
+(`schedule_eta_Γ`, `tRel 0`, `schedule_eta`) only with `cbn_run_budget`, in `short_eta_no_rule`, and gives it no
+typing witness and no `convert` example.
+A second run without either probe variable must print the same verdict and no stderr. No event sequence is
+manufactured.
+
+Before the S rows, the target runs a tiny synthetic `MetaRocq SafeCheck`, without PROBE_ALL. Raw stdout/stderr,
+exits, commands, source hashes and raw-output hashes go to `/scratch/out/schedule-probe/`. Each line of
+`commands.txt` is the command value that the target executes next. `source-sha256.txt` is written before the tiny
+run. When the tiny run fails, the target stops before the S rows: it keeps the tiny run's exit, stdout and stderr,
+writes `raw-sha256.txt` over the files that exist, and fails. Build.sh retains `capture.log` and `capture.exit`
+even when the target fails; a missing target or any capture failure gives deterministic build exit 38.
+`publication.py` includes the raw `schedule-probe/` files in one immutable build attempt, before its `build.json`
+and the final `complete.json` reference. Capture or publication failure retains partial outputs under the build
+prefix's `failed/<pod>/schedule-probe/`, without a success marker. A failed upload of the attempt, or of the
+retained `schedule-probe/` files, ends the pod with exit 4. Exit 4 is retryable: with `backoffLimit` 3, the Job can
+start up to three more pods, each a cold build, within its `activeDeadlineSeconds`. Readers resolve that one
+complete attempt; `host_ops` recognizes `<commit>-schedule-capture` and `<commit>-test-suite-schedule-capture` and
+binds their commit for immutable and historical direct layouts.
+
+Run no compiler or capture in an issue pod. The implementer must run H1 compilation/linking and capture, then
+preserve the real outputs with their command/build provenance and sha256 in the private fixture store. Only then
+may reader tests add valid format-3 fixtures and check S1/S2 framing, all S-row attempts and open/censored passes.
+
+## GC capture: `make -C bench/schedule_probe capture-gc`
+
+The writer prints a `gc` line only at the end of a major GC cycle, 30 s or more after its previous `gc` line or the
+alarm's creation. Each S-row process of request 23 (workbench 25932694c07f) ended in less than 5 s, so the S-row
+captures hold no `gc` line. The target `capture-gc` captures actual writer `gc` lines while a short-machine, oracle
+or full-machine attempt is open. It is a separate target: build.sh's capture runs `capture` only. The S rows, the
+writer, its 30-s cadence and the ordinary filter do not change. Run it only in the H1 Job, after the plugin is
+installed:
+
+```sh
+BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-gc GC_CAPTURE_DIR=<dir>
+```
+
+Its three modes are GC-only, not schedule rows, and no benchmark figure comes from them: their attempt seconds
+include idle waits. `./schedule_probe.exe <mode> <Conv|Cumul>` runs one checking phase and one declaration, with the
+real hooks, around one call of the actual extracted `convert`. Its first stdout line says what the mode adds.
+
+| Mode | Inputs and oracle | What the harness adds | Expected `gc` line |
+| --- | --- | --- | --- |
+| `gc-short` | S3's, with the real `eta_conv_oracle` | `Gc.full_major` when the phase starts, then an idle wait until 31 s after the phase start, before `decl-start` | in the short machine: `conv_stage` `short-machine`, `attempts` the syntactic attempt (`different`), active `budget` 1000000 |
+| `gc-oracle` | S4's, with a GC-only error oracle | in the oracle: `Gc.full_major`, an idle wait until 31 s after the phase start, another `Gc.full_major`, 10 s more of idle wait | in the oracle: `conv_stage` `oracle`, `attempts` the syntactic and short-machine attempts (`CbnFail`, `CbnWSteps`, 1000000 steps), active `steps` null |
+| `gc-full` | S4's, with a GC-only error oracle | in the oracle: `Gc.full_major`, an idle wait until 31 s after the phase start | in the full machine: `conv_stage` `full-machine`, `attempts` syntactic, short-machine and oracle (`error`), active `budget` 4000000000 |
+
+Each input is well typed for the reasons S3's and S4's are, in `test-suite/eta_cbn_schedule.v`: the modes use
+`schedule_slow_X` (`schedule_slow_wf_extE`), `schedule_prod_t` and `schedule_prod_u` in the empty context
+(`schedule_prod_t_typed`, `schedule_prod_u_typed`, `schedule_hprod_t`, `schedule_hprod_u`), unchanged.
+`S3_oracle_after_exhaustion` and `S4_full_after_ordinary_error` give the accepted verdict for Conv and Cumul. The
+GC-only error oracle answers `Some schedule_ordinary_error` to every call, as `error_only_oracle
+schedule_ordinary_error` does. It never answers success, and its waits and GC calls change no value.
+
+Each `gc` line is the writer's own output. The harness never calls `gc_line` and prints no probe line. It changes no
+clock or counter: the waits use real time on the writer's clock, and collections use the runtime's `Gc.full_major`.
+H1 request 25 observed the expected short-machine and full-machine snapshots in complete and capped runs. Its
+oracle mode used `Gc.major`: capped runs had no `gc` line, and complete runs first reported the full machine.
+H1 request 26 verified the full-collection oracle variant in Conv and Cumul, both complete and capped. In all
+12 accepted captures, `conv_steps` and `decl_steps` equal completed machine steps (0 in `gc-short`, 1000000 in
+the others) plus the active machine's steps, counted once. Request 25's oracle captures are not oracle fixtures.
+
+Each mode runs twice for each of Conv and Cumul, with `timeout --foreground --kill-after=5`:
+
+- To its end, at most 120 s: exit 0. Stdout: the mode's line, then `<mode> <Conv|Cumul> Checked`. Stderr: one
+  `gc` line, then the `convert`, `decl-end` and phase end lines.
+- Capped: exit 124 (`timeout` ended it). Stdout: the mode's line only. Stderr ends inside the target attempt, after
+  its `gc` line, with no `convert` or `decl-end` line and no phase end.
+
+The caps are seconds after launch: 31.6 (`gc-short`), 36 (`gc-oracle`) and 33 (`gc-full`). Requests 25 and 26 reached
+the intended attempts at those caps. An exit of 124 alone does not prove where a run stopped: validate the active
+`gc` stage and the absence of conversion, declaration-end and phase-end events. The target collects every output
+and checks exit codes; the reader's fixture inventory must also check these event properties.
+
+`GC_CAPTURE_DIR` (default `/scratch/out/schedule-probe-gc`) receives `<mode>-<Conv|Cumul>.end.*` and `.cap.*`
+(`stdout`, `stderr`, `exit`), `commands.txt`, `source-sha256.txt` and `raw-sha256.txt`. The target fails (make's
+exit 2) when any run exits otherwise than expected, and keeps every file.
+

@@ -188,24 +188,37 @@ def test_read_lock_refuses(tmp_path, text):
 def test_the_repository_pins_the_fetched_store():
     pinned = pf.read_lock()
     assert pf.root() == pf.store_dir(pinned.sha256)
-    assert sorted(path.name for path in pf.root().iterdir()) == [pf.MARKER, "SOURCES.md", "f-jobs", "f-runs", "f_rows.json"]
+    assert sorted(path.name for path in pf.root().iterdir()) == [pf.MARKER, "SOURCES.md", "f-jobs", "f-runs", "f_rows.json",
+                                                                 "forged", "probe"]
 
 
 def _task_words() -> set:
-    """The words that name the r188 answer's content, from ``objects.json`` itself: each object's name, the library of
-    its ``require``, and the leading word of each root's first identifier (with its underscore)."""
+    """Actual r188 object names, answer libraries and qualified checked roots from the inventory.
+    A generic root-name fragment is not task data: the checker itself exports [Checked_c]."""
     objects = json.loads((bet1402.checkout() / OBJECTS_PATH).read_bytes())["objects"]
     words = {entry["name"] for entry in objects}
     words |= {entry["require"].split(".")[0] for entry in objects}
-    words |= {root.split(".")[0].split("_")[0] + "_" for entry in objects for root in entry["roots"]}
+    words |= {root for entry in objects for root in entry["roots"]}
     return words
 
 
-def test_no_task_data_in_repo():
-    """No file that ``jj file list`` lists under ``bench/`` holds an r188 object's name, the answer's library, or the
-    checked roots' leading word: that content lives in the private fixture store."""
+def _task_hits(text: bytes, words: set) -> list:
+    return sorted(word for word in words if word.encode() in text)
+
+
+@pytest.mark.parametrize("field", ["name", "require", "roots"])
+def test_task_data_detection_distinguishes_inventory_markers_from_checker_api(field):
+    entry = json.loads((bet1402.checkout() / OBJECTS_PATH).read_bytes())["objects"][0]
+    value = entry["roots"][0] if field == "roots" else entry[field]
+    expected = value.split(".")[0] if field == "require" else value
     words = _task_words()
-    assert len(words) == 62
+    assert expected in _task_hits(value.encode(), words)
+    assert _task_hits(b"Checked_c", words) == []
+
+
+def test_no_task_data_in_repo():
+    """No tracked bench file holds an actual r188 object, answer library or qualified checked root."""
+    words = _task_words()
     done = subprocess.run(["jj", "--no-pager", "file", "list", "bench"], cwd=BENCH.parent, capture_output=True,
                           text=True, timeout=120, stdin=subprocess.DEVNULL)
     assert done.returncode == 0, done.stderr
@@ -214,7 +227,7 @@ def test_no_task_data_in_repo():
     found = {}
     for name in files:
         text = (BENCH.parent / name).read_bytes()
-        hits = sorted(word for word in words if word.encode() in text)
+        hits = _task_hits(text, words)
         if hits:
             found[name] = hits
     assert found == {}

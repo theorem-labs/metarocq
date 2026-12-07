@@ -1,10 +1,12 @@
 # BET-2428's build Job (plan.md v20, T2): BET-1402's w4-builds/build.sh with these changes only. Inputs from $IN
 # (in/bet/bet2428/build-inputs) and outputs to $DEST (results/BET-2428/bench/build-outputs/<commit>, or
-# <commit>-test-suite), both given by render_build.py. With WITH_TEST_SUITE=1 the compile line is
-# `make -j"$JOBS" all test-suite TIMED=1` (each file's time in build.log), and the install loop keeps the seven
-# TARGETS. extracted-src.tar.gz (safechecker-plugin/src after the build) is uploaded on success and on failure. The
-# pod's time reports come from reports.sh, which render_build.py puts before this file: start.json before any work,
-# the work (the done check, main and the uploads) in the background beside the beat loop, end.json once.
+# <commit>-test-suite), both given by render_build.py. With WITH_TEST_SUITE=1 the build is k3's build of one tree
+# (Verification document v4, k3; plan.md v25, T6; k3_build below): the eight required targets, then erasure,
+# erasure-plugin, the test-suite, its checks and the added tests (ADDED_TESTS) keep-going, each with its own log and
+# exit, and k3-inventory.json; the install loop keeps the seven TARGETS. extracted-src.tar.gz (safechecker-plugin/src
+# after the build) is uploaded on success and on failure. The pod's time reports come from reports.sh, which
+# render_build.py puts before this file: start.json before any work, the work (the done check, main and the uploads)
+# in the background beside the beat loop, end.json once.
 set -uo pipefail
 umask 022
 : "${HOST:?}" "${CHECKER:?}" "${COMMIT:?}" "${IMAGE_DIGEST:?}" "${PATCH:?}" "${INPUTS:?}" "${JOBS:?}" "${IN:?}" "${DEST:?}" "${WITH_TEST_SUITE:?}"
@@ -12,6 +14,9 @@ case $WITH_TEST_SUITE in
   0 | 1) ;;
   *) echo "WITH_TEST_SUITE is '$WITH_TEST_SUITE', neither 0 nor 1; refusing"; exit 2 ;;
 esac
+if [ "${SCHEDULE_CAPTURE+set}" = set ] && [ "$SCHEDULE_CAPTURE" != 1 ]; then
+  echo "SCHEDULE_CAPTURE is '$SCHEDULE_CAPTURE', not 1; leave it unset for an ordinary build"; exit 2
+fi
 TARGETS="utils common template-rocq pcuic safechecker template-pcuic safechecker-plugin"
 OUT=/scratch/out SRC=/scratch/src
 mkdir -p "$OUT" "$SRC" /scratch/in /scratch/cache
@@ -41,6 +46,16 @@ def exists(url):
             return 1
         print(f"gcs exists {url}: HTTP {e.code}", file=sys.stderr)
         return 2
+def read(url):
+    b, o = split(url)
+    req = urllib.request.Request(f"https://storage.googleapis.com/storage/v1/b/{b}/o/{o}?alt=media", headers={"Authorization": "Bearer " + token()})
+    try:
+        with urllib.request.urlopen(req, timeout=600) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise RuntimeError(f"gcs get {url}: HTTP {e.code}") from None
 def get(url, dest):
     b, o = split(url)
     req = urllib.request.Request(f"https://storage.googleapis.com/storage/v1/b/{b}/o/{o}?alt=media", headers={"Authorization": "Bearer " + token()})
@@ -56,7 +71,7 @@ def get(url, dest):
         return 1
     print(f"downloaded {url} ({os.path.getsize(dest)} bytes)")
     return 0
-def put(src, url):
+def put(src, url, *, conflict=False):
     b, o = split(url)
     size = os.path.getsize(src)
     conn = http.client.HTTPSConnection("storage.googleapis.com", timeout=900, blocksize=1 << 20)
@@ -67,16 +82,93 @@ def put(src, url):
         body = r.read()
     if r.status != 200:
         print(f"gcs put {url}: HTTP {r.status} {body[:300]!r}", file=sys.stderr)
-        return 1
+        return 3 if conflict and r.status == 412 else 1
     print(f"uploaded {url} ({size} bytes)")
     return 0
-cmd = sys.argv[1]
-sys.exit({"exists": lambda: exists(sys.argv[2]), "get": lambda: get(sys.argv[2], sys.argv[3]), "put": lambda: put(sys.argv[2], sys.argv[3])}[cmd]())
+if __name__ == "__main__":
+    cmd = sys.argv[1]
+    sys.exit({"exists": lambda: exists(sys.argv[2]), "get": lambda: get(sys.argv[2], sys.argv[3]), "put": lambda: put(sys.argv[2], sys.argv[3])}[cmd]())
 PY
+
+python3 /scratch/gcs.py get "$PUBLICATION" /scratch/publication.py || exit 2
+echo "$PUBLICATION_SHA256  /scratch/publication.py" | sha256sum -c - || exit 2
+
+# k3's inventory helper is the same ordinary module the host imports, staged by content digest.
+if [ "$WITH_TEST_SUITE" = 1 ]; then
+  [ "${ADDED_TESTS+set}" = set ] || { echo "ADDED_TESTS is unset: a build with the test-suite takes it (empty for none); refusing"; exit 2; }
+  python3 /scratch/gcs.py get "$K3_INVENTORY" /scratch/k3-inventory.py || exit 2
+  echo "$K3_INVENTORY_SHA256  /scratch/k3-inventory.py" | sha256sum -c - || exit 2
+  python3 /scratch/k3-inventory.py targets -- "$ADDED_TESTS" || exit 2
+elif [ "${ADDED_TESTS+set}" = set ]; then
+  echo "ADDED_TESTS is given to a build without the test-suite; refusing"; exit 2
+fi
 
 phase() { echo "phase $1 $(date -u +%FT%TZ)"; }
 
 cpu_usec() { awk '$1 == "usage_usec" {print $2}' /sys/fs/cgroup/cpu.stat 2>/dev/null; }
+
+# k3 (Verification document v4; plan.md v25, T6; the architect's target set,
+# dispatch://BET-2428/comment/38c670de-5bfb-492d-ac43-d1fc05db8500): these eight targets must build; erasure,
+# erasure-plugin and the test-suite are built keep-going, and bench/k3.py compares their inventory BASE to head.
+K3_REQUIRED="utils common template-rocq pcuic safechecker template-pcuic safechecker-plugin quotation"
+# test-suite/Makefile's checks at F, each run alone in test-suite/ in this order: the recipe lines of `bugs` but its
+# suite make, then `all`'s plugin-demo ($(MAKE) -C plugin-demo). test_render_build.py holds this list equal to F's
+# Makefile read by the inventory helper's makefile_checks, which records each tree's own list for k3.py too.
+K3_CHECKS=(
+  "bash check_fail_messages.sh nested_positivity.v"
+  "bash check_fail_messages.sh positivity_red.v"
+  "bash check_fail_messages.sh template_partial.v"
+  "bash check_fail_messages.sh prim_ops.v"
+  "bash check_assumptions.sh prim_ops_instance.v"
+  "bash check_fail_messages.sh coind_case.v"
+  "bash check_fail_messages.sh eta_f1.v"
+  "bash check_opaque_unreadable.sh"
+  "make -C plugin-demo"
+)
+
+# k3_run NAME DIR COMMAND...: COMMAND run in the tree's DIR, its whole output in $K3/NAME.log, which starts with the
+# OCAMLPATH it runs with and the command; its exit in K3_RC, in $K3/commands.tsv and in build.log. A command that
+# fails does not stop k3_build.
+k3_run() {
+  local name=$1 dir=$2
+  shift 2
+  { echo "OCAMLPATH=$OCAMLPATH"; echo "+ cd $dir && $*"; } > "$K3/$name.log"
+  ( cd "$TREE/$dir" && "$@" ) >> "$K3/$name.log" 2>&1
+  K3_RC=$?
+  printf '%s\t%s\t%s\t%s\n' "$name" "$dir" "$K3_RC" "$*" >> "$K3/commands.tsv"
+  echo "k3 $name exit $K3_RC (log k3/$name.log)"
+}
+
+# k3_build: k3's commands in this tree after configure, then its inventory, in a subshell: the OCAMLPATH it exports
+# ends with it, so install, pack, cmxs and smoke run as in the plain build. OCAMLPATH: this tree's template-rocq,
+# safechecker-plugin/src and erasure-plugin/src, then the toolchain's inherited OCAMLPATH, set from that value alone.
+# Returns 36 when the eight targets fail (nothing more runs), 37 when the inventory is not written.
+k3_build() (
+  K3=$OUT/k3 TREE=$SRC/metarocq
+  mkdir -p "$K3" && : > "$K3/commands.tsv" || return 37
+  inherited=() shown=unset
+  if [ "${OCAMLPATH+set}" = set ]; then inherited=("--inherited=$OCAMLPATH") shown=$OCAMLPATH; fi
+  export OCAMLPATH="$TREE/template-rocq/:$TREE/safechecker-plugin/src:$TREE/erasure-plugin/src:${OCAMLPATH-}"
+  echo "k3 OCAMLPATH=$OCAMLPATH (inherited: $shown)"
+  k3_run required . $TIMEV make -j"$JOBS" $K3_REQUIRED TIMED=1
+  [ "$K3_RC" = 0 ] || return 36
+  k3_run erasure . make -k -j"$JOBS" -C erasure TIMED=1
+  k3_run erasure-plugin . make -k -j"$JOBS" -C erasure-plugin TIMED=1
+  k3_run test-suite-makefile . make -C test-suite Makefile.rocq
+  k3_run test-suite . make -k -j"$JOBS" -C test-suite -f Makefile.rocq TIMED=1
+  i=0
+  for check in "${K3_CHECKS[@]}"; do
+    i=$((i + 1))
+    k3_run "check-$i" test-suite $check
+  done
+  i=0
+  for target in $ADDED_TESTS; do
+    i=$((i + 1))
+    k3_run "added-$i" . make -C test-suite -f Makefile.rocq TIMED=1 "$target"
+  done
+  python3 /scratch/k3-inventory.py write --tree="$TREE" --logs="$K3" --commit="$COMMIT" --ocamlpath="$OCAMLPATH" \
+    "${inherited[@]}" --added-tests="$ADDED_TESTS" --out="$OUT/k3-inventory.json" || return 37
+)
 
 main() {
   phase start
@@ -147,9 +239,9 @@ main() {
   phase compile
   TIMEV=; [ -x /usr/bin/time ] && TIMEV="/usr/bin/time -v"
   if [ "$WITH_TEST_SUITE" = 1 ]; then
-    # plan.md v20 T2: only this line changes for a build with the test-suite (never TARGETS="all test-suite": those
-    # are make targets, and the install loop below keeps the seven directories). TIMED=1 prints each file's time.
-    $TIMEV make -j"$JOBS" all test-suite TIMED=1 || return 33
+    # k3's build of this tree (k3_build above): the eight targets, then the keep-going builds and the inventory. The
+    # install loop below keeps the seven TARGETS. TIMED=1 prints each file's time.
+    k3_build || return $?
   else
     $TIMEV make -j"$JOBS" $TARGETS || return 33
   fi
@@ -158,6 +250,17 @@ main() {
   for d in $TARGETS; do
     make -C "$d" install || { echo "install $d failed"; return 34; }
   done
+
+  if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
+    phase schedule-capture
+    mkdir -p "$OUT/schedule-probe" || return 38
+    BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture \
+      > "$OUT/schedule-probe/capture.log" 2>&1
+    capture_rc=$?
+    echo "$capture_rc" > "$OUT/schedule-probe/capture.exit"
+    cat "$OUT/schedule-probe/capture.log"
+    [ "$capture_rc" = 0 ] || { echo "schedule capture exit $capture_rc"; return 38; }
+  fi
 
   phase pack
   find /opt/opam-root -xdev -printf '%y %p\n' | LC_ALL=C sort > "$OUT/after.lst"
@@ -222,10 +325,10 @@ main() {
 # The pod's work, which reports_run runs in the background beside the beat loop: BET-1402's done check, main and
 # uploads.
 work() {
-  # A build whose build.json is uploaded is done (build.json is the last object written).
-  python3 /scratch/gcs.py exists "$DEST/build.json"; rc=$?
+  # A final reference resolves one complete attempt; historical build.json still marks a direct-layout build.
+  finished=$(python3 /scratch/publication.py resolve "$DEST" build.json "$COMMIT"); rc=$?
   case $rc in
-    0) echo "already built: $DEST/build.json"; exit 0 ;;
+    0) echo "already built: $finished/build.json"; exit 0 ;;
     1) ;;
     *) echo "cannot read $DEST (rc $rc); refusing"; exit 3 ;;
   esac
@@ -242,14 +345,38 @@ work() {
     echo "no $SRC/metarocq/safechecker-plugin/src: no extracted-src.tar.gz"
   fi
   put() { python3 /scratch/gcs.py put "$1" "$2"; }
+  upload_capture() {
+    local prefix=$1 f failed=0
+    for f in "$OUT"/schedule-probe/*; do
+      if [ -f "$f" ]; then
+        put "$f" "$prefix/schedule-probe/${f##*/}" || failed=1
+      fi
+    done
+    [ "$failed" = 0 ]
+  }
   if [ "$rc" = 0 ] && [ -f "$OUT/ok" ]; then
     phase upload
     [ -f "$OUT/extracted-src.tar.gz" ] || { echo "extracted-src.tar.gz was not made"; exit 4; }
-    put /scratch/metarocq.tar.gz "$DEST/metarocq.tar.gz" || exit 4
+    artifacts=("metarocq.tar.gz=/scratch/metarocq.tar.gz")
     for f in metarocq.tar.gz.sha256 build.log build.exit smoke.out smoke.exit host-facts.txt deps-find.txt added.lst modified.lst cmxs.txt measure.txt extracted-src.tar.gz $([ "$PATCH" != none ] && echo "$PATCH"); do
-      put "$OUT/$f" "$DEST/$f" || exit 4
+      artifacts+=("$f=$OUT/$f")
     done
-    put "$OUT/build.json" "$DEST/build.json" || exit 4
+    if [ "$WITH_TEST_SUITE" = 1 ]; then
+      artifacts+=("k3-inventory.json=$OUT/k3-inventory.json")
+      for f in "$OUT"/k3/*; do
+        artifacts+=("k3/${f##*/}=$f")
+      done
+    fi
+    if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
+      for f in "$OUT"/schedule-probe/*; do
+        [ -f "$f" ] && artifacts+=("schedule-probe/${f##*/}=$f")
+      done
+    fi
+    artifacts+=("build.json=$OUT/build.json")
+    python3 /scratch/publication.py publish "$DEST" build.json "$COMMIT" "${artifacts[@]}" || {
+      if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then upload_capture "$DEST/failed/$HOSTNAME"; fi
+      exit 4
+    }
     phase done
     exit 0
   fi
@@ -257,6 +384,15 @@ work() {
   for f in build.log build.exit smoke.out smoke.exit host-facts.txt deps-find.txt cmxs.txt measure.txt extracted-src.tar.gz; do
     [ -f "$OUT/$f" ] && put "$OUT/$f" "$DEST/failed/$HOSTNAME/$f"
   done
+  if [ "$WITH_TEST_SUITE" = 1 ]; then
+    [ -f "$OUT/k3-inventory.json" ] && put "$OUT/k3-inventory.json" "$DEST/failed/$HOSTNAME/k3-inventory.json"
+    for f in "$OUT"/k3/*; do
+      [ -f "$f" ] && put "$f" "$DEST/failed/$HOSTNAME/k3/${f##*/}"
+    done
+  fi
+  if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
+    upload_capture "$DEST/failed/$HOSTNAME" || exit 4
+  fi
   exit "$rc"
 }
 

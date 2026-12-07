@@ -1,0 +1,7 @@
+Wf.Fix_sub	constant	Corelib.Program.Wf.Fix_sub
+MakeOrderTac	module	Stdlib.Structures.OrdersTac.MakeOrderTac
+PCUICSafeChecker.typecheck_program	constant	MetaRocq.SafeChecker.PCUICSafeChecker.typecheck_program
+infer_and_print_template_program_with_guard	constant	MetaRocq.SafeCheckerPlugin.Extraction.infer_and_print_template_program_with_guard
+Stdlib.Strings.String	module	Stdlib.Strings.String
+UnivSubst	module	MetaRocq.Template.UnivSubst
+PCUICPretty	module	MetaRocq.PCUIC.utils.PCUICPretty

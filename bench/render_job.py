@@ -18,7 +18,13 @@ prelude, then :data:`BOOTSTRAP`, which downloads the staged driver files and run
 API), ``BET2428_PROBE=1`` for a probe build (``--probe``), ``NODE_NAME``, and the intent's entries
 (``ledger.stamp_intent``).
 
-``--stage`` first writes, create-only (an object there with other bytes is refused; ``render_build.stage``),
+``--sample N`` (default 1; plan.md v23, "Independent samples and historical records") gives each run of the Job its
+independent sample index: the config (format ``check_run.CONFIG_FORMAT``) carries it in each run, and the run id
+(``check_run.run_id``), so the run directory and the annotation, carries it: sample 1's run id has no suffix (every run
+before the sample index had that one), sample 2 and above end in ``-sample<N>``. A retry of a sample renders the same
+index; the full-object probe that a declaration run names by default is sample 1's.
+
+``--stage`` first writes, create-only (an object there with other bytes is refused; ``host_ops.stage``),
 ``check_run.py`` and ``podreport.py`` of ``bench/``, BET-1402's ``runner.py`` and ``setup_gate.py`` and
 ``answers/r188/objects.json`` at ``e68f6769c57e`` (``git show``), and the private fixture store's ``f_rows.json``
 (``private_fixtures.root()``: it names the r188 answer's content, kept out of this public repository), each to
@@ -30,13 +36,10 @@ prints its sha256 and the ``ledger.py create`` command that submits it. Exit 0: 
 from __future__ import annotations
 
 import argparse
-import functools
 import hashlib
-import importlib.util
 import json
 import math
 import re
-import shlex
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from fractions import Fraction
@@ -52,6 +55,8 @@ import check_run  # noqa: E402
 import h1  # noqa: E402
 import ledger  # noqa: E402
 import podreport  # noqa: E402
+import host_ops  # noqa: E402
+import publication  # noqa: E402
 import private_fixtures  # noqa: E402
 
 NAMESPACE = "grade"
@@ -72,6 +77,7 @@ REPORTS = {folder.rstrip("/").rsplit("/", 1)[-1]: folder for folder in ledger.FO
 _SESSION = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _SECONDS = re.compile(r"[0-9]+")
+_SAMPLE = re.compile(r"[1-9][0-9]*")
 
 #: The pod's bootstrap (standard library, H1's ``python3``): each driver file of ``BET2428_CONFIG`` downloaded with the
 #: metadata server's token into ``DEST``. ``check_run.py`` and ``podreport.py`` are required (4: not downloaded, 5:
@@ -149,19 +155,6 @@ class Refused(Exception):
     """The render is refused: the message names the input and the cause."""
 
 
-@functools.cache
-def _render_build():
-    """``bench/build/render_build.py``, for its ``stage`` and ``write_out`` (one owner of each)."""
-    spec = importlib.util.spec_from_file_location("bet2428_render_build", BENCH / "build" / "render_build.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def gs(name: str) -> str:
-    return f"gs://{ledger.BUCKET}/{name}"
-
-
 # --- 5.12: the deadline of a bench Job -----------------------------------------------------------------------------
 
 
@@ -180,7 +173,8 @@ def expected_seconds(run: DeadlineRun) -> tuple[Fraction, bool]:
     """5.12's expected time of one run, exact, and whether the run must be alone in its Job: an object that F accepts
     ten times F's wall, at least 300 s (D1, D2); one of the 15 that F's row shows at the cap, a declaration run, and a
     rerun of a lost run, their time cap, alone (D4, D5, D6). :class:`Refused` names the object for an accepted object
-    with no F row or no positive wall (D3), and for an F row of another verdict."""
+    with no F row or no positive wall (D3; a wall is a positive int or float, not a bool, that a float holds as a
+    finite value), and for an F row of another verdict."""
     if run.kind == check_run.DECLARATION or run.rerun:
         return Fraction(run.time_cap), True
     row = run.f_row
@@ -192,7 +186,11 @@ def expected_seconds(run: DeadlineRun) -> tuple[Fraction, bool]:
     if verdict != "accepted":
         raise Refused(f"5.12: F's row of {run.object} is {verdict!r}, neither accepted nor at the cap")
     wall = row.get("wall_seconds")
-    if not isinstance(wall, (int, float)) or isinstance(wall, bool) or not math.isfinite(wall) or wall <= 0:
+    try:
+        positive = not isinstance(wall, bool) and isinstance(wall, (int, float)) and math.isfinite(wall) and wall > 0
+    except OverflowError:  # an int beyond the float range
+        positive = False
+    if not positive:
         raise Refused(f"5.12 D3: F's row of {run.object} has no positive wall ({wall!r})")
     return max(Fraction(FLOOR_SECONDS), WALL_FACTOR * Fraction(str(wall))), False
 
@@ -219,20 +217,6 @@ def job_deadline_for(runs: Sequence[DeadlineRun], *, planted_deadline: object = 
 # --- the Job ---------------------------------------------------------------------------------------------------------
 
 
-def container_command(prelude: str) -> list:
-    """BET-1402's command (``submit.container_command``: the strict cgroup prelude through its last line) with
-    :data:`BOOTSTRAP` in place of BET-1402's bootstrap."""
-    submit = bet1402.load("submit")
-    try:
-        shell, flag, text = submit.container_command(prelude)
-    except submit.Refused as refusal:
-        raise Refused(f"the prelude: {refusal}") from None
-    theirs = f"exec python3 -I -c {shlex.quote(submit.BOOTSTRAP)}\n"
-    if not text.endswith(theirs):
-        raise Refused("submit.container_command's text does not end in its bootstrap")
-    return [shell, flag, text[: -len(theirs)] + f"exec python3 -I -c {shlex.quote(BOOTSTRAP)}\n"]
-
-
 class Build(NamedTuple):
     object: str
     sha256: str
@@ -242,38 +226,48 @@ class Build(NamedTuple):
 
 
 def read_build(bucket: ledger.Bucket, tarball: str, sha256: str) -> Build:
-    """The build of ``tarball`` (an object of the bucket) with sha256 ``sha256``: its ``build.json`` beside it, read
-    once, must be format 1 of the tarball ``metarocq.tar.gz``, built on H1's image, with its 40-hex ``commit`` (the
-    commit the build built; never its ``checker``). :class:`Refused` names the object and the cause."""
+    """Resolve one complete build of ``tarball`` with sha256 ``sha256``, then read its unchanged ``build.json``:
+    format 1, tarball ``metarocq.tar.gz``, H1's image, and its 40-hex ``commit`` (the commit built, never its
+    ``checker``). :class:`Refused` names the object and the cause."""
     if not _SHA256.fullmatch(sha256 or ""):
         raise Refused(f"--build-sha256 {sha256!r} is not 64 hex")
     if not tarball.endswith("/metarocq.tar.gz") or tarball.startswith("gs://"):
         raise Refused(f"--build-tarball {tarball!r} is not an object .../metarocq.tar.gz of gs://{ledger.BUCKET}")
+    prefix = tarball.rpartition("/")[0]
+    resolved = host_ops.resolve_output(bucket, prefix, "build.json")
+    if resolved is not None:
+        tarball = resolved + "/metarocq.tar.gz"
     name = tarball.rpartition("/")[0] + "/build.json"
     try:
         data = bucket.read(name)
     except ledger.BucketError as error:
-        raise Refused(f"the read of {gs(name)} failed: {error}") from None
+        raise Refused(f"the read of {host_ops.gs(name)} failed: {error}") from None
     if not data:
-        raise Refused(f"{gs(name)} is absent or empty")
+        raise Refused(f"{host_ops.gs(name)} is absent or empty")
     try:
         record = json.loads(data)
     except ValueError as error:
-        raise Refused(f"{gs(name)} is not JSON: {error}") from None
+        raise Refused(f"{host_ops.gs(name)} is not JSON: {error}") from None
     shape = isinstance(record, dict) and record.get("format") == 1 and record.get("tarball") == "metarocq.tar.gz"
     if not shape or record.get("host_image_digest") != h1.IMAGE_DIGEST or not re.fullmatch(r"[0-9a-f]{40}", str(record.get("commit"))):
-        raise Refused(f"{gs(name)} is not the build.json (format 1, tarball metarocq.tar.gz, H1's image, a commit) of a build")
+        raise Refused(f"{host_ops.gs(name)} is not the build.json (format 1, tarball metarocq.tar.gz, H1's image, a commit) of a build")
     return Build(tarball, sha256, name, hashlib.sha256(data).hexdigest(), record["commit"])
 
 
 def make_runs(
     objects: Sequence[str], *, kind: str, profile: str, declaration: str | None, probe_run: str | None,
-    planted_cap: int | None, build: Build, entries: Mapping, rows: Mapping
+    planted_cap: int | None, build: Build, entries: Mapping, rows: Mapping, sample: int
 ) -> list:
-    """The config's runs (``check_run.parse_config``), in the order given, each checked here by the pod's own rules
-    (``check_run.declaration_refusal`` and ``caps_refusal``) so a render the pod would refuse is refused first."""
+    """The config's runs (``check_run.parse_config``), in the order given, each of sample ``sample`` and checked here
+    by the pod's own rules (``check_run.sample_problem``, ``run_id``, ``declaration_refusal`` and ``caps_refusal``) so
+    a render the pod would refuse is refused first. A declaration run's probe run is ``probe_run``, else the object's
+    full-object probe of sample 1 at the build (``kind=object``, ``profile=none``, cap 19,780 s), whatever its own
+    sample."""
     runner = bet1402.load("runner")
     planted = None if planted_cap is None else "cap"
+    problem = check_run.sample_problem(sample)
+    if problem is not None:
+        raise Refused(f"--sample: {problem}")
     if len(set(objects)) != len(objects):
         raise Refused(f"an object is named twice: {', '.join(objects)}")
     runs = []
@@ -282,7 +276,13 @@ def make_runs(
             raise Refused(f"--object {name!r} is not one of the 60 objects of answers/r188/objects.json")
         probe = probe_run
         if kind == check_run.DECLARATION and probe is None:
-            probe = check_run.run_id(build.commit, name, check_run.OBJECT, None, check_run.NONE, check_run.TIME_CAP_SECONDS)
+            probe = check_run.run_id(build.commit, name, check_run.OBJECT, None, check_run.NONE,
+                                     check_run.TIME_CAP_SECONDS, sample=1)
+        if probe is not None:
+            try:
+                check_run.read_run_id(probe)
+            except ValueError as error:
+                raise Refused(f"--probe-run: {error}") from None
         if check_run.declaration_refusal(kind, declaration, probe, runner.QUALID, commit=build.commit, object_name=name):
             raise Refused(f"--declaration {declaration!r} with --probe-run {probe!r} is refused for kind {kind} of {name}")
         if kind == check_run.DECLARATION and planted_cap is not None:
@@ -291,8 +291,13 @@ def make_runs(
         caps = {"time_seconds": time_cap, "memory_bytes": rows[name]["caps"]["memory_bytes"]} if name in rows else None
         if check_run.caps_refusal(kind, caps, planted, rows.get(name)):
             raise Refused(f"the caps {caps} of {name} are refused (5.2)")
+        try:
+            rid = check_run.run_id(build.commit, name, kind, declaration, profile, time_cap, sample=sample)
+        except ValueError as error:
+            raise Refused(f"the run id of {name}, sample {sample}: {error}") from None
         runs.append({
-            "run_id": check_run.run_id(build.commit, name, kind, declaration, profile, time_cap),
+            "run_id": rid,
+            "sample": sample,
             "object": name,
             "object_entry": entries[name],
             "kind": kind,
@@ -314,7 +319,7 @@ def config_doc(runs: list, build: Build, staged: Mapping[str, bytes], tree: Mapp
     tree (``answers/r188/compile.json``'s), ``objects.json`` and ``f_rows.json``, and the four driver files."""
     submit = bet1402.load("submit")
     return {
-        "format": check_run.FORMAT,
+        "format": check_run.CONFIG_FORMAT,
         "bucket": check_run.BUCKET,
         "image_digest": h1.IMAGE_DIGEST,
         "child_env": dict(submit.HOSTS["H1"]["child_env"]),
@@ -505,6 +510,13 @@ def _seconds(value: str | None, what: str) -> int | None:
     return int(value)
 
 
+def _sample(value: str) -> int:
+    """``--sample``'s text: a whole number of 1 or more in decimal, no sign, space or leading zero (1 when absent)."""
+    if not _SAMPLE.fullmatch(value):
+        raise Refused(f"--sample: sample {value!r} is not a whole number of 1 or more")
+    return int(value)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="render_job.py", description=__doc__.split("\n\n")[0], allow_abbrev=False)
     parser.add_argument("--object", action="append", required=True, help="an object of answers/r188/objects.json (repeat: runs in this order)")
@@ -512,7 +524,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", choices=check_run.PROFILES, required=True)
     parser.add_argument("--declaration", help="kind declaration: the qualified name to check alone")
     parser.add_argument("--probe-run", help="kind declaration: the probe run that names it (default: the object's "
-                                            "kind=object profile=none run at the build, cap 19780)")
+                                            "kind=object profile=none run of sample 1 at the build, cap 19780)")
+    parser.add_argument("--sample", default="1", metavar="N",
+                        help="the independent sample's index, 1 or more (default 1: the run id and directory every run "
+                             "had before the sample index; N >= 2 appends -sample<N> to the run id)")
     parser.add_argument("--build-tarball", required=True, help="the build's metarocq.tar.gz, an object of the bucket")
     parser.add_argument("--build-sha256", required=True, help="the tarball's sha256")
     parser.add_argument("--probe", action="store_true", help="the build is a probe build: BET2428_PROBE=1")
@@ -543,11 +558,11 @@ def main(
     def say(line: str) -> None:
         print(line, file=out, flush=True)
 
-    rb = _render_build()
     try:
         folder = REPORTS[args.reports]
         if not _SESSION.fullmatch(args.session):
             raise Refused(f"--session {args.session!r} is not an omp session id")
+        sample = _sample(args.sample)
         planted_deadline = _seconds(args.planted_deadline, "--planted-deadline")
         planted_cap = _seconds(args.planted_cap, "--planted-cap")
         if planted_cap is not None and planted_cap >= check_run.TIME_CAP_SECONDS:
@@ -565,7 +580,8 @@ def main(
         bucket = bucket or ledger.GcloudBucket()
         build = read_build(bucket, args.build_tarball, args.build_sha256)
         runs = make_runs(args.object, kind=args.kind, profile=args.profile, declaration=args.declaration,
-                         probe_run=args.probe_run, planted_cap=planted_cap, build=build, entries=entries, rows=rows)
+                         probe_run=args.probe_run, planted_cap=planted_cap, build=build, entries=entries, rows=rows,
+                         sample=sample)
         timed = [DeadlineRun(run["object"], run["kind"], run["caps"]["time_seconds"], rows.get(run["object"]), args.rerun)
                  for run in runs]
         computed = job_deadline_for(timed)
@@ -575,7 +591,7 @@ def main(
             check_run.parse_config(json.dumps(config))
         except check_run.ConfigRefused as refusal:
             raise Refused(f"the pod would refuse this config: {refusal}") from None
-        command = container_command(_at_commit(bet1402.load("submit").PRELUDE_PATH).decode("utf-8"))
+        command = host_ops.container_command(_at_commit(bet1402.load("submit").PRELUDE_PATH).decode("utf-8"), BOOTSTRAP)
         instance_type = instance_type_of(args.object, rows) if args.instance_type else None
         intent = new_intent()
         manifest = render(config, name=f"{NAME_PREFIX}{intent}", session=args.session, deadline=deadline,
@@ -588,19 +604,20 @@ def main(
         objects = [(entry["object"], staged[name]) for name, entry in
                    [*config["driver"].items(), ("objects.json", config["objects"]), ("f_rows.json", config["f_rows"])]]
         if args.stage:
-            rb.stage(bucket, objects, say)
-        rb.write_out(args.out, data)
-    except (Refused, rb.Refused, ledger.Refused, bet1402.Refused, h1.Refused) as refusal:
+            host_ops.stage(bucket, objects, say)
+        host_ops.write_out(args.out, data)
+    except (Refused, host_ops.Refused, publication.Refused, ledger.Refused, bet1402.Refused, h1.Refused) as refusal:
         say(f"refused: {refusal}")
         return 1
     say(f"{KIND} Job {manifest['metadata']['name']}, intent {intent}, namespace {NAMESPACE}, "
         f"activeDeadlineSeconds {deadline} (5.12 gives {computed}), reports {ledger.ROOT}{folder}"
         + (f", planted {mode}" if mode else "") + (", probe build" if args.probe else "")
         + (f", instance type {instance_type}" if instance_type else ""))
-    say(f"build {gs(build.object)} sha256 {build.sha256}, commit {build.commit}, build.json sha256 {build.build_json_sha256}")
+    say(f"build {host_ops.gs(build.object)} sha256 {build.sha256}, commit {build.commit}, build.json sha256 {build.build_json_sha256}")
     for run in runs:
-        say(f"run {run['run_id']}: caps {run['caps']}, run directory {gs(check_run.run_dir(run['run_id']))}")
-    say("staged files: " + "; ".join(f"{gs(name)} sha256 {hashlib.sha256(body).hexdigest()}" for name, body in objects)
+        say(f"run {run['run_id']}: sample {run['sample']}, caps {run['caps']}, run directory "
+            f"{host_ops.gs(check_run.run_dir(run['run_id']))}")
+    say("staged files: " + "; ".join(f"{host_ops.gs(name)} sha256 {hashlib.sha256(body).hexdigest()}" for name, body in objects)
         + ("" if args.stage else " (not staged here: --stage writes them, create-only)"))
     out_path = args.out.resolve()
     say(f"wrote {out_path} ({len(data)} bytes): sha256 {hashlib.sha256(data).hexdigest()}")

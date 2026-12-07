@@ -1,0 +1,1278 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "annotations": {
+          "cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
+          "kueue.x-k8s.io/workload": "job-bet2428-bench-check-0737340dd6c6-70eaa",
+          "node.gke.io/enable-writable-cgroups.runner": "true",
+          "theorem.dev/omp-session-title": "BET-2428 implementer"
+        },
+        "creationTimestamp": "2026-12-06T03:39:22Z",
+        "finalizers": [
+          "batch.kubernetes.io/job-tracking"
+        ],
+        "generateName": "bet2428-bench-check-0737340dd6c6-",
+        "generation": 1,
+        "labels": {
+          "batch.kubernetes.io/controller-uid": "0323be3a-dca7-4400-9a36-d64dfd059448",
+          "batch.kubernetes.io/job-name": "bet2428-bench-check-0737340dd6c6",
+          "controller-uid": "0323be3a-dca7-4400-9a36-d64dfd059448",
+          "job-name": "bet2428-bench-check-0737340dd6c6",
+          "kueue.x-k8s.io/cluster-queue-name": "grade-legion",
+          "kueue.x-k8s.io/local-queue-name": "legion",
+          "kueue.x-k8s.io/multikueue-worker-workload-pod": "true",
+          "kueue.x-k8s.io/podset": "main",
+          "theorem.dev/bench-intent": "0737340dd6c6",
+          "theorem.dev/cpu-ask": "2000",
+          "theorem.dev/cpu-main": "2000",
+          "theorem.dev/cpu-qos": "guaranteed",
+          "theorem.dev/cpu-rule": "opt-out",
+          "theorem.dev/issue": "BET-2428",
+          "theorem.dev/kind": "bet2428-bench-check",
+          "theorem.dev/omp-session": "01a24815-5a66-77dc-931c-933d0793a7ed",
+          "topology.kubernetes.io/region": "us-central1",
+          "topology.kubernetes.io/zone": "us-central1-c"
+        },
+        "name": "bet2428-bench-check-0737340dd6c6-45f2h",
+        "namespace": "grade",
+        "ownerReferences": [
+          {
+            "apiVersion": "batch/v1",
+            "blockOwnerDeletion": true,
+            "controller": true,
+            "kind": "Job",
+            "name": "bet2428-bench-check-0737340dd6c6",
+            "uid": "0323be3a-dca7-4400-9a36-d64dfd059448"
+          }
+        ],
+        "resourceVersion": "1796528362819023005",
+        "uid": "a873b6a3-30ab-40ac-8f68-4c45740ed3f2"
+      },
+      "spec": {
+        "activeDeadlineSeconds": 21580,
+        "affinity": {
+          "nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+              "nodeSelectorTerms": [
+                {
+                  "matchExpressions": [
+                    {
+                      "key": "cloud.google.com/gke-nodepool",
+                      "operator": "NotIn",
+                      "values": [
+                        "grade-spot"
+                      ]
+                    },
+                    {
+                      "key": "cloud.google.com/gke-nodepool",
+                      "operator": "NotIn",
+                      "values": [
+                        "grade-n2-std"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "automountServiceAccountToken": false,
+        "containers": [
+          {
+            "command": [
+              "/bin/sh",
+              "-c",
+              "#!/bin/sh\n# job-prelude.sh: the container command of each BET-770 Job (test_be_width_770_real.py's R1 rows and\n# bet770_measurement_grade.py's grades), run as `/bin/sh -c <text>`. BET-970's fixtures/rocq_22772/job-prelude.sh\n# verbatim but for this header, the input directory and the entry script. grade_cluster_jobs.command makes the text:\n# this file through the line \"# --- end of the strict cgroup prelude ---\", then grade_stage.wait_for_inputs and the two\n# paths of the exec route (GRADE_STAGE_IN=/work/in; GRADE_STAGE_OUT=/work/out, exported), then the rest of this file.\n# Three parts:\n# 1. The strict cgroup prelude, verbatim from the hand-built BET-970 Jobs of 2026-11-10 (their cgroup-init.sh, without\n#    its final `exec \"$@\"`). It must run first: it moves every process into /sys/fs/cgroup/init and copies the\n#    container's memory.max, pids.max and cpu.max there, so the grader's per-step cgroups see the pod's limits.\n# 2. The wait for the inputs (grade_stage.wait_for_inputs, not in this file; grade-stage/README.md, step 3).\n#    Then this file copies /work/in, which the container mounts read-only, into /tmp/bet770-inputs: the entry\n#    script writes its scratch beside itself.\n# 3. `exec python3 run_bet770_width_cases.py` from that copy: it places the entry's preloads, runs the production\n#    route for one case tree and writes its record, record.json, into $GRADE_STAGE_OUT, where the host's copy-out\n#    reads it.\n# cgroup-init (strict): how it differs from grading-tools' docker/cgroup-init.sh.\n# - What is the same: both delegate exactly the memory and pids controllers, which production's per-step cgroup uses\n#   (limits._create_cgroup writes memory.max, limits._bound_step_pids writes pids.max). Both exit non-zero when a\n#   controller write fails: cgroup-init.sh exits 1, this prelude exits 97.\n# - It refuses unless it starts at the root of a private cgroup namespace on a cgroup2 mount. cgroup-init.sh checks\n#   only that cgroup.subtree_control is writable, and does no setup when it is not.\n# - It retries the controller write when the write fails with EBUSY, up to 50 times. A process that entered the root\n#   after the move causes that failure, and each retry moves it first. cgroup-init.sh writes once.\n# - It fails when it cannot move a pid that is still live. cgroup-init.sh ignores every failed move.\n# - It copies memory.max, pids.max and cpu.max into init/ when both cgroups have the file, and fails when the\n#   read-back differs. cgroup-init.sh copies no limit.\n# Here it takes no arguments; the wait for the inputs, their copy and `exec python3` follow it in the Jobs' command.\n# Every process of the container moves into the leaf /sys/fs/cgroup/init, under the kernel's \"no internal processes\"\n# rule. A process that `kubectl exec` starts later lands there as well: runc falls back to the init process's cgroup\n# when joining the container's cgroup fails (runc libcontainer/process_linux.go, issue #2356).\nset -eu\nCG=/sys/fs/cgroup\nfail() { echo \"cgroup-init: $*\" >&2; exit 97; }\n[ \"$(cat /proc/self/cgroup)\" = \"0::/\" ] || fail \"not at the root of a private cgroup namespace: $(cat /proc/self/cgroup)\"\n[ \"$(stat -f -c %T \"$CG\")\" = cgroup2fs ] || fail \"$CG is not a cgroup2 mount\"\nmkdir -p \"$CG/init\" 2>/dev/null || fail \"mkdir $CG/init: $(mkdir \"$CG/init\" 2>&1)\"\ntries=0\nwhile :; do\n  while IFS= read -r p; do\n    if ! echo \"$p\" 2>/dev/null >\"$CG/init/cgroup.procs\"; then\n      [ ! -d \"/proc/$p\" ] || fail \"cannot move pid $p into $CG/init: $( (echo \"$p\" >\"$CG/init/cgroup.procs\") 2>&1)\"\n    fi\n  done <\"$CG/cgroup.procs\"\n  if echo \"+memory +pids\" 2>/dev/null >\"$CG/cgroup.subtree_control\"; then break; fi\n  tries=$((tries + 1))\n  # A process that entered the root between the move and the write makes the write fail with EBUSY: move it, retry.\n  [ \"$tries\" -lt 50 ] || fail \"cannot enable +memory +pids: $( (echo \"+memory +pids\" >\"$CG/cgroup.subtree_control\") 2>&1)\"\n  sleep 0.1\ndone\nfor c in memory pids; do\n  grep -qw \"$c\" \"$CG/cgroup.subtree_control\" || fail \"$c is not in $CG/cgroup.subtree_control: $(cat \"$CG/cgroup.subtree_control\")\"\ndone\n# grading-tools reads its limits from the process's own cgroup only (sandbox/limits.py), and a fresh init/ reads\n# memory.max and pids.max `max`, so the engine sized itself from the node's MemTotal. Copy the container's own limits\n# into init/ and refuse when the read-back differs. cpu.max is copied only when the cpu controller exposes it there;\n# on the static-CPU-manager pool the CPU bound is the exclusive cpuset, and cpu.max reads `max`.\nfor f in memory.max pids.max cpu.max; do\n  if [ ! -f \"$CG/$f\" ] || [ ! -f \"$CG/init/$f\" ]; then continue; fi\n  want=$(cat \"$CG/$f\")\n  echo \"$want\" 2>/dev/null >\"$CG/init/$f\" || fail \"cannot write $CG/init/$f: $( (echo \"$want\" >\"$CG/init/$f\") 2>&1)\"\n  got=$(cat \"$CG/init/$f\")\n  [ \"$got\" = \"$want\" ] || fail \"$CG/init/$f reads '$got' after writing '$want'\"\ndone\nfor f in memory.max pids.max; do\n  [ -f \"$CG/init/$f\" ] || fail \"$CG/init/$f is missing\"\ndone\necho \"cgroup-init: processes in $CG/init; $CG/cgroup.subtree_control: $(cat \"$CG/cgroup.subtree_control\"); init memory.max $(cat \"$CG/init/memory.max\") pids.max $(cat \"$CG/init/pids.max\")\" >&2\n# --- end of the strict cgroup prelude ---\nexec python3 -I -c 'import hashlib, http.client, json, os, sys, time, urllib.parse\n\nDEST = \"/tmp/bet2428-driver\"\nREQUIRED = (\"check_run.py\", \"podreport.py\")\nMETA = (\"metadata.google.internal\", \"/computeMetadata/v1/instance/service-accounts/default/token\")\nAPI = (\"storage.googleapis.com\", \"/storage/v1/b/\")\n\n\ndef get(connection, path, headers):\n    try:\n        connection.request(\"GET\", path, headers=headers)\n        answer = connection.getresponse()\n        return answer.status, answer.read()\n    finally:\n        connection.close()\n\n\ndef fetch(bucket, name):\n    status, body = get(http.client.HTTPConnection(META[0], 80, timeout=30), META[1], {\"Metadata-Flavor\": \"Google\"})\n    if status != 200:\n        raise RuntimeError(\"the metadata token: HTTP %d\" % status)\n    token = json.loads(body)[\"access_token\"]\n    path = API[1] + bucket + \"/o/\" + urllib.parse.quote(name, safe=\"\") + \"?alt=media\"\n    return get(http.client.HTTPSConnection(API[0], 443, timeout=300), path, {\"Authorization\": \"Bearer \" + token})\n\n\n# Each driver file into dest, three tries each: 0, or 4 (a required file not downloaded) or 5 (of another sha256).\ndef fetch_all(config, dest, fetch, sleep):\n    os.makedirs(dest, exist_ok=True)\n    answers = {}\n    for name, entry in sorted(config[\"driver\"].items()):\n        status, body, error = None, None, None\n        for attempt in (1, 2, 3):\n            try:\n                status, body = fetch(config[\"bucket\"], entry[\"object\"])\n                error = None\n            except (OSError, http.client.HTTPException, RuntimeError, ValueError, KeyError) as caught:\n                status, error = None, \"%s: %s\" % (type(caught).__name__, caught)\n            if status in (200, 404):\n                break\n            print(\"bootstrap: %s attempt %d: %s\" % (name, attempt, error or \"HTTP %s\" % status), flush=True)\n            if attempt < 3:\n                sleep(10 * attempt)\n        if name in REQUIRED and status != 200:\n            print(\"bootstrap: %s not downloaded: %s\" % (name, error or \"HTTP %s\" % status), flush=True)\n            return 4\n        if name in REQUIRED and hashlib.sha256(body).hexdigest() != entry[\"sha256\"]:\n            print(\"bootstrap: %s has sha256 %s, not %s\" % (name, hashlib.sha256(body).hexdigest(), entry[\"sha256\"]), flush=True)\n            return 5\n        if status == 200:\n            with open(os.path.join(dest, name), \"wb\") as out:\n                out.write(body)\n        answers[name] = {\"status\": status} if status is not None else {\"error\": error}\n        print(\"bootstrap: %s: %s\" % (name, json.dumps(answers[name])), flush=True)\n    with open(os.path.join(dest, \"fetched.json\"), \"w\") as out:\n        json.dump(answers, out)\n    return 0\n\n\nif __name__ == \"__main__\":\n    code = fetch_all(json.loads(os.environ[\"BET2428_CONFIG\"]), DEST, fetch, time.sleep)\n    if code:\n        sys.exit(code)\n    os.execv(sys.executable, [sys.executable, \"-I\", os.path.join(DEST, \"check_run.py\")])\n'\n"
+            ],
+            "env": [
+              {
+                "name": "BET2428_CONFIG"
+              },
+              {
+                "name": "BET2428_PLANTED",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.labels['theorem.dev/planted']"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_PROBE"
+              },
+              {
+                "name": "NODE_NAME",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "spec.nodeName"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_INTENT",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.labels['theorem.dev/bench-intent']"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_JOB_NAME",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.labels['batch.kubernetes.io/job-name']"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_REPORTS"
+              }
+            ],
+            "image": "registry.invalid/bet2428/h1-image@sha256:e2c2afa52c0930f4c9ca148ebc41d5d8ec25b7929788baadaf62fae2b551bbad",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "runner",
+            "resources": {
+              "limits": {
+                "cpu": "2",
+                "ephemeral-storage": "32Gi",
+                "memory": "261993005056"
+              },
+              "requests": {
+                "cpu": "2",
+                "ephemeral-storage": "32Gi",
+                "memory": "261993005056"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {},
+              "privileged": false,
+              "procMount": "Unmasked",
+              "runAsGroup": 0,
+              "runAsUser": 0
+            },
+            "terminationMessagePath": "/dev/termination-log",
+            "terminationMessagePolicy": "File"
+          }
+        ],
+        "dnsPolicy": "ClusterFirst",
+        "enableServiceLinks": false,
+        "hostUsers": false,
+        "nodeName": "gke-theorem-us-central1-grade-n2-pd-fedeb732-zjtc",
+        "nodeSelector": {
+          "cloud.google.com/compute-class": "grade"
+        },
+        "preemptionPolicy": "PreemptLowerPriority",
+        "priority": 0,
+        "restartPolicy": "Never",
+        "schedulerName": "gke.io/optimize-utilization-scheduler",
+        "securityContext": {
+          "appArmorProfile": {
+            "type": "Unconfined"
+          },
+          "seccompProfile": {
+            "type": "Unconfined"
+          }
+        },
+        "serviceAccount": "grade-jobs",
+        "serviceAccountName": "grade-jobs",
+        "terminationGracePeriodSeconds": 30,
+        "tolerations": [
+          {
+            "effect": "NoSchedule",
+            "key": "grade",
+            "operator": "Equal",
+            "value": "true"
+          },
+          {
+            "effect": "NoExecute",
+            "key": "node.kubernetes.io/not-ready",
+            "operator": "Exists",
+            "tolerationSeconds": 300
+          },
+          {
+            "effect": "NoExecute",
+            "key": "node.kubernetes.io/unreachable",
+            "operator": "Exists",
+            "tolerationSeconds": 300
+          },
+          {
+            "effect": "NoSchedule",
+            "key": "cloud.google.com/compute-class",
+            "operator": "Equal",
+            "value": "grade"
+          }
+        ]
+      },
+      "status": {
+        "allocatedResources": {
+          "cpu": "2",
+          "ephemeral-storage": "32Gi",
+          "memory": "261993005056"
+        },
+        "conditions": [
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:39:22Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "PodReadyToStartContainers"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:39:22Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "Initialized"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:39:22Z",
+            "message": "containers with unready status: [runner]",
+            "observedGeneration": 1,
+            "reason": "ContainersNotReady",
+            "status": "False",
+            "type": "Ready"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:39:22Z",
+            "message": "containers with unready status: [runner]",
+            "observedGeneration": 1,
+            "reason": "ContainersNotReady",
+            "status": "False",
+            "type": "ContainersReady"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:39:22Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "PodScheduled"
+          }
+        ],
+        "containerStatuses": [
+          {
+            "image": "registry.invalid/bet2428/h1-image@sha256:e2c2afa52c0930f4c9ca148ebc41d5d8ec25b7929788baadaf62fae2b551bbad",
+            "imageID": "",
+            "lastState": {},
+            "name": "runner",
+            "ready": false,
+            "restartCount": 0,
+            "started": false,
+            "state": {
+              "waiting": {
+                "reason": "ContainerCreating"
+              }
+            }
+          }
+        ],
+        "hostIP": "10.112.0.193",
+        "hostIPs": [
+          {
+            "ip": "10.112.0.193"
+          }
+        ],
+        "observedGeneration": 1,
+        "phase": "Pending",
+        "qosClass": "Guaranteed",
+        "resources": {
+          "limits": {
+            "cpu": "2",
+            "ephemeral-storage": "32Gi",
+            "memory": "261993005056"
+          },
+          "requests": {
+            "cpu": "2",
+            "ephemeral-storage": "32Gi",
+            "memory": "261993005056"
+          }
+        },
+        "startTime": "2026-12-06T03:39:22Z"
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "annotations": {
+          "cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
+          "kueue.x-k8s.io/workload": "job-bet2428-bench-check-927c4f06afe3-75323",
+          "node.gke.io/enable-writable-cgroups.runner": "true",
+          "theorem.dev/omp-session-title": "BET-2428 implementer"
+        },
+        "creationTimestamp": "2026-12-06T03:31:11Z",
+        "finalizers": [
+          "batch.kubernetes.io/job-tracking"
+        ],
+        "generateName": "bet2428-bench-check-927c4f06afe3-",
+        "generation": 1,
+        "labels": {
+          "batch.kubernetes.io/controller-uid": "6bcaa2dc-7035-46ab-b43b-5349b641965a",
+          "batch.kubernetes.io/job-name": "bet2428-bench-check-927c4f06afe3",
+          "controller-uid": "6bcaa2dc-7035-46ab-b43b-5349b641965a",
+          "job-name": "bet2428-bench-check-927c4f06afe3",
+          "kueue.x-k8s.io/cluster-queue-name": "grade-legion",
+          "kueue.x-k8s.io/local-queue-name": "legion",
+          "kueue.x-k8s.io/multikueue-worker-workload-pod": "true",
+          "kueue.x-k8s.io/podset": "main",
+          "theorem.dev/bench-intent": "927c4f06afe3",
+          "theorem.dev/cpu-ask": "2000",
+          "theorem.dev/cpu-main": "2000",
+          "theorem.dev/cpu-qos": "guaranteed",
+          "theorem.dev/cpu-rule": "opt-out",
+          "theorem.dev/issue": "BET-2428",
+          "theorem.dev/kind": "bet2428-bench-check",
+          "theorem.dev/omp-session": "01a24815-5a66-77dc-931c-933d0793a7ed",
+          "topology.kubernetes.io/region": "us-central1",
+          "topology.kubernetes.io/zone": "us-central1-c"
+        },
+        "name": "bet2428-bench-check-927c4f06afe3-85chs",
+        "namespace": "grade",
+        "ownerReferences": [
+          {
+            "apiVersion": "batch/v1",
+            "blockOwnerDeletion": true,
+            "controller": true,
+            "kind": "Job",
+            "name": "bet2428-bench-check-927c4f06afe3",
+            "uid": "6bcaa2dc-7035-46ab-b43b-5349b641965a"
+          }
+        ],
+        "resourceVersion": "1796527954646159007",
+        "uid": "bca5e5fd-a04a-4754-8d60-4f5bfac292e3"
+      },
+      "spec": {
+        "activeDeadlineSeconds": 21580,
+        "affinity": {
+          "nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+              "nodeSelectorTerms": [
+                {
+                  "matchExpressions": [
+                    {
+                      "key": "cloud.google.com/gke-nodepool",
+                      "operator": "NotIn",
+                      "values": [
+                        "grade-spot"
+                      ]
+                    },
+                    {
+                      "key": "cloud.google.com/gke-nodepool",
+                      "operator": "NotIn",
+                      "values": [
+                        "grade-n2-std"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "automountServiceAccountToken": false,
+        "containers": [
+          {
+            "command": [
+              "/bin/sh",
+              "-c",
+              "#!/bin/sh\n# job-prelude.sh: the container command of each BET-770 Job (test_be_width_770_real.py's R1 rows and\n# bet770_measurement_grade.py's grades), run as `/bin/sh -c <text>`. BET-970's fixtures/rocq_22772/job-prelude.sh\n# verbatim but for this header, the input directory and the entry script. grade_cluster_jobs.command makes the text:\n# this file through the line \"# --- end of the strict cgroup prelude ---\", then grade_stage.wait_for_inputs and the two\n# paths of the exec route (GRADE_STAGE_IN=/work/in; GRADE_STAGE_OUT=/work/out, exported), then the rest of this file.\n# Three parts:\n# 1. The strict cgroup prelude, verbatim from the hand-built BET-970 Jobs of 2026-11-10 (their cgroup-init.sh, without\n#    its final `exec \"$@\"`). It must run first: it moves every process into /sys/fs/cgroup/init and copies the\n#    container's memory.max, pids.max and cpu.max there, so the grader's per-step cgroups see the pod's limits.\n# 2. The wait for the inputs (grade_stage.wait_for_inputs, not in this file; grade-stage/README.md, step 3).\n#    Then this file copies /work/in, which the container mounts read-only, into /tmp/bet770-inputs: the entry\n#    script writes its scratch beside itself.\n# 3. `exec python3 run_bet770_width_cases.py` from that copy: it places the entry's preloads, runs the production\n#    route for one case tree and writes its record, record.json, into $GRADE_STAGE_OUT, where the host's copy-out\n#    reads it.\n# cgroup-init (strict): how it differs from grading-tools' docker/cgroup-init.sh.\n# - What is the same: both delegate exactly the memory and pids controllers, which production's per-step cgroup uses\n#   (limits._create_cgroup writes memory.max, limits._bound_step_pids writes pids.max). Both exit non-zero when a\n#   controller write fails: cgroup-init.sh exits 1, this prelude exits 97.\n# - It refuses unless it starts at the root of a private cgroup namespace on a cgroup2 mount. cgroup-init.sh checks\n#   only that cgroup.subtree_control is writable, and does no setup when it is not.\n# - It retries the controller write when the write fails with EBUSY, up to 50 times. A process that entered the root\n#   after the move causes that failure, and each retry moves it first. cgroup-init.sh writes once.\n# - It fails when it cannot move a pid that is still live. cgroup-init.sh ignores every failed move.\n# - It copies memory.max, pids.max and cpu.max into init/ when both cgroups have the file, and fails when the\n#   read-back differs. cgroup-init.sh copies no limit.\n# Here it takes no arguments; the wait for the inputs, their copy and `exec python3` follow it in the Jobs' command.\n# Every process of the container moves into the leaf /sys/fs/cgroup/init, under the kernel's \"no internal processes\"\n# rule. A process that `kubectl exec` starts later lands there as well: runc falls back to the init process's cgroup\n# when joining the container's cgroup fails (runc libcontainer/process_linux.go, issue #2356).\nset -eu\nCG=/sys/fs/cgroup\nfail() { echo \"cgroup-init: $*\" >&2; exit 97; }\n[ \"$(cat /proc/self/cgroup)\" = \"0::/\" ] || fail \"not at the root of a private cgroup namespace: $(cat /proc/self/cgroup)\"\n[ \"$(stat -f -c %T \"$CG\")\" = cgroup2fs ] || fail \"$CG is not a cgroup2 mount\"\nmkdir -p \"$CG/init\" 2>/dev/null || fail \"mkdir $CG/init: $(mkdir \"$CG/init\" 2>&1)\"\ntries=0\nwhile :; do\n  while IFS= read -r p; do\n    if ! echo \"$p\" 2>/dev/null >\"$CG/init/cgroup.procs\"; then\n      [ ! -d \"/proc/$p\" ] || fail \"cannot move pid $p into $CG/init: $( (echo \"$p\" >\"$CG/init/cgroup.procs\") 2>&1)\"\n    fi\n  done <\"$CG/cgroup.procs\"\n  if echo \"+memory +pids\" 2>/dev/null >\"$CG/cgroup.subtree_control\"; then break; fi\n  tries=$((tries + 1))\n  # A process that entered the root between the move and the write makes the write fail with EBUSY: move it, retry.\n  [ \"$tries\" -lt 50 ] || fail \"cannot enable +memory +pids: $( (echo \"+memory +pids\" >\"$CG/cgroup.subtree_control\") 2>&1)\"\n  sleep 0.1\ndone\nfor c in memory pids; do\n  grep -qw \"$c\" \"$CG/cgroup.subtree_control\" || fail \"$c is not in $CG/cgroup.subtree_control: $(cat \"$CG/cgroup.subtree_control\")\"\ndone\n# grading-tools reads its limits from the process's own cgroup only (sandbox/limits.py), and a fresh init/ reads\n# memory.max and pids.max `max`, so the engine sized itself from the node's MemTotal. Copy the container's own limits\n# into init/ and refuse when the read-back differs. cpu.max is copied only when the cpu controller exposes it there;\n# on the static-CPU-manager pool the CPU bound is the exclusive cpuset, and cpu.max reads `max`.\nfor f in memory.max pids.max cpu.max; do\n  if [ ! -f \"$CG/$f\" ] || [ ! -f \"$CG/init/$f\" ]; then continue; fi\n  want=$(cat \"$CG/$f\")\n  echo \"$want\" 2>/dev/null >\"$CG/init/$f\" || fail \"cannot write $CG/init/$f: $( (echo \"$want\" >\"$CG/init/$f\") 2>&1)\"\n  got=$(cat \"$CG/init/$f\")\n  [ \"$got\" = \"$want\" ] || fail \"$CG/init/$f reads '$got' after writing '$want'\"\ndone\nfor f in memory.max pids.max; do\n  [ -f \"$CG/init/$f\" ] || fail \"$CG/init/$f is missing\"\ndone\necho \"cgroup-init: processes in $CG/init; $CG/cgroup.subtree_control: $(cat \"$CG/cgroup.subtree_control\"); init memory.max $(cat \"$CG/init/memory.max\") pids.max $(cat \"$CG/init/pids.max\")\" >&2\n# --- end of the strict cgroup prelude ---\nexec python3 -I -c 'import hashlib, http.client, json, os, sys, time, urllib.parse\n\nDEST = \"/tmp/bet2428-driver\"\nREQUIRED = (\"check_run.py\", \"podreport.py\")\nMETA = (\"metadata.google.internal\", \"/computeMetadata/v1/instance/service-accounts/default/token\")\nAPI = (\"storage.googleapis.com\", \"/storage/v1/b/\")\n\n\ndef get(connection, path, headers):\n    try:\n        connection.request(\"GET\", path, headers=headers)\n        answer = connection.getresponse()\n        return answer.status, answer.read()\n    finally:\n        connection.close()\n\n\ndef fetch(bucket, name):\n    status, body = get(http.client.HTTPConnection(META[0], 80, timeout=30), META[1], {\"Metadata-Flavor\": \"Google\"})\n    if status != 200:\n        raise RuntimeError(\"the metadata token: HTTP %d\" % status)\n    token = json.loads(body)[\"access_token\"]\n    path = API[1] + bucket + \"/o/\" + urllib.parse.quote(name, safe=\"\") + \"?alt=media\"\n    return get(http.client.HTTPSConnection(API[0], 443, timeout=300), path, {\"Authorization\": \"Bearer \" + token})\n\n\n# Each driver file into dest, three tries each: 0, or 4 (a required file not downloaded) or 5 (of another sha256).\ndef fetch_all(config, dest, fetch, sleep):\n    os.makedirs(dest, exist_ok=True)\n    answers = {}\n    for name, entry in sorted(config[\"driver\"].items()):\n        status, body, error = None, None, None\n        for attempt in (1, 2, 3):\n            try:\n                status, body = fetch(config[\"bucket\"], entry[\"object\"])\n                error = None\n            except (OSError, http.client.HTTPException, RuntimeError, ValueError, KeyError) as caught:\n                status, error = None, \"%s: %s\" % (type(caught).__name__, caught)\n            if status in (200, 404):\n                break\n            print(\"bootstrap: %s attempt %d: %s\" % (name, attempt, error or \"HTTP %s\" % status), flush=True)\n            if attempt < 3:\n                sleep(10 * attempt)\n        if name in REQUIRED and status != 200:\n            print(\"bootstrap: %s not downloaded: %s\" % (name, error or \"HTTP %s\" % status), flush=True)\n            return 4\n        if name in REQUIRED and hashlib.sha256(body).hexdigest() != entry[\"sha256\"]:\n            print(\"bootstrap: %s has sha256 %s, not %s\" % (name, hashlib.sha256(body).hexdigest(), entry[\"sha256\"]), flush=True)\n            return 5\n        if status == 200:\n            with open(os.path.join(dest, name), \"wb\") as out:\n                out.write(body)\n        answers[name] = {\"status\": status} if status is not None else {\"error\": error}\n        print(\"bootstrap: %s: %s\" % (name, json.dumps(answers[name])), flush=True)\n    with open(os.path.join(dest, \"fetched.json\"), \"w\") as out:\n        json.dump(answers, out)\n    return 0\n\n\nif __name__ == \"__main__\":\n    code = fetch_all(json.loads(os.environ[\"BET2428_CONFIG\"]), DEST, fetch, time.sleep)\n    if code:\n        sys.exit(code)\n    os.execv(sys.executable, [sys.executable, \"-I\", os.path.join(DEST, \"check_run.py\")])\n'\n"
+            ],
+            "env": [
+              {
+                "name": "BET2428_CONFIG"
+              },
+              {
+                "name": "BET2428_PLANTED",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.labels['theorem.dev/planted']"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_PROBE"
+              },
+              {
+                "name": "NODE_NAME",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "spec.nodeName"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_INTENT",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.labels['theorem.dev/bench-intent']"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_JOB_NAME",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.labels['batch.kubernetes.io/job-name']"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_REPORTS"
+              }
+            ],
+            "image": "registry.invalid/bet2428/h1-image@sha256:e2c2afa52c0930f4c9ca148ebc41d5d8ec25b7929788baadaf62fae2b551bbad",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "runner",
+            "resources": {
+              "limits": {
+                "cpu": "2",
+                "ephemeral-storage": "32Gi",
+                "memory": "261993005056"
+              },
+              "requests": {
+                "cpu": "2",
+                "ephemeral-storage": "32Gi",
+                "memory": "261993005056"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {},
+              "privileged": false,
+              "procMount": "Unmasked",
+              "runAsGroup": 0,
+              "runAsUser": 0
+            },
+            "terminationMessagePath": "/dev/termination-log",
+            "terminationMessagePolicy": "File"
+          }
+        ],
+        "dnsPolicy": "ClusterFirst",
+        "enableServiceLinks": false,
+        "hostUsers": false,
+        "nodeName": "gke-theorem-us-central1-grade-n2-pd-fedeb732-zcnw",
+        "nodeSelector": {
+          "cloud.google.com/compute-class": "grade"
+        },
+        "preemptionPolicy": "PreemptLowerPriority",
+        "priority": 0,
+        "restartPolicy": "Never",
+        "schedulerName": "gke.io/optimize-utilization-scheduler",
+        "securityContext": {
+          "appArmorProfile": {
+            "type": "Unconfined"
+          },
+          "seccompProfile": {
+            "type": "Unconfined"
+          }
+        },
+        "serviceAccount": "grade-jobs",
+        "serviceAccountName": "grade-jobs",
+        "terminationGracePeriodSeconds": 30,
+        "tolerations": [
+          {
+            "effect": "NoSchedule",
+            "key": "grade",
+            "operator": "Equal",
+            "value": "true"
+          },
+          {
+            "effect": "NoExecute",
+            "key": "node.kubernetes.io/not-ready",
+            "operator": "Exists",
+            "tolerationSeconds": 300
+          },
+          {
+            "effect": "NoExecute",
+            "key": "node.kubernetes.io/unreachable",
+            "operator": "Exists",
+            "tolerationSeconds": 300
+          },
+          {
+            "effect": "NoSchedule",
+            "key": "cloud.google.com/compute-class",
+            "operator": "Equal",
+            "value": "grade"
+          }
+        ]
+      },
+      "status": {
+        "allocatedResources": {
+          "cpu": "2",
+          "ephemeral-storage": "32Gi",
+          "memory": "261993005056"
+        },
+        "conditions": [
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:31:11Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "PodReadyToStartContainers"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:31:11Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "Initialized"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:31:11Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "Ready"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:31:11Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "ContainersReady"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:31:11Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "PodScheduled"
+          }
+        ],
+        "containerStatuses": [
+          {
+            "allocatedResources": {
+              "cpu": "2",
+              "ephemeral-storage": "32Gi",
+              "memory": "261993005056"
+            },
+            "containerID": "containerd://d2f3c7cd67208fa3f537c59dd47452dd533baa45090f7dbbde1d1de9e5c4058c",
+            "image": "sha256:d5f9063af37ecceee19aab3bff08be5e3f5411d5894f7af18c2608829e2c3e0a",
+            "imageID": "registry.invalid/bet2428/h1-image@sha256:e2c2afa52c0930f4c9ca148ebc41d5d8ec25b7929788baadaf62fae2b551bbad",
+            "lastState": {},
+            "name": "runner",
+            "ready": true,
+            "resources": {
+              "limits": {
+                "cpu": "2",
+                "ephemeral-storage": "32Gi",
+                "memory": "244Gi"
+              },
+              "requests": {
+                "cpu": "2",
+                "ephemeral-storage": "32Gi",
+                "memory": "261993005056"
+              }
+            },
+            "restartCount": 0,
+            "started": true,
+            "state": {
+              "running": {
+                "startedAt": "2026-12-06T03:31:11Z"
+              }
+            },
+            "user": {
+              "linux": {
+                "gid": 0,
+                "supplementalGroups": [
+                  0
+                ],
+                "uid": 0
+              }
+            }
+          }
+        ],
+        "hostIP": "10.112.0.120",
+        "hostIPs": [
+          {
+            "ip": "10.112.0.120"
+          }
+        ],
+        "observedGeneration": 1,
+        "phase": "Running",
+        "podIP": "10.116.43.134",
+        "podIPs": [
+          {
+            "ip": "10.116.43.134"
+          }
+        ],
+        "qosClass": "Guaranteed",
+        "resources": {
+          "limits": {
+            "cpu": "2",
+            "memory": "244Gi"
+          },
+          "requests": {
+            "cpu": "1999m",
+            "memory": "261993005056"
+          }
+        },
+        "startTime": "2026-12-06T03:31:11Z"
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "annotations": {
+          "cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
+          "kueue.x-k8s.io/workload": "job-bet2428-bench-check-c9f646cdb17e-8f0b8",
+          "node.gke.io/enable-writable-cgroups.runner": "true",
+          "theorem.dev/omp-session-title": "BET-2428 implementer"
+        },
+        "creationTimestamp": "2026-12-06T03:30:00Z",
+        "finalizers": [
+          "batch.kubernetes.io/job-tracking"
+        ],
+        "generateName": "bet2428-bench-check-c9f646cdb17e-",
+        "generation": 1,
+        "labels": {
+          "batch.kubernetes.io/controller-uid": "a8511a7f-496e-47b4-b4a1-4d13cac67623",
+          "batch.kubernetes.io/job-name": "bet2428-bench-check-c9f646cdb17e",
+          "controller-uid": "a8511a7f-496e-47b4-b4a1-4d13cac67623",
+          "job-name": "bet2428-bench-check-c9f646cdb17e",
+          "kueue.x-k8s.io/cluster-queue-name": "grade-legion",
+          "kueue.x-k8s.io/local-queue-name": "legion",
+          "kueue.x-k8s.io/multikueue-worker-workload-pod": "true",
+          "kueue.x-k8s.io/podset": "main",
+          "theorem.dev/bench-intent": "c9f646cdb17e",
+          "theorem.dev/cpu-ask": "2000",
+          "theorem.dev/cpu-main": "2000",
+          "theorem.dev/cpu-qos": "guaranteed",
+          "theorem.dev/cpu-rule": "opt-out",
+          "theorem.dev/issue": "BET-2428",
+          "theorem.dev/kind": "bet2428-bench-check",
+          "theorem.dev/omp-session": "01a24815-5a66-77dc-931c-933d0793a7ed",
+          "topology.kubernetes.io/region": "us-central1",
+          "topology.kubernetes.io/zone": "us-central1-c"
+        },
+        "name": "bet2428-bench-check-c9f646cdb17e-kqflv",
+        "namespace": "grade",
+        "ownerReferences": [
+          {
+            "apiVersion": "batch/v1",
+            "blockOwnerDeletion": true,
+            "controller": true,
+            "kind": "Job",
+            "name": "bet2428-bench-check-c9f646cdb17e",
+            "uid": "a8511a7f-496e-47b4-b4a1-4d13cac67623"
+          }
+        ],
+        "resourceVersion": "1796527887643951024",
+        "uid": "73738935-fbde-4f2f-8c64-4fb129651cf8"
+      },
+      "spec": {
+        "activeDeadlineSeconds": 21580,
+        "affinity": {
+          "nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+              "nodeSelectorTerms": [
+                {
+                  "matchExpressions": [
+                    {
+                      "key": "cloud.google.com/gke-nodepool",
+                      "operator": "NotIn",
+                      "values": [
+                        "grade-spot"
+                      ]
+                    },
+                    {
+                      "key": "cloud.google.com/gke-nodepool",
+                      "operator": "NotIn",
+                      "values": [
+                        "grade-n2-std"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "automountServiceAccountToken": false,
+        "containers": [
+          {
+            "command": [
+              "/bin/sh",
+              "-c",
+              "#!/bin/sh\n# job-prelude.sh: the container command of each BET-770 Job (test_be_width_770_real.py's R1 rows and\n# bet770_measurement_grade.py's grades), run as `/bin/sh -c <text>`. BET-970's fixtures/rocq_22772/job-prelude.sh\n# verbatim but for this header, the input directory and the entry script. grade_cluster_jobs.command makes the text:\n# this file through the line \"# --- end of the strict cgroup prelude ---\", then grade_stage.wait_for_inputs and the two\n# paths of the exec route (GRADE_STAGE_IN=/work/in; GRADE_STAGE_OUT=/work/out, exported), then the rest of this file.\n# Three parts:\n# 1. The strict cgroup prelude, verbatim from the hand-built BET-970 Jobs of 2026-11-10 (their cgroup-init.sh, without\n#    its final `exec \"$@\"`). It must run first: it moves every process into /sys/fs/cgroup/init and copies the\n#    container's memory.max, pids.max and cpu.max there, so the grader's per-step cgroups see the pod's limits.\n# 2. The wait for the inputs (grade_stage.wait_for_inputs, not in this file; grade-stage/README.md, step 3).\n#    Then this file copies /work/in, which the container mounts read-only, into /tmp/bet770-inputs: the entry\n#    script writes its scratch beside itself.\n# 3. `exec python3 run_bet770_width_cases.py` from that copy: it places the entry's preloads, runs the production\n#    route for one case tree and writes its record, record.json, into $GRADE_STAGE_OUT, where the host's copy-out\n#    reads it.\n# cgroup-init (strict): how it differs from grading-tools' docker/cgroup-init.sh.\n# - What is the same: both delegate exactly the memory and pids controllers, which production's per-step cgroup uses\n#   (limits._create_cgroup writes memory.max, limits._bound_step_pids writes pids.max). Both exit non-zero when a\n#   controller write fails: cgroup-init.sh exits 1, this prelude exits 97.\n# - It refuses unless it starts at the root of a private cgroup namespace on a cgroup2 mount. cgroup-init.sh checks\n#   only that cgroup.subtree_control is writable, and does no setup when it is not.\n# - It retries the controller write when the write fails with EBUSY, up to 50 times. A process that entered the root\n#   after the move causes that failure, and each retry moves it first. cgroup-init.sh writes once.\n# - It fails when it cannot move a pid that is still live. cgroup-init.sh ignores every failed move.\n# - It copies memory.max, pids.max and cpu.max into init/ when both cgroups have the file, and fails when the\n#   read-back differs. cgroup-init.sh copies no limit.\n# Here it takes no arguments; the wait for the inputs, their copy and `exec python3` follow it in the Jobs' command.\n# Every process of the container moves into the leaf /sys/fs/cgroup/init, under the kernel's \"no internal processes\"\n# rule. A process that `kubectl exec` starts later lands there as well: runc falls back to the init process's cgroup\n# when joining the container's cgroup fails (runc libcontainer/process_linux.go, issue #2356).\nset -eu\nCG=/sys/fs/cgroup\nfail() { echo \"cgroup-init: $*\" >&2; exit 97; }\n[ \"$(cat /proc/self/cgroup)\" = \"0::/\" ] || fail \"not at the root of a private cgroup namespace: $(cat /proc/self/cgroup)\"\n[ \"$(stat -f -c %T \"$CG\")\" = cgroup2fs ] || fail \"$CG is not a cgroup2 mount\"\nmkdir -p \"$CG/init\" 2>/dev/null || fail \"mkdir $CG/init: $(mkdir \"$CG/init\" 2>&1)\"\ntries=0\nwhile :; do\n  while IFS= read -r p; do\n    if ! echo \"$p\" 2>/dev/null >\"$CG/init/cgroup.procs\"; then\n      [ ! -d \"/proc/$p\" ] || fail \"cannot move pid $p into $CG/init: $( (echo \"$p\" >\"$CG/init/cgroup.procs\") 2>&1)\"\n    fi\n  done <\"$CG/cgroup.procs\"\n  if echo \"+memory +pids\" 2>/dev/null >\"$CG/cgroup.subtree_control\"; then break; fi\n  tries=$((tries + 1))\n  # A process that entered the root between the move and the write makes the write fail with EBUSY: move it, retry.\n  [ \"$tries\" -lt 50 ] || fail \"cannot enable +memory +pids: $( (echo \"+memory +pids\" >\"$CG/cgroup.subtree_control\") 2>&1)\"\n  sleep 0.1\ndone\nfor c in memory pids; do\n  grep -qw \"$c\" \"$CG/cgroup.subtree_control\" || fail \"$c is not in $CG/cgroup.subtree_control: $(cat \"$CG/cgroup.subtree_control\")\"\ndone\n# grading-tools reads its limits from the process's own cgroup only (sandbox/limits.py), and a fresh init/ reads\n# memory.max and pids.max `max`, so the engine sized itself from the node's MemTotal. Copy the container's own limits\n# into init/ and refuse when the read-back differs. cpu.max is copied only when the cpu controller exposes it there;\n# on the static-CPU-manager pool the CPU bound is the exclusive cpuset, and cpu.max reads `max`.\nfor f in memory.max pids.max cpu.max; do\n  if [ ! -f \"$CG/$f\" ] || [ ! -f \"$CG/init/$f\" ]; then continue; fi\n  want=$(cat \"$CG/$f\")\n  echo \"$want\" 2>/dev/null >\"$CG/init/$f\" || fail \"cannot write $CG/init/$f: $( (echo \"$want\" >\"$CG/init/$f\") 2>&1)\"\n  got=$(cat \"$CG/init/$f\")\n  [ \"$got\" = \"$want\" ] || fail \"$CG/init/$f reads '$got' after writing '$want'\"\ndone\nfor f in memory.max pids.max; do\n  [ -f \"$CG/init/$f\" ] || fail \"$CG/init/$f is missing\"\ndone\necho \"cgroup-init: processes in $CG/init; $CG/cgroup.subtree_control: $(cat \"$CG/cgroup.subtree_control\"); init memory.max $(cat \"$CG/init/memory.max\") pids.max $(cat \"$CG/init/pids.max\")\" >&2\n# --- end of the strict cgroup prelude ---\nexec python3 -I -c 'import hashlib, http.client, json, os, sys, time, urllib.parse\n\nDEST = \"/tmp/bet2428-driver\"\nREQUIRED = (\"check_run.py\", \"podreport.py\")\nMETA = (\"metadata.google.internal\", \"/computeMetadata/v1/instance/service-accounts/default/token\")\nAPI = (\"storage.googleapis.com\", \"/storage/v1/b/\")\n\n\ndef get(connection, path, headers):\n    try:\n        connection.request(\"GET\", path, headers=headers)\n        answer = connection.getresponse()\n        return answer.status, answer.read()\n    finally:\n        connection.close()\n\n\ndef fetch(bucket, name):\n    status, body = get(http.client.HTTPConnection(META[0], 80, timeout=30), META[1], {\"Metadata-Flavor\": \"Google\"})\n    if status != 200:\n        raise RuntimeError(\"the metadata token: HTTP %d\" % status)\n    token = json.loads(body)[\"access_token\"]\n    path = API[1] + bucket + \"/o/\" + urllib.parse.quote(name, safe=\"\") + \"?alt=media\"\n    return get(http.client.HTTPSConnection(API[0], 443, timeout=300), path, {\"Authorization\": \"Bearer \" + token})\n\n\n# Each driver file into dest, three tries each: 0, or 4 (a required file not downloaded) or 5 (of another sha256).\ndef fetch_all(config, dest, fetch, sleep):\n    os.makedirs(dest, exist_ok=True)\n    answers = {}\n    for name, entry in sorted(config[\"driver\"].items()):\n        status, body, error = None, None, None\n        for attempt in (1, 2, 3):\n            try:\n                status, body = fetch(config[\"bucket\"], entry[\"object\"])\n                error = None\n            except (OSError, http.client.HTTPException, RuntimeError, ValueError, KeyError) as caught:\n                status, error = None, \"%s: %s\" % (type(caught).__name__, caught)\n            if status in (200, 404):\n                break\n            print(\"bootstrap: %s attempt %d: %s\" % (name, attempt, error or \"HTTP %s\" % status), flush=True)\n            if attempt < 3:\n                sleep(10 * attempt)\n        if name in REQUIRED and status != 200:\n            print(\"bootstrap: %s not downloaded: %s\" % (name, error or \"HTTP %s\" % status), flush=True)\n            return 4\n        if name in REQUIRED and hashlib.sha256(body).hexdigest() != entry[\"sha256\"]:\n            print(\"bootstrap: %s has sha256 %s, not %s\" % (name, hashlib.sha256(body).hexdigest(), entry[\"sha256\"]), flush=True)\n            return 5\n        if status == 200:\n            with open(os.path.join(dest, name), \"wb\") as out:\n                out.write(body)\n        answers[name] = {\"status\": status} if status is not None else {\"error\": error}\n        print(\"bootstrap: %s: %s\" % (name, json.dumps(answers[name])), flush=True)\n    with open(os.path.join(dest, \"fetched.json\"), \"w\") as out:\n        json.dump(answers, out)\n    return 0\n\n\nif __name__ == \"__main__\":\n    code = fetch_all(json.loads(os.environ[\"BET2428_CONFIG\"]), DEST, fetch, time.sleep)\n    if code:\n        sys.exit(code)\n    os.execv(sys.executable, [sys.executable, \"-I\", os.path.join(DEST, \"check_run.py\")])\n'\n"
+            ],
+            "env": [
+              {
+                "name": "BET2428_CONFIG"
+              },
+              {
+                "name": "BET2428_PLANTED",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.labels['theorem.dev/planted']"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_PROBE"
+              },
+              {
+                "name": "NODE_NAME",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "spec.nodeName"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_INTENT",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.labels['theorem.dev/bench-intent']"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_JOB_NAME",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.labels['batch.kubernetes.io/job-name']"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_REPORTS"
+              }
+            ],
+            "image": "registry.invalid/bet2428/h1-image@sha256:e2c2afa52c0930f4c9ca148ebc41d5d8ec25b7929788baadaf62fae2b551bbad",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "runner",
+            "resources": {
+              "limits": {
+                "cpu": "2",
+                "ephemeral-storage": "32Gi",
+                "memory": "261993005056"
+              },
+              "requests": {
+                "cpu": "2",
+                "ephemeral-storage": "32Gi",
+                "memory": "261993005056"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {},
+              "privileged": false,
+              "procMount": "Unmasked",
+              "runAsGroup": 0,
+              "runAsUser": 0
+            },
+            "terminationMessagePath": "/dev/termination-log",
+            "terminationMessagePolicy": "File"
+          }
+        ],
+        "dnsPolicy": "ClusterFirst",
+        "enableServiceLinks": false,
+        "hostUsers": false,
+        "nodeName": "gke-theorem-us-central1-grade-n2-pd-fedeb732-zcnw",
+        "nodeSelector": {
+          "cloud.google.com/compute-class": "grade"
+        },
+        "preemptionPolicy": "PreemptLowerPriority",
+        "priority": 0,
+        "restartPolicy": "Never",
+        "schedulerName": "gke.io/optimize-utilization-scheduler",
+        "securityContext": {
+          "appArmorProfile": {
+            "type": "Unconfined"
+          },
+          "seccompProfile": {
+            "type": "Unconfined"
+          }
+        },
+        "serviceAccount": "grade-jobs",
+        "serviceAccountName": "grade-jobs",
+        "terminationGracePeriodSeconds": 30,
+        "tolerations": [
+          {
+            "effect": "NoSchedule",
+            "key": "grade",
+            "operator": "Equal",
+            "value": "true"
+          },
+          {
+            "effect": "NoExecute",
+            "key": "node.kubernetes.io/not-ready",
+            "operator": "Exists",
+            "tolerationSeconds": 300
+          },
+          {
+            "effect": "NoExecute",
+            "key": "node.kubernetes.io/unreachable",
+            "operator": "Exists",
+            "tolerationSeconds": 300
+          },
+          {
+            "effect": "NoSchedule",
+            "key": "cloud.google.com/compute-class",
+            "operator": "Equal",
+            "value": "grade"
+          }
+        ]
+      },
+      "status": {
+        "allocatedResources": {
+          "cpu": "2",
+          "ephemeral-storage": "32Gi",
+          "memory": "261993005056"
+        },
+        "conditions": [
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:30:00Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "PodReadyToStartContainers"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:30:00Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "Initialized"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:30:00Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "Ready"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:30:00Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "ContainersReady"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:30:00Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "PodScheduled"
+          }
+        ],
+        "containerStatuses": [
+          {
+            "allocatedResources": {
+              "cpu": "2",
+              "ephemeral-storage": "32Gi",
+              "memory": "261993005056"
+            },
+            "containerID": "containerd://3d5dd80b5fe2ec86473a8c97397609d8bee40691d4ba04c646d1ff293e688382",
+            "image": "sha256:d5f9063af37ecceee19aab3bff08be5e3f5411d5894f7af18c2608829e2c3e0a",
+            "imageID": "registry.invalid/bet2428/h1-image@sha256:e2c2afa52c0930f4c9ca148ebc41d5d8ec25b7929788baadaf62fae2b551bbad",
+            "lastState": {},
+            "name": "runner",
+            "ready": true,
+            "resources": {
+              "limits": {
+                "cpu": "2",
+                "ephemeral-storage": "32Gi",
+                "memory": "244Gi"
+              },
+              "requests": {
+                "cpu": "2",
+                "ephemeral-storage": "32Gi",
+                "memory": "261993005056"
+              }
+            },
+            "restartCount": 0,
+            "started": true,
+            "state": {
+              "running": {
+                "startedAt": "2026-12-06T03:30:00Z"
+              }
+            },
+            "user": {
+              "linux": {
+                "gid": 0,
+                "supplementalGroups": [
+                  0
+                ],
+                "uid": 0
+              }
+            }
+          }
+        ],
+        "hostIP": "10.112.0.120",
+        "hostIPs": [
+          {
+            "ip": "10.112.0.120"
+          }
+        ],
+        "observedGeneration": 1,
+        "phase": "Running",
+        "podIP": "10.116.43.133",
+        "podIPs": [
+          {
+            "ip": "10.116.43.133"
+          }
+        ],
+        "qosClass": "Guaranteed",
+        "resources": {
+          "limits": {
+            "cpu": "2",
+            "memory": "244Gi"
+          },
+          "requests": {
+            "cpu": "1999m",
+            "memory": "261993005056"
+          }
+        },
+        "startTime": "2026-12-06T03:30:00Z"
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "annotations": {
+          "cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
+          "kueue.x-k8s.io/workload": "job-bet2428-bench-check-f57aaf7c337b-14ad5",
+          "node.gke.io/enable-writable-cgroups.runner": "true",
+          "theorem.dev/omp-session-title": "BET-2428 implementer"
+        },
+        "creationTimestamp": "2026-12-06T03:31:35Z",
+        "finalizers": [
+          "batch.kubernetes.io/job-tracking"
+        ],
+        "generateName": "bet2428-bench-check-f57aaf7c337b-",
+        "generation": 1,
+        "labels": {
+          "batch.kubernetes.io/controller-uid": "9a591d1c-d92b-4add-8be9-aa85dcec8da8",
+          "batch.kubernetes.io/job-name": "bet2428-bench-check-f57aaf7c337b",
+          "controller-uid": "9a591d1c-d92b-4add-8be9-aa85dcec8da8",
+          "job-name": "bet2428-bench-check-f57aaf7c337b",
+          "kueue.x-k8s.io/cluster-queue-name": "grade-legion",
+          "kueue.x-k8s.io/local-queue-name": "legion",
+          "kueue.x-k8s.io/multikueue-worker-workload-pod": "true",
+          "kueue.x-k8s.io/podset": "main",
+          "theorem.dev/bench-intent": "f57aaf7c337b",
+          "theorem.dev/cpu-ask": "2000",
+          "theorem.dev/cpu-main": "2000",
+          "theorem.dev/cpu-qos": "guaranteed",
+          "theorem.dev/cpu-rule": "opt-out",
+          "theorem.dev/issue": "BET-2428",
+          "theorem.dev/kind": "bet2428-bench-check",
+          "theorem.dev/omp-session": "01a24815-5a66-77dc-931c-933d0793a7ed",
+          "topology.kubernetes.io/region": "us-central1",
+          "topology.kubernetes.io/zone": "us-central1-a"
+        },
+        "name": "bet2428-bench-check-f57aaf7c337b-dmjkn",
+        "namespace": "grade",
+        "ownerReferences": [
+          {
+            "apiVersion": "batch/v1",
+            "blockOwnerDeletion": true,
+            "controller": true,
+            "kind": "Job",
+            "name": "bet2428-bench-check-f57aaf7c337b",
+            "uid": "9a591d1c-d92b-4add-8be9-aa85dcec8da8"
+          }
+        ],
+        "resourceVersion": "1796527970200207018",
+        "uid": "42ca2445-9d6c-4d9b-9ff9-10c1204ae15c"
+      },
+      "spec": {
+        "activeDeadlineSeconds": 21580,
+        "affinity": {
+          "nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+              "nodeSelectorTerms": [
+                {
+                  "matchExpressions": [
+                    {
+                      "key": "cloud.google.com/gke-nodepool",
+                      "operator": "NotIn",
+                      "values": [
+                        "grade-spot"
+                      ]
+                    },
+                    {
+                      "key": "cloud.google.com/gke-nodepool",
+                      "operator": "NotIn",
+                      "values": [
+                        "grade-n2-std"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "automountServiceAccountToken": false,
+        "containers": [
+          {
+            "command": [
+              "/bin/sh",
+              "-c",
+              "#!/bin/sh\n# job-prelude.sh: the container command of each BET-770 Job (test_be_width_770_real.py's R1 rows and\n# bet770_measurement_grade.py's grades), run as `/bin/sh -c <text>`. BET-970's fixtures/rocq_22772/job-prelude.sh\n# verbatim but for this header, the input directory and the entry script. grade_cluster_jobs.command makes the text:\n# this file through the line \"# --- end of the strict cgroup prelude ---\", then grade_stage.wait_for_inputs and the two\n# paths of the exec route (GRADE_STAGE_IN=/work/in; GRADE_STAGE_OUT=/work/out, exported), then the rest of this file.\n# Three parts:\n# 1. The strict cgroup prelude, verbatim from the hand-built BET-970 Jobs of 2026-11-10 (their cgroup-init.sh, without\n#    its final `exec \"$@\"`). It must run first: it moves every process into /sys/fs/cgroup/init and copies the\n#    container's memory.max, pids.max and cpu.max there, so the grader's per-step cgroups see the pod's limits.\n# 2. The wait for the inputs (grade_stage.wait_for_inputs, not in this file; grade-stage/README.md, step 3).\n#    Then this file copies /work/in, which the container mounts read-only, into /tmp/bet770-inputs: the entry\n#    script writes its scratch beside itself.\n# 3. `exec python3 run_bet770_width_cases.py` from that copy: it places the entry's preloads, runs the production\n#    route for one case tree and writes its record, record.json, into $GRADE_STAGE_OUT, where the host's copy-out\n#    reads it.\n# cgroup-init (strict): how it differs from grading-tools' docker/cgroup-init.sh.\n# - What is the same: both delegate exactly the memory and pids controllers, which production's per-step cgroup uses\n#   (limits._create_cgroup writes memory.max, limits._bound_step_pids writes pids.max). Both exit non-zero when a\n#   controller write fails: cgroup-init.sh exits 1, this prelude exits 97.\n# - It refuses unless it starts at the root of a private cgroup namespace on a cgroup2 mount. cgroup-init.sh checks\n#   only that cgroup.subtree_control is writable, and does no setup when it is not.\n# - It retries the controller write when the write fails with EBUSY, up to 50 times. A process that entered the root\n#   after the move causes that failure, and each retry moves it first. cgroup-init.sh writes once.\n# - It fails when it cannot move a pid that is still live. cgroup-init.sh ignores every failed move.\n# - It copies memory.max, pids.max and cpu.max into init/ when both cgroups have the file, and fails when the\n#   read-back differs. cgroup-init.sh copies no limit.\n# Here it takes no arguments; the wait for the inputs, their copy and `exec python3` follow it in the Jobs' command.\n# Every process of the container moves into the leaf /sys/fs/cgroup/init, under the kernel's \"no internal processes\"\n# rule. A process that `kubectl exec` starts later lands there as well: runc falls back to the init process's cgroup\n# when joining the container's cgroup fails (runc libcontainer/process_linux.go, issue #2356).\nset -eu\nCG=/sys/fs/cgroup\nfail() { echo \"cgroup-init: $*\" >&2; exit 97; }\n[ \"$(cat /proc/self/cgroup)\" = \"0::/\" ] || fail \"not at the root of a private cgroup namespace: $(cat /proc/self/cgroup)\"\n[ \"$(stat -f -c %T \"$CG\")\" = cgroup2fs ] || fail \"$CG is not a cgroup2 mount\"\nmkdir -p \"$CG/init\" 2>/dev/null || fail \"mkdir $CG/init: $(mkdir \"$CG/init\" 2>&1)\"\ntries=0\nwhile :; do\n  while IFS= read -r p; do\n    if ! echo \"$p\" 2>/dev/null >\"$CG/init/cgroup.procs\"; then\n      [ ! -d \"/proc/$p\" ] || fail \"cannot move pid $p into $CG/init: $( (echo \"$p\" >\"$CG/init/cgroup.procs\") 2>&1)\"\n    fi\n  done <\"$CG/cgroup.procs\"\n  if echo \"+memory +pids\" 2>/dev/null >\"$CG/cgroup.subtree_control\"; then break; fi\n  tries=$((tries + 1))\n  # A process that entered the root between the move and the write makes the write fail with EBUSY: move it, retry.\n  [ \"$tries\" -lt 50 ] || fail \"cannot enable +memory +pids: $( (echo \"+memory +pids\" >\"$CG/cgroup.subtree_control\") 2>&1)\"\n  sleep 0.1\ndone\nfor c in memory pids; do\n  grep -qw \"$c\" \"$CG/cgroup.subtree_control\" || fail \"$c is not in $CG/cgroup.subtree_control: $(cat \"$CG/cgroup.subtree_control\")\"\ndone\n# grading-tools reads its limits from the process's own cgroup only (sandbox/limits.py), and a fresh init/ reads\n# memory.max and pids.max `max`, so the engine sized itself from the node's MemTotal. Copy the container's own limits\n# into init/ and refuse when the read-back differs. cpu.max is copied only when the cpu controller exposes it there;\n# on the static-CPU-manager pool the CPU bound is the exclusive cpuset, and cpu.max reads `max`.\nfor f in memory.max pids.max cpu.max; do\n  if [ ! -f \"$CG/$f\" ] || [ ! -f \"$CG/init/$f\" ]; then continue; fi\n  want=$(cat \"$CG/$f\")\n  echo \"$want\" 2>/dev/null >\"$CG/init/$f\" || fail \"cannot write $CG/init/$f: $( (echo \"$want\" >\"$CG/init/$f\") 2>&1)\"\n  got=$(cat \"$CG/init/$f\")\n  [ \"$got\" = \"$want\" ] || fail \"$CG/init/$f reads '$got' after writing '$want'\"\ndone\nfor f in memory.max pids.max; do\n  [ -f \"$CG/init/$f\" ] || fail \"$CG/init/$f is missing\"\ndone\necho \"cgroup-init: processes in $CG/init; $CG/cgroup.subtree_control: $(cat \"$CG/cgroup.subtree_control\"); init memory.max $(cat \"$CG/init/memory.max\") pids.max $(cat \"$CG/init/pids.max\")\" >&2\n# --- end of the strict cgroup prelude ---\nexec python3 -I -c 'import hashlib, http.client, json, os, sys, time, urllib.parse\n\nDEST = \"/tmp/bet2428-driver\"\nREQUIRED = (\"check_run.py\", \"podreport.py\")\nMETA = (\"metadata.google.internal\", \"/computeMetadata/v1/instance/service-accounts/default/token\")\nAPI = (\"storage.googleapis.com\", \"/storage/v1/b/\")\n\n\ndef get(connection, path, headers):\n    try:\n        connection.request(\"GET\", path, headers=headers)\n        answer = connection.getresponse()\n        return answer.status, answer.read()\n    finally:\n        connection.close()\n\n\ndef fetch(bucket, name):\n    status, body = get(http.client.HTTPConnection(META[0], 80, timeout=30), META[1], {\"Metadata-Flavor\": \"Google\"})\n    if status != 200:\n        raise RuntimeError(\"the metadata token: HTTP %d\" % status)\n    token = json.loads(body)[\"access_token\"]\n    path = API[1] + bucket + \"/o/\" + urllib.parse.quote(name, safe=\"\") + \"?alt=media\"\n    return get(http.client.HTTPSConnection(API[0], 443, timeout=300), path, {\"Authorization\": \"Bearer \" + token})\n\n\n# Each driver file into dest, three tries each: 0, or 4 (a required file not downloaded) or 5 (of another sha256).\ndef fetch_all(config, dest, fetch, sleep):\n    os.makedirs(dest, exist_ok=True)\n    answers = {}\n    for name, entry in sorted(config[\"driver\"].items()):\n        status, body, error = None, None, None\n        for attempt in (1, 2, 3):\n            try:\n                status, body = fetch(config[\"bucket\"], entry[\"object\"])\n                error = None\n            except (OSError, http.client.HTTPException, RuntimeError, ValueError, KeyError) as caught:\n                status, error = None, \"%s: %s\" % (type(caught).__name__, caught)\n            if status in (200, 404):\n                break\n            print(\"bootstrap: %s attempt %d: %s\" % (name, attempt, error or \"HTTP %s\" % status), flush=True)\n            if attempt < 3:\n                sleep(10 * attempt)\n        if name in REQUIRED and status != 200:\n            print(\"bootstrap: %s not downloaded: %s\" % (name, error or \"HTTP %s\" % status), flush=True)\n            return 4\n        if name in REQUIRED and hashlib.sha256(body).hexdigest() != entry[\"sha256\"]:\n            print(\"bootstrap: %s has sha256 %s, not %s\" % (name, hashlib.sha256(body).hexdigest(), entry[\"sha256\"]), flush=True)\n            return 5\n        if status == 200:\n            with open(os.path.join(dest, name), \"wb\") as out:\n                out.write(body)\n        answers[name] = {\"status\": status} if status is not None else {\"error\": error}\n        print(\"bootstrap: %s: %s\" % (name, json.dumps(answers[name])), flush=True)\n    with open(os.path.join(dest, \"fetched.json\"), \"w\") as out:\n        json.dump(answers, out)\n    return 0\n\n\nif __name__ == \"__main__\":\n    code = fetch_all(json.loads(os.environ[\"BET2428_CONFIG\"]), DEST, fetch, time.sleep)\n    if code:\n        sys.exit(code)\n    os.execv(sys.executable, [sys.executable, \"-I\", os.path.join(DEST, \"check_run.py\")])\n'\n"
+            ],
+            "env": [
+              {
+                "name": "BET2428_CONFIG"
+              },
+              {
+                "name": "BET2428_PLANTED",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.labels['theorem.dev/planted']"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_PROBE"
+              },
+              {
+                "name": "NODE_NAME",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "spec.nodeName"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_INTENT",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.labels['theorem.dev/bench-intent']"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_JOB_NAME",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.labels['batch.kubernetes.io/job-name']"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_REPORTS"
+              }
+            ],
+            "image": "registry.invalid/bet2428/h1-image@sha256:e2c2afa52c0930f4c9ca148ebc41d5d8ec25b7929788baadaf62fae2b551bbad",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "runner",
+            "resources": {
+              "limits": {
+                "cpu": "2",
+                "ephemeral-storage": "32Gi",
+                "memory": "131270967296"
+              },
+              "requests": {
+                "cpu": "2",
+                "ephemeral-storage": "32Gi",
+                "memory": "131270967296"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {},
+              "privileged": false,
+              "procMount": "Unmasked",
+              "runAsGroup": 0,
+              "runAsUser": 0
+            },
+            "terminationMessagePath": "/dev/termination-log",
+            "terminationMessagePolicy": "File"
+          }
+        ],
+        "dnsPolicy": "ClusterFirst",
+        "enableServiceLinks": false,
+        "hostUsers": false,
+        "nodeName": "gke-theorem-us-central-grade-ondemand-2065fe1f-dhfb",
+        "nodeSelector": {
+          "cloud.google.com/compute-class": "grade"
+        },
+        "preemptionPolicy": "PreemptLowerPriority",
+        "priority": 0,
+        "restartPolicy": "Never",
+        "schedulerName": "gke.io/optimize-utilization-scheduler",
+        "securityContext": {
+          "appArmorProfile": {
+            "type": "Unconfined"
+          },
+          "seccompProfile": {
+            "type": "Unconfined"
+          }
+        },
+        "serviceAccount": "grade-jobs",
+        "serviceAccountName": "grade-jobs",
+        "terminationGracePeriodSeconds": 30,
+        "tolerations": [
+          {
+            "effect": "NoSchedule",
+            "key": "grade",
+            "operator": "Equal",
+            "value": "true"
+          },
+          {
+            "effect": "NoExecute",
+            "key": "node.kubernetes.io/not-ready",
+            "operator": "Exists",
+            "tolerationSeconds": 300
+          },
+          {
+            "effect": "NoExecute",
+            "key": "node.kubernetes.io/unreachable",
+            "operator": "Exists",
+            "tolerationSeconds": 300
+          },
+          {
+            "effect": "NoSchedule",
+            "key": "cloud.google.com/compute-class",
+            "operator": "Equal",
+            "value": "grade"
+          }
+        ]
+      },
+      "status": {
+        "allocatedResources": {
+          "cpu": "2",
+          "ephemeral-storage": "32Gi",
+          "memory": "131270967296"
+        },
+        "conditions": [
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:31:35Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "PodReadyToStartContainers"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:31:35Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "Initialized"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:31:35Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "Ready"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:31:35Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "ContainersReady"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:31:35Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "PodScheduled"
+          }
+        ],
+        "containerStatuses": [
+          {
+            "allocatedResources": {
+              "cpu": "2",
+              "ephemeral-storage": "32Gi",
+              "memory": "131270967296"
+            },
+            "containerID": "containerd://71dbbc2a7d8c3ae57b3990581bd6ea5597d07e75f3b0128a30208a8692a17485",
+            "image": "sha256:d5f9063af37ecceee19aab3bff08be5e3f5411d5894f7af18c2608829e2c3e0a",
+            "imageID": "registry.invalid/bet2428/h1-image@sha256:e2c2afa52c0930f4c9ca148ebc41d5d8ec25b7929788baadaf62fae2b551bbad",
+            "lastState": {},
+            "name": "runner",
+            "ready": true,
+            "resources": {
+              "limits": {
+                "cpu": "2",
+                "ephemeral-storage": "32Gi",
+                "memory": "128194304Ki"
+              },
+              "requests": {
+                "cpu": "2",
+                "ephemeral-storage": "32Gi",
+                "memory": "131270967296"
+              }
+            },
+            "restartCount": 0,
+            "started": true,
+            "state": {
+              "running": {
+                "startedAt": "2026-12-06T03:31:35Z"
+              }
+            },
+            "user": {
+              "linux": {
+                "gid": 0,
+                "supplementalGroups": [
+                  0
+                ],
+                "uid": 0
+              }
+            }
+          }
+        ],
+        "hostIP": "10.112.0.7",
+        "hostIPs": [
+          {
+            "ip": "10.112.0.7"
+          }
+        ],
+        "observedGeneration": 1,
+        "phase": "Running",
+        "podIP": "10.116.145.179",
+        "podIPs": [
+          {
+            "ip": "10.116.145.179"
+          }
+        ],
+        "qosClass": "Guaranteed",
+        "resources": {
+          "limits": {
+            "cpu": "2",
+            "memory": "128194304Ki"
+          },
+          "requests": {
+            "cpu": "1999m",
+            "memory": "131270967296"
+          }
+        },
+        "startTime": "2026-12-06T03:31:35Z"
+      }
+    }
+  ],
+  "kind": "List",
+  "metadata": {
+    "resourceVersion": ""
+  }
+}

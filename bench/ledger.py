@@ -39,7 +39,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -225,7 +225,24 @@ def _optional_name(value: object) -> bool:
 
 
 def _hours_value(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+    """Whether ``value`` is a count of hours: an int or a float, not a bool, 0 or more, that a float holds as a finite
+    value. An int beyond the float range is not one (``math.isfinite`` raises for it)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:
+        return False
+    return finite and value >= 0
+
+
+def _sum_hours(hours: Iterable[float], what: str) -> float:
+    """The sum of counts of hours by ``math.fsum``. :class:`Refused`, naming ``what``, when no finite float represents
+    the sum: ``math.fsum`` raises ``OverflowError`` there."""
+    try:
+        return math.fsum(hours)
+    except OverflowError:
+        raise Refused(f"{what} sum to hours outside the finite numeric range") from None
 
 
 def _time(text: str, what: str) -> datetime:
@@ -490,9 +507,32 @@ def _deadline(deadline: object, what: str) -> int:
     return deadline
 
 
+def _deadline_hours(deadline: object, what: str) -> float:
+    """The Job's deadline (:func:`_deadline`, with no other bound) in hours: :class:`Refused`, naming ``what``, when no
+    finite float holds them. An int divided by an int raises where the quotient is beyond the float range."""
+    seconds = _deadline(deadline, what)
+    try:
+        return seconds / 3600
+    except OverflowError:
+        raise Refused(f"{what}: the Job's deadline {seconds} s in hours is outside the finite numeric range") from None
+
+
+def _record_hours(hand: str | None, pods_hours: float, deadline: int, what: str) -> float:
+    """The hours of a Job record from its pods' hours: those hours for a record that ``record-job`` wrote (``hand``
+    None); 0 for a ``never-created`` hand record, the whole deadline for ``unknown-outcome``, and the larger of the two
+    for ``ran``. Only a deadline that the record counts is turned into hours (:func:`_deadline_hours`, naming
+    ``what``)."""
+    if hand is None:
+        return pods_hours
+    if hand == NEVER_CREATED:
+        return 0.0
+    whole = _deadline_hours(deadline, what)
+    return whole if hand == UNKNOWN_OUTCOME else max(pods_hours, whole)
+
+
 def unseen_pod(deadline: int) -> PodHours:
     """A pod that the manager's Job status counts and no report shows (P5): the Job's whole deadline."""
-    return PodHours(None, None, None, DEADLINE, _deadline(deadline, "an unseen pod") / 3600)
+    return PodHours(None, None, None, DEADLINE, _deadline_hours(deadline, "an unseen pod"))
 
 
 def pod_hours(
@@ -506,7 +546,8 @@ def pod_hours(
     - P1, P2: ``start.json`` and ``end.json``: end minus start (no beat is read beside an ``end.json``);
     - P3: ``start.json``, beats and no ``end.json``: the newest beat by ``<seq>`` plus 60 s minus start;
     - P4: ``start.json``, no beat at all and no ``end.json``: 60 s;
-    - P5, P6: no ``start.json``: the Job's whole deadline (P5 for an unseen pod is :func:`unseen_pod`);
+    - P5, P6: no ``start.json``: the Job's whole deadline (P5 for an unseen pod is :func:`unseen_pod`), refused,
+      naming the pod, where no finite float holds its hours (:func:`_deadline_hours`);
     - P7: ``start.json`` empty, unreadable, malformed or of another Job, pod or intent: refused, naming the pod;
     - P8: with no ``end.json``, any beat empty, unreadable, malformed or of another Job, pod or intent, or of another
       name than ``beats/<seq>.json`` (the legacy rewritten ``beat.json`` among them): refused, naming the pod;
@@ -569,7 +610,7 @@ def pod_hours(
             before = (name, text, moment)
         newest = written[-1][3]  # P3, P12
     if started is None:  # P5, P6
-        return PodHours(pod, None, None, DEADLINE, _deadline(deadline, f"pod {pod}") / 3600)
+        return PodHours(pod, None, None, DEADLINE, _deadline_hours(deadline, f"pod {pod}"))
     if end_at is not None:  # P1, P2
         return PodHours(pod, started_text, ended_text, RUNNER, (end_at - started).total_seconds() / 3600, cluster)
     stop = (started if newest is None else newest) + timedelta(seconds=BEAT_GRACE_SECONDS)  # P3, P4, P12
@@ -683,7 +724,9 @@ def job_record(
     """``manager-final.json`` (the Job read, kept whole) and the record of an ended Job: each reported pod by
     :func:`pod_hours`, an unseen pod at the deadline for each pod the Job's status counts beyond the reported ones
     (P5), the cluster of the Workload (else the one cluster its pods' ``start.json`` name, note 4), and 0 hours for a
-    Job never admitted. ``workload`` and ``reports`` may be :class:`Failed`."""
+    Job never admitted. ``workload`` and ``reports`` may be :class:`Failed`. :class:`Refused` too for a count of
+    unseen pods larger than a list index takes (``sys.maxsize``), and for hours that no finite float holds
+    (:func:`_deadline_hours`, :func:`_sum_hours`)."""
     name, uid = _job_name(job), _job_uid(job)
     if not ended(job):
         raise Refused(f"Job {name} (intent {intent_id}) shows neither Complete nor Failed: it has not ended")
@@ -700,8 +743,13 @@ def job_record(
     pods = _pods(reports, deadline, intent_id, name)
     counted = sum(counts.values())
     # Each counted pod with no start.json is charged its deadline once: by its own P5/P6 entry where a report shows
-    # it, else as an unseen pod; a reported pod that the status does not count is still counted.
-    entries = pods + [unseen_pod(deadline)] * max(0, counted - len(pods))
+    # it, else as an unseen pod; a reported pod that the status does not count is still counted. The deadline is
+    # turned into hours only when an unseen pod counts it.
+    unseen = max(0, counted - len(pods))
+    if unseen > sys.maxsize:
+        raise Refused(f"Job {name}: its status counts {counts} give a count of unseen pods larger than a list index "
+                      f"takes ({sys.maxsize})")
+    entries = (pods + [unseen_pod(deadline)] * unseen) if unseen else pods
     workload_cluster = _m().multikueue.cluster_name(workload)
     clusters = _distinct_clusters(pods)
     labels = _labels(job)
@@ -722,7 +770,7 @@ def job_record(
         "admitted": not (workload_cluster is None and counted == 0 and not pods),
         "start_clusters": clusters,
         "pods": [entry.entry() for entry in entries],
-        "hours": math.fsum(entry.hours for entry in entries),
+        "hours": _sum_hours((entry.hours for entry in entries), f"the pods of Job {name}"),
         "evidence": None,
     }
     return podreport.dumps(job), record
@@ -892,9 +940,9 @@ def hand_record_doc(
 ) -> dict:
     """A hand record (``written_by: hand``) of a Job that ``record-job`` cannot record: ``never-created`` (0 hours,
     on the create's own output), ``unknown-outcome`` (the Job's whole deadline) or ``ran`` (the larger of its reported
-    pods' hours and its whole deadline). Its UID comes from the read-back, its deadline from the intent, and its
-    cluster from its pods' ``start.json`` when they name one cluster and no record shows a ``start.json`` cluster
-    unlike its Workload's."""
+    pods' hours and its whole deadline), by :func:`_record_hours`. Its UID comes from the read-back, its deadline from
+    the intent, and its cluster from its pods' ``start.json`` when they name one cluster and no record shows a
+    ``start.json`` cluster unlike its Workload's. :class:`Refused` for hours that no finite float holds."""
     if how not in HANDS:
         raise Refused(f"{how!r} is not one of {', '.join(HANDS)}")
     namespace, deadline = intent["namespace"], intent["active_deadline_seconds"]
@@ -922,8 +970,8 @@ def hand_record_doc(
     cluster = None
     if len(clusters) == 1 and start_clusters_disagree(prior_records) is None:
         cluster = clusters[0]
-    reported = math.fsum(pod.hours for pod in pods)
-    hours = {NEVER_CREATED: 0.0, UNKNOWN_OUTCOME: deadline / 3600, RAN: max(reported, deadline / 3600)}[how]
+    reported = _sum_hours((pod.hours for pod in pods), f"the pods of intent {intent_id}")
+    hours = _record_hours(how, reported, deadline, f"the {how} hours of intent {intent_id}")
     labels = _labels(created) if created is not None else {}
     return {
         "format": FORMAT,
@@ -1122,7 +1170,8 @@ def record_shape(doc: dict) -> str | None:
 def check_record(raw: object, intent_id: str, *, intent: dict | None, created: dict | None, manager_jobs: list, reports: Mapping) -> float:
     """The hours of one Job record, or :class:`RecordRefused` by row 9 (empty, unreadable, of the wrong format, of
     another Job, or of a Job the intent inventory lacks) or row 10 (its pods' hours are not ``pod_hours`` over their
-    reports). A record of a Job never admitted counts 0 (row 17)."""
+    reports, its hours are not :func:`_record_hours` of its pods and deadline, or no finite float holds those hours).
+    A record of a Job never admitted counts 0 (row 17)."""
 
     def refuse(row: str, reason: str):
         raise RecordRefused(row, f"the Job record jobs/{intent_id}.json: {reason}")
@@ -1167,17 +1216,22 @@ def check_record(raw: object, intent_id: str, *, intent: dict | None, created: d
         if entry != got:
             shown = (json.dumps(e, sort_keys=True) for e in (entry, got))
             refuse("10", "pod {}: the record gives {}, pod_hours gives {}".format(entry["name"], *shown))
-    expected_unseen = unseen_pod(deadline).entry()
-    if any(entry != expected_unseen for entry in unseen):
-        refuse("10", f"an unseen pod entry is not {json.dumps(expected_unseen, sort_keys=True)}")
+    if unseen:
+        try:
+            expected_unseen = unseen_pod(deadline).entry()
+        except Refused as refusal:
+            refuse("10", str(refusal))
+        if any(entry != expected_unseen for entry in unseen):
+            refuse("10", f"an unseen pod entry is not {json.dumps(expected_unseen, sort_keys=True)}")
     counts = doc["status_counts"]
     want_unseen = max(0, sum(counts.values()) - len(named)) if counts is not None else 0
     if len(unseen) != want_unseen:
         refuse("10", f"{len(unseen)} unseen pods; its status counts and reported pods give {want_unseen}")
-    total = math.fsum(entry["hours"] for entry in doc["pods"])
-    expected = {None: total, RAN: max(total, deadline / 3600), UNKNOWN_OUTCOME: deadline / 3600, NEVER_CREATED: 0.0}[
-        doc["hand"]
-    ]
+    try:
+        total = _sum_hours((entry["hours"] for entry in doc["pods"]), "its pods")
+        expected = _record_hours(doc["hand"], total, deadline, f"its {doc['hand']} hours")
+    except Refused as refusal:
+        refuse("10", str(refusal))
     if doc["hours"] != expected:
         refuse("10", f"its hours {doc['hours']!r} are not {expected!r}, the hours of its pods")
     return expected
@@ -1195,7 +1249,10 @@ def budget_snapshot(
     """Rows 1 to 24 of plan 5.11 and its note 2 over the pre-drivers ledger. ``job_records``, ``intent_inventory``
     and ``created_inventory`` map each intent id to its object's bytes (or :class:`Failed`), ``pod_reports`` each
     intent id to ``{pod: {report: bytes}}``, ``manager_jobs`` each namespace of ``NAMESPACES`` to the text of its
-    manager read, ``canonical_listing`` lists ``results/BET-2428/jobs/``; any of them may be :class:`Failed`."""
+    manager read, ``canonical_listing`` lists ``results/BET-2428/jobs/``; any of them may be :class:`Failed`. A
+    deadline whose hours no finite float holds is row 14's refusal (:func:`_deadline_hours`). A sum of hours beyond the
+    float range (the records', the reservations', or their total with the proposed Job) is row 8's refusal, and
+    ``manifests.may_submit`` is then not called."""
     refusals: list[str] = []
 
     def refuse(row: str, reason: str) -> None:
@@ -1299,7 +1356,12 @@ def budget_snapshot(
             refuse("14", f"Job {name} on the manager has deadline {deadline!r}, not a positive whole number of seconds")
             continue
         row = "21" if intent_id in intents_raw and intent_id not in created_raw else ("4" if namespace == "grade" else "4b")
-        reservations.append(Reservation(row, name, intent_id, deadline / 3600))
+        try:
+            whole = _deadline_hours(deadline, f"Job {name} on the manager")
+        except Refused as refusal:
+            refuse("14", str(refusal))
+            continue
+        reservations.append(Reservation(row, name, intent_id, whole))
 
     if manager_read:
         for intent_id in sorted(intents_raw):
@@ -1318,7 +1380,10 @@ def budget_snapshot(
     proposed = None
     if next_manifest is not None:
         if _positive_int(next_manifest.deadline):
-            proposed = next_manifest.deadline / 3600
+            try:
+                proposed = _deadline_hours(next_manifest.deadline, f"the proposed Job (intent {next_manifest.intent})")
+            except Refused as refusal:
+                refuse("14", str(refusal))
         else:
             refuse("14", f"the proposed Job (intent {next_manifest.intent}) has deadline {next_manifest.deadline!r}")
         used = set(intents_raw) | set(created_raw) | set(records_raw) | set(reports) | set(by_intent)
@@ -1328,11 +1393,21 @@ def budget_snapshot(
         if twice:
             refuse("note 2", f"the proposed manifest (sha256 {next_manifest.manifest_sha256}) is intent/{twice[0]}.json's")
 
-    spent = None if any(not r.startswith("row 18:") for r in refusals) else math.fsum(hours.values())
-    decision = None
-    if not refusals and proposed is not None:
-        reserved = math.fsum(r.hours for r in reservations)
-        decision = _m().manifests.may_submit(spent + reserved, proposed, CEILING_POD_HOURS)
+    spent = committed = decision = None
+    if not any(not r.startswith("row 18:") for r in refusals):
+        try:
+            spent = _sum_hours(hours.values(), "the pre-drivers records")
+            if not refusals and proposed is not None:
+                committed = spent + _sum_hours((r.hours for r in reservations), "the reservations")
+                # may_submit and describe add the proposed Job to this total: beyond the float range it would be inf.
+                if not math.isfinite(committed + proposed):
+                    raise Refused("the spent hours, the reservations and the proposed Job sum to hours outside the "
+                                  "finite numeric range")
+        except Refused as refusal:
+            refuse("8", str(refusal))
+            spent = committed = None
+    if committed is not None:
+        decision = _m().manifests.may_submit(committed, proposed, CEILING_POD_HOURS)
     return Snapshot(spent, tuple(reservations), proposed, decision, tuple(refusals))
 
 

@@ -1,0 +1,15 @@
+diff --git a/safechecker/theories/PCUICCallByNeedEta.v b/safechecker/theories/PCUICCallByNeedEta.v
+index 54f1578a..6cb9c2be 100644
+--- a/safechecker/theories/PCUICCallByNeedEta.v
++++ b/safechecker/theories/PCUICCallByNeedEta.v
+@@ -127,6 +127,10 @@ Proof.
+           | split; reflexivity ].
+ Qed.
+ 
++Lemma cbn_key_eqb_refl (p : cbn_key) : cbn_key_eqb p p = true.
++Proof.
++Admitted.
++
+ Lemma cbn_key_of_succ_nat_inj (n m : nat) : cbn_key_of_succ_nat n = cbn_key_of_succ_nat m -> n = m.
+ Proof.
+   assert (Htp : exists tp : cbn_key -> positive,

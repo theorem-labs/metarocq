@@ -10,63 +10,10 @@ umask 022
 OUT=/scratch/out
 mkdir -p "$OUT" /scratch/in /scratch/src
 
-# GCS through the metadata server's token, standard library only (the host image has no gcloud).
-# No shell tracing anywhere in this script: the token must not reach the log.
-cat > /scratch/gcs.py <<'PY'
-import http.client, json, os, sys, urllib.error, urllib.parse, urllib.request
-MD = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
-def token():
-    req = urllib.request.Request(MD, headers={"Metadata-Flavor": "Google"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.load(r)["access_token"]
-def split(url):
-    assert url.startswith("gs://"), url
-    bucket, _, name = url[5:].partition("/")
-    return bucket, urllib.parse.quote(name, safe="")
-def exists(url):
-    b, o = split(url)
-    req = urllib.request.Request(f"https://storage.googleapis.com/storage/v1/b/{b}/o/{o}", headers={"Authorization": "Bearer " + token()})
-    try:
-        with urllib.request.urlopen(req, timeout=60):
-            return 0
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return 1
-        print(f"gcs exists {url}: HTTP {e.code}", file=sys.stderr)
-        return 2
-def get(url, dest):
-    b, o = split(url)
-    req = urllib.request.Request(f"https://storage.googleapis.com/storage/v1/b/{b}/o/{o}?alt=media", headers={"Authorization": "Bearer " + token()})
-    try:
-        with urllib.request.urlopen(req, timeout=600) as r, open(dest, "wb") as f:
-            while True:
-                chunk = r.read(1 << 20)
-                if not chunk:
-                    break
-                f.write(chunk)
-    except urllib.error.HTTPError as e:
-        print(f"gcs get {url}: HTTP {e.code}", file=sys.stderr)
-        return 1
-    print(f"downloaded {url} ({os.path.getsize(dest)} bytes)")
-    return 0
-def put(src, url):
-    b, o = split(url)
-    size = os.path.getsize(src)
-    conn = http.client.HTTPSConnection("storage.googleapis.com", timeout=900, blocksize=1 << 20)
-    path = f"/upload/storage/v1/b/{b}/o?uploadType=media&ifGenerationMatch=0&name={o}"
-    with open(src, "rb") as f:
-        conn.request("POST", path, body=f, headers={"Authorization": "Bearer " + token(), "Content-Type": "application/octet-stream", "Content-Length": str(size)})
-        r = conn.getresponse()
-        body = r.read()
-    if r.status != 200:
-        print(f"gcs put {url}: HTTP {r.status} {body[:300]!r}", file=sys.stderr)
-        return 1
-    print(f"uploaded {url} ({size} bytes)")
-    return 0
-cmd = sys.argv[1]
-sys.exit({"exists": lambda: exists(sys.argv[2]), "get": lambda: get(sys.argv[2], sys.argv[3]), "put": lambda: put(sys.argv[2], sys.argv[3])}[cmd]())
-PY
+# BET2428-GCS-BLOCK
 
+python3 /scratch/gcs.py get "$PUBLICATION" /scratch/publication.py || exit 2
+echo "$PUBLICATION_SHA256  /scratch/publication.py" | sha256sum -c - || exit 2
 phase() { echo "phase $1 $(date -u +%FT%TZ)"; }
 
 cat > /scratch/roots.py <<'PY'
@@ -225,16 +172,16 @@ PY
   phase checked
 }
 
-# The pod's work, which reports_run runs in the background beside the beat loop: BET-1402's done check, main and
-# uploads.
+# The pod's work, run beside the beat loop.
 work() {
-  # A run whose pod-facts.txt is uploaded is done (pod-facts.txt is the last object written).
-  python3 /scratch/gcs.py exists "$DEST/pod-facts.txt"; rc=$?
+  # A reference selects a complete attempt; pod-facts.txt remains the legacy completion marker.
+  finished=$(python3 /scratch/publication.py resolve "$DEST" pod-facts.txt "$COMMIT"); rc=$?
   case $rc in
-    0) echo "already done: $DEST/pod-facts.txt"; exit 0 ;;
+    0) echo "already done: $finished/pod-facts.txt"; exit 0 ;;
     1) ;;
     *) echo "cannot read $DEST (rc $rc); refusing"; exit 3 ;;
   esac
+  BUILD=$(python3 /scratch/publication.py resolve "$BUILD" build.json "$COMMIT") || { echo "build is not done; refusing"; exit 3; }
 
   START_AT=$(date -u +%FT%TZ)
   ( main ) 2>&1 | tee -a "$OUT/job.log"; rc=${PIPESTATUS[0]}
@@ -243,11 +190,13 @@ work() {
   FILES="guard_axioms_$CHECKER.v command.txt print-assumptions.out print-assumptions.exit time.txt axiom-lines.txt roots.txt extraction-qualids.txt extraction-commands.txt extraction-v.sha256 locate.v locate.out locate-results.txt job.log"
   if [ "$rc" = 0 ] && [ -f "$OUT/ok" ]; then
     phase upload
+    artifacts=()
     for f in $FILES; do
       [ -f "$OUT/$f" ] || continue
-      put "$OUT/$f" "$DEST/$f" || exit 4
+      artifacts+=("$f=$OUT/$f")
     done
-    put "$OUT/pod-facts.txt" "$DEST/pod-facts.txt" || exit 4
+    artifacts+=("pod-facts.txt=$OUT/pod-facts.txt")
+    python3 /scratch/publication.py publish "$DEST" pod-facts.txt "$COMMIT" "${artifacts[@]}" || exit 4
     phase done
     exit 0
   fi

@@ -10,7 +10,8 @@ for the ``python3`` (3.12) of H1's image.
 The inputs of the pod:
 
 - ``BET2428_CONFIG`` (:data:`CONFIG_ENV`, :func:`parse_config`): the Job's runs and inputs, written by
-  ``render_job.py``. A config of another form ends the pod before any run (exit 2, ``end.json`` naming it).
+  ``render_job.py``, each run with its sample index (config format 2; format 1 has none and means sample 1). A config
+  of another form ends the pod before any run (exit 2, ``end.json`` naming it).
 - ``BET2428_PLANTED`` (:data:`PLANTED_ENV`): the pod template's label ``theorem.dev/planted`` through the downward
   API, empty without it; ``BET2428_PROBE`` (:data:`PROBE_ENV`): ``1`` for a probe build, which the ``rocq`` child
   inherits; ``NODE_NAME``: ``spec.nodeName``; and ``podreport``'s inputs (``BET2428_REPORTS``, ``BET2428_INTENT``,
@@ -18,10 +19,10 @@ The inputs of the pod:
 
 Each run (:meth:`CheckJob.run_one`) takes the steps of 5.3 in order:
 
-1. Earlier pods (:func:`earlier_state`): a pod of the run directory with ``done.json`` whose ``record.json`` shows
-   that ``rocq`` ran ends the run here (nothing run, nothing written); one whose record holds ``input_refused`` or
-   ``setup_failed`` does not; one whose record is absent or does not read refuses the run (``earlier pod
-   unreadable``, exit 4).
+1. Earlier pods (:func:`earlier_state`): a pod of the run directory with ``done.json`` whose ``record.json`` of this
+   run id shows that ``rocq`` ran ends the run here (nothing run, nothing written); one whose record holds
+   ``input_refused`` or ``setup_failed`` does not; one whose record is absent, does not read or is another run id's
+   refuses the run (``earlier pod unreadable``, exit 4).
 2. The inputs (:func:`check_inputs`, 5.2's table): a refusal writes ``record.json`` with ``input_refused`` and
    ``done.json``; ``rocq`` never starts.
 3. The leaf cgroup (BET-1402's ``runner._make_leaf``) with ``memory.max`` at the run's memory cap and
@@ -35,7 +36,9 @@ Each run (:meth:`CheckJob.run_one`) takes the steps of 5.3 in order:
    pod's log and leaves no ``done.json`` (exit 3, the Job's retry runs the run again).
 
 The run directory of a run is ``gs://theorem-build-io/results/BET-2428/bench/run-dirs/<run id>/<pod>/``
-(:data:`RUN_DIRS`, :func:`run_id`). The pod's time reports go through ``podreport``: ``start.json`` before the first
+(:data:`RUN_DIRS`, :func:`run_id`). Each independent sample of a run has its own run id, and so its own directory:
+sample 1's has no suffix (every run before the sample index), sample 2 and above end in ``-sample<N>``; a retry keeps
+its sample's run id. The pod's time reports go through ``podreport``: ``start.json`` before the first
 run (a pod that cannot write it stops), a ``Beater`` beside the runs, and ``end.json`` after the last. A failed beat
 write stops nothing (the architect's ruling, dispatch://BET-2428/comment/066ad4eb-dcb3-461d-b4fa-8612b74584f6); a
 beat thread that ends while the pod works stops the rocq child (``cgroup.kill`` on the leaf), leaves that run without
@@ -71,7 +74,12 @@ if HERE not in sys.path:  # ``python3 -I`` puts no script directory on sys.path;
 
 import podreport  # noqa: E402
 
+#: The format of ``f_rows.json`` (``make_f_rows.make``, :func:`read_f_rows`) and of ``done.json``: unchanged by the
+#: sample index (plan.md v23, note 1), since a run id already names its sample.
 FORMAT = 1
+#: The format of ``BET2428_CONFIG`` (:func:`parse_config`): 2 gives each run its ``sample``; format 1 (every Job before
+#: the sample index) gives none, and :func:`parse_config` reads its runs as sample 1.
+CONFIG_FORMAT = 2
 BUCKET = podreport.BUCKET
 CONFIG_ENV = "BET2428_CONFIG"
 PLANTED_ENV = "BET2428_PLANTED"
@@ -129,14 +137,24 @@ _EXIT_ORDER = (EXIT_BEAT, EXIT_UPLOAD, EXIT_FAILED, EXIT_EARLIER)
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _OBJECT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+#: A run directory's name is at most this many bytes (``_SEGMENT``).
+SEGMENT_BYTES = 200
 #: A run id that can name a run directory (a config whose run carries another stops the pod: no directory can hold
 #: its refusal).
-_SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
-#: The form :func:`run_id` gives.
-_RUN_ID = re.compile(r"([0-9a-f]{12})-([A-Za-z0-9_]+)-(object|declaration)-([0-9a-f]{12}|none)-(none|perf)-cap([1-9][0-9]*)")
+_SEGMENT = re.compile(rf"[A-Za-z0-9][A-Za-z0-9._-]{{0,{SEGMENT_BYTES - 1}}}")
+#: The suffix of the run id of sample 2 and above: ``-sample<N>``, N without a leading zero (sample 1, every run
+#: before the sample index, has none).
+SAMPLE_SUFFIX = "-sample"
+#: The form :func:`run_id` gives: six identity fields, then the suffix of a sample of 2 or more.
+_RUN_ID = re.compile(r"([0-9a-f]{12})-([A-Za-z0-9_]+)-(object|declaration)-([0-9a-f]{12}|none)-(none|perf)-cap([1-9][0-9]*)"
+                     rf"(?:{re.escape(SAMPLE_SUFFIX)}([A-Za-z0-9._-]*))?")
+_SAMPLE_DIGITS = re.compile(r"[1-9][0-9]*")
 _MACHINE = re.compile(r"[a-z0-9][a-z0-9-]*")
 CONFIG_KEYS = frozenset(("format", "bucket", "image_digest", "child_env", "build", "tree", "objects", "f_rows", "driver", "runs"))
-RUN_KEYS = frozenset(("run_id", "object", "object_entry", "kind", "profile", "declaration", "probe_run", "caps"))
+#: The keys of a run of config format 1, and of format 2 (:data:`CONFIG_FORMAT`), which adds ``sample``.
+RUN_KEYS_V1 = frozenset(("run_id", "object", "object_entry", "kind", "profile", "declaration", "probe_run", "caps"))
+RUN_KEYS = RUN_KEYS_V1 | {"sample"}
+RUN_KEYS_BY_CONFIG_FORMAT = {1: RUN_KEYS_V1, CONFIG_FORMAT: RUN_KEYS}
 _BUILD_KEYS = frozenset(("object", "sha256", "build_json_object", "build_json_sha256", "commit"))
 _PINNED_KEYS = frozenset(("object", "sha256"))
 F_ROW_KEYS = frozenset(
@@ -162,7 +180,12 @@ F_ROW_KEYS = frozenset(
 F_ROWS_SOURCE_KEYS = frozenset(
     ("answer", "checker", "host", "commit", "build_tarball_sha256", "tree_sha256", "objects_json_sha256", "driver_commit", "runs", "jobs")
 )
-RECORD_KEYS = frozenset(
+#: ``record.json``'s format 1 (every T2, T3 and T4 run until 2026-12-06), format 2, which adds ``node_cpu`` (the
+#: architect's ruling, dispatch://BET-2428/comment/d14334bd-abf8-4840-8592-59717c600ec8), and format 3, which adds
+#: ``sample`` (plan.md v23, "Independent samples and historical records"). The runner writes format 3;
+#: :func:`read_record` reads the three, formats 1 and 2 as sample 1, and no other.
+RECORD_FORMAT = 3
+RECORD_KEYS_V1 = frozenset(
     (
         "format",
         "run_id",
@@ -203,6 +226,17 @@ RECORD_KEYS = frozenset(
         "ended_at",
     )
 )
+RECORD_KEYS_V2 = RECORD_KEYS_V1 | {"node_cpu"}
+RECORD_KEYS = RECORD_KEYS_V2 | {"sample"}
+RECORD_KEYS_BY_FORMAT = {1: RECORD_KEYS_V1, 2: RECORD_KEYS_V2, RECORD_FORMAT: RECORD_KEYS}
+#: ``node_cpu``: the node's CPU model (the first ``model name`` of ``/proc/cpuinfo``), ``os.cpu_count()`` (the node's,
+#: as BET-1402's W5 probe measured: a container sees every CPU of its node) and ``MemTotal`` of ``/proc/meminfo`` in
+#: kB, each null where it did not read, with the reason under ``errors``.
+NODE_CPU_FIELDS = ("model", "cpus", "mem_total_kb")
+NODE_CPU_KEYS = frozenset((*NODE_CPU_FIELDS, "errors"))
+CPUINFO, MEMINFO = "/proc/cpuinfo", "/proc/meminfo"
+_MODEL_NAME = re.compile(r"model name\s*:(.*)")
+_MEM_TOTAL = re.compile(r"MemTotal:\s*([0-9]+) kB")
 
 
 class ConfigRefused(ValueError):
@@ -237,24 +271,95 @@ def driver_object(sha256: str, name: str) -> str:
 # --- the run id and the pure rules of 5.2 ------------------------------------------------------------------------
 
 
-def run_id(commit: str, object_name: str, kind: str, declaration: str | None, profile: str, time_cap: int) -> str:
+class RunIdentity(NamedTuple):
+    """A run id read by :func:`read_run_id`: the six fields of T3's run id, then the sample index (1 for a run id with
+    no ``-sample<N>`` suffix)."""
+
+    commit12: str
+    object: str
+    kind: str
+    declaration12: str
+    profile: str
+    cap: int
+    sample: int
+
+
+def sample_problem(value: object) -> str | None:
+    """Why ``value`` is not a sample index, or None: a sample is a whole number of 1 or more, never a bool, null,
+    text, fraction, NaN or infinity. :func:`run_id`, ``render_job.make_runs``, :func:`parse_config`,
+    :func:`record_doc` and :func:`read_record` all ask it."""
+    if _whole(value) and value >= 1:
+        return None
+    return f"sample {value!r} is not a whole number of 1 or more"
+
+
+def read_run_id(text: object) -> RunIdentity:
+    """The identity of a run id of :func:`run_id`'s form; ``ValueError`` names the cause: not a run directory's name
+    (another character, or more than :data:`SEGMENT_BYTES` bytes), not of the form, a suffix that is not
+    ``-sample<N>`` of a whole number without leading zeros, or ``-sample1``, which is not sample 1's spelling (sample 1
+    has no suffix)."""
+    if not isinstance(text, str):
+        raise ValueError(f"run id {text!r} is not text")
+    if not _matches(_SEGMENT, text):
+        raise ValueError(f"run id {text!r} ({len(text.encode('utf-8'))} bytes) is not a run directory's name of at most "
+                         f"{SEGMENT_BYTES} bytes")
+    match = _RUN_ID.fullmatch(text)
+    if match is None:
+        raise ValueError(f"run id {text!r} is not of run_id's form")
+    suffix = match.group(7)
+    if suffix is None:
+        sample = 1
+    elif not _SAMPLE_DIGITS.fullmatch(suffix):
+        raise ValueError(f"run id {text!r}: its suffix {SAMPLE_SUFFIX}{suffix} is not {SAMPLE_SUFFIX}<N> of a whole "
+                         "number N without leading zeros")
+    elif suffix == "1":
+        raise ValueError(f"run id {text!r}: sample 1's run id has no suffix, never {SAMPLE_SUFFIX}1")
+    else:
+        sample = int(suffix)
+    return RunIdentity(*match.groups()[:5], int(match.group(6)), sample)
+
+
+def parse_run_id(text: object) -> RunIdentity | None:
+    """:func:`read_run_id`'s identity, or None for a run id of another form."""
+    try:
+        return read_run_id(text)
+    except ValueError:
+        return None
+
+
+def run_id(commit: str, object_name: str, kind: str, declaration: str | None, profile: str, time_cap: int, *,
+           sample: int) -> str:
     """T3's run id: ``<first 12 hex of the build commit>-<object>-<kind>-<first 12 hex of the declaration's sha256, or
-    none>-<profile>-cap<time cap seconds>``."""
+    none>-<profile>-cap<time cap seconds>``, then ``-sample<N>`` for sample 2 and above. Sample 1 has no suffix: its
+    run id, and so its run directory, is the one every run had before the sample index. ``ValueError`` for a sample
+    of :func:`sample_problem` and for a run id that :func:`read_run_id` refuses (above all one of more than
+    :data:`SEGMENT_BYTES` bytes)."""
+    problem = sample_problem(sample)
+    if problem is not None:
+        raise ValueError(problem)
     decl = "none" if declaration is None else sha256_bytes(declaration.encode("utf-8"))[:12]
-    return f"{commit[:12]}-{object_name}-{kind}-{decl}-{profile}-cap{time_cap}"
+    text = f"{commit[:12]}-{object_name}-{kind}-{decl}-{profile}-cap{time_cap}"
+    if sample != 1:
+        text += f"{SAMPLE_SUFFIX}{sample}"
+    read_run_id(text)
+    return text
+
+
+def check_identity(run: object, sample: object) -> RunIdentity:
+    """A run id and the sample index given beside it (a config's run, a record), which must agree: ``ValueError``
+    names the sample (:func:`sample_problem`), the run id (:func:`read_run_id`), or their disagreement."""
+    problem = sample_problem(sample)
+    if problem is not None:
+        raise ValueError(problem)
+    identity = read_run_id(run)
+    if identity.sample != sample:
+        raise ValueError(f"sample {sample} disagrees with run id {run!r}, whose sample is {identity.sample}")
+    return identity
 
 
 def run_dir(run: str) -> str:
     """The run directory of a run id, with its final slash."""
     return f"{RUN_DIRS}{run}/"
-
-
-def parse_run_id(text: object) -> tuple | None:
-    """``(commit12, object, kind, declaration12 or "none", profile, cap)`` of a run id of :func:`run_id`'s form."""
-    match = _RUN_ID.fullmatch(text) if isinstance(text, str) else None
-    if match is None:
-        return None
-    return (*match.groups()[:5], int(match.group(6)))
 
 
 def standard_cap(kind: str) -> int:
@@ -284,13 +389,16 @@ def declaration_refusal(
 ) -> str | None:
     """5.2's declaration rows, the part that needs no probe read: ``declaration``, or None. A declaration run names a
     qualified name (two identifiers or more) and the probe run of the same object at the same build that names it (a
-    ``kind=object``, ``profile=none`` or ``perf`` run id of :func:`run_id`'s form); an object run names neither."""
+    ``kind=object``, ``profile=none`` or ``perf`` run id of :func:`run_id`'s form) of any sample: same build and
+    object are required, the same sample is not (plan.md v23: a declaration run of sample 2 or 3 names the
+    full-object probe of sample 1); an object run names neither."""
     if kind == OBJECT:
         return None if declaration is None and probe_run is None else "declaration"
     if not _matches(qualid, declaration) or "." not in declaration:
         return "declaration"
     parsed = parse_run_id(probe_run)
-    if parsed is None or parsed[:4] != (commit[:12], object_name, OBJECT, "none"):
+    if parsed is None or (parsed.commit12, parsed.object, parsed.kind, parsed.declaration12) != (
+            commit[:12], object_name, OBJECT, "none"):
         return "declaration"
     return None
 
@@ -322,10 +430,11 @@ class JobFacts(NamedTuple):
 
 
 def check_inputs(run: Mapping, facts: JobFacts, probe: Fetched | None) -> str | None:
-    """5.2's gate of one run: the refusal (``input_refused``), or None. ``probe`` is the probe read of a declaration
-    run (``data``: the declarations it names), None for an object run. The order, which decides the refusal reported
-    when several hold: the image; the driver (``runner.py`` reads every input below); ``objects.json``; the object;
-    the build; the tree; the kind; the profile; the declaration; the caps; the run id."""
+    """5.2's gate of one run of a config that :func:`parse_config` read (its ``sample`` agrees with its run id): the
+    refusal (``input_refused``), or None. ``probe`` is the probe read of a declaration run (``data``: the declarations
+    it names), None for an object run. The order, which decides the refusal reported when several hold: the image; the
+    driver (``runner.py`` reads every input below); ``objects.json``; the object; the build; the tree; the kind; the
+    profile; the declaration; the caps; the run id (:func:`run_id` of the run's inputs and its sample)."""
     if facts.image_digest != H1_IMAGE_DIGEST:
         return "image"
     if facts.driver is not None:
@@ -356,7 +465,11 @@ def check_inputs(run: Mapping, facts: JobFacts, probe: Fetched | None) -> str | 
     caps = run.get("caps")
     if caps_refusal(kind, caps, facts.planted, facts.f_rows.data.get(name)):
         return "caps"
-    if run["run_id"] != run_id(commit, name, kind, declaration, profile, caps["time_seconds"]):
+    try:
+        wanted = run_id(commit, name, kind, declaration, profile, caps["time_seconds"], sample=run["sample"])
+    except ValueError:
+        return "run id"
+    if run["run_id"] != wanted:
         return "run id"
     return None
 
@@ -417,8 +530,12 @@ def _pinned(value: object, what: str) -> dict:
 
 def parse_config(text: object) -> dict:
     """``BET2428_CONFIG``, every field of its form (``render_job.py`` writes it); :class:`ConfigRefused` names the
-    first that is not. A run carries ``run_id`` (a name a directory can take) and only keys of :data:`RUN_KEYS`;
-    the values of its other keys are 5.2's inputs, which :func:`check_inputs` reads and refuses one run at a time."""
+    first that is not. Its format is :data:`CONFIG_FORMAT`, or 1 (every Job before the sample index). A run carries
+    ``run_id`` (a name a directory can take, of :func:`run_id`'s form) and only keys of its format's
+    :data:`RUN_KEYS_BY_CONFIG_FORMAT`; a run of format 2 carries ``sample`` too, never defaulted, and the two must
+    agree (:func:`check_identity`). The result gives each run its ``sample``: format 2's own, 1 for format 1 (its raw
+    JSON holds none). The values of a run's other keys are 5.2's inputs, which :func:`check_inputs` reads and refuses
+    one run at a time."""
     if not isinstance(text, str) or not text.strip():
         raise ConfigRefused(f"{CONFIG_ENV} is absent")
     try:
@@ -427,8 +544,12 @@ def parse_config(text: object) -> dict:
         raise ConfigRefused(f"{CONFIG_ENV} is not JSON") from None
     if not isinstance(config, dict) or set(config) != CONFIG_KEYS:
         raise ConfigRefused(f"{CONFIG_ENV}'s keys are not {', '.join(sorted(CONFIG_KEYS))}")
-    if not _whole(config["format"]) or config["format"] != FORMAT or config["bucket"] != BUCKET:
-        raise ConfigRefused(f"{CONFIG_ENV} is not format {FORMAT} of bucket {BUCKET}")
+    form = config["format"]
+    if not _whole(form) or form not in RUN_KEYS_BY_CONFIG_FORMAT:
+        raise ConfigRefused(f"{CONFIG_ENV}'s format {form!r} is not "
+                            f"{' or '.join(map(str, sorted(RUN_KEYS_BY_CONFIG_FORMAT)))}")
+    if config["bucket"] != BUCKET:
+        raise ConfigRefused(f"{CONFIG_ENV}'s bucket is not {BUCKET}")
     child = config["child_env"]
     shaped = isinstance(child, dict) and set(child) == {"kind", "root", "switch"} and child["kind"] == "opam"
     if not shaped or not all(isinstance(child[key], str) and child[key] for key in ("root", "switch")):
@@ -452,14 +573,22 @@ def parse_config(text: object) -> dict:
     runs = config["runs"]
     if not isinstance(runs, list) or not runs:
         raise ConfigRefused("runs is no list of runs")
-    seen = set()
+    keys, seen, decoded = RUN_KEYS_BY_CONFIG_FORMAT[form], set(), []
     for index, run in enumerate(runs):
-        if not isinstance(run, dict) or not set(run) <= RUN_KEYS:
-            raise ConfigRefused(f"run {index} is not a mapping of {', '.join(sorted(RUN_KEYS))}")
-        if not _matches(_SEGMENT, run.get("run_id")) or run["run_id"] in seen:
-            raise ConfigRefused(f"run {index} has no run id that names one run directory")
+        if not isinstance(run, dict) or not set(run) <= keys:
+            raise ConfigRefused(f"run {index} is not a mapping of {', '.join(sorted(keys))}")
+        if form == CONFIG_FORMAT and "sample" not in run:
+            raise ConfigRefused(f"run {index} has no sample: each run of config format {CONFIG_FORMAT} gives its own")
+        sample = run["sample"] if form == CONFIG_FORMAT else 1
+        try:
+            check_identity(run.get("run_id"), sample)
+        except ValueError as error:
+            raise ConfigRefused(f"run {index}: {error}") from None
+        if run["run_id"] in seen:
+            raise ConfigRefused(f"run {index}: run id {run['run_id']!r} is another run's too: one run directory each")
         seen.add(run["run_id"])
-    return config
+        decoded.append(run if form == CONFIG_FORMAT else {**run, "sample": 1})
+    return {**config, "runs": decoded}
 
 
 def planted_mode(environ: Mapping[str, str]) -> str | None:
@@ -544,30 +673,130 @@ def probe_declarations(output: str) -> frozenset:
 # --- the run record ------------------------------------------------------------------------------------------------
 
 
+def read_node_cpu(read_text: Callable[[str], str] | None = None, cpu_count: Callable[[], int | None] = os.cpu_count) -> dict:
+    """``node_cpu`` of the node this pod runs on (:data:`NODE_CPU_FIELDS`): the first ``model name`` of
+    ``/proc/cpuinfo`` as the file spells it, ``os.cpu_count()``, and ``MemTotal`` of ``/proc/meminfo`` in kB. A value
+    that does not read is null, and ``errors`` names why (the file's ``OSError``, no such line, a line of another
+    form, ``os.cpu_count()`` answering None); it is never a default. ``read_text`` reads a file (``OSError`` when it
+    cannot)."""
+    if read_text is None:
+        def read_text(path: str) -> str:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                return handle.read()
+    values: dict = {field: None for field in NODE_CPU_FIELDS}
+    errors: dict = {}
+    try:
+        lines = read_text(CPUINFO).splitlines()
+        found = next((m for m in map(_MODEL_NAME.match, lines) if m is not None), None)
+        if found is None:
+            errors["model"] = f"{CPUINFO} has no 'model name' line"
+        elif not found.group(1).strip():
+            errors["model"] = f"{CPUINFO}'s first 'model name' line is empty"
+        else:
+            values["model"] = found.group(1).strip()
+    except OSError as error:
+        errors["model"] = f"{CPUINFO}: {type(error).__name__}: {error}"
+    try:
+        cpus = cpu_count()
+    except Exception as error:  # noqa: BLE001 - any failure of the call is this field's error, never a default
+        cpus, errors["cpus"] = None, f"os.cpu_count() raised {type(error).__name__}: {error}"
+    if "cpus" not in errors:
+        if _whole(cpus) and cpus > 0:
+            values["cpus"] = cpus
+        else:
+            errors["cpus"] = f"os.cpu_count() answered {cpus!r}"
+    try:
+        lines = read_text(MEMINFO).splitlines()
+        total = [line for line in lines if line.startswith("MemTotal:")]
+        match = _MEM_TOTAL.fullmatch(total[0].strip()) if len(total) == 1 else None
+        if not total:
+            errors["mem_total_kb"] = f"{MEMINFO} has no MemTotal line"
+        elif match is None or int(match.group(1)) <= 0:
+            errors["mem_total_kb"] = f"{MEMINFO}: MemTotal is not one line '<kB> kB' above 0: {total}"
+        else:
+            values["mem_total_kb"] = int(match.group(1))
+    except OSError as error:
+        errors["mem_total_kb"] = f"{MEMINFO}: {type(error).__name__}: {error}"
+    return {**values, "errors": errors}
+
+
+def node_cpu_problem(value: object) -> str | None:
+    """Why ``value`` is not a ``node_cpu`` of :func:`read_node_cpu`'s form, or None: the four keys; ``model`` a text,
+    ``cpus`` and ``mem_total_kb`` whole numbers above 0; and each field null exactly when ``errors`` names it, with a
+    text. The writer (:func:`record_doc`) and the reader (:func:`read_record`) both ask it."""
+    if not isinstance(value, dict) or set(value) != NODE_CPU_KEYS:
+        return f"node_cpu is not {{{', '.join(sorted(NODE_CPU_KEYS))}}}"
+    errors = value["errors"]
+    if not isinstance(errors, dict) or not set(errors) <= set(NODE_CPU_FIELDS):
+        return "node_cpu's errors is not a mapping of its fields"
+    if not all(isinstance(text, str) and text.strip() for text in errors.values()):
+        return "node_cpu's errors are not texts"
+    for field in NODE_CPU_FIELDS:
+        given = value[field]
+        if (given is None) != (field in errors):
+            return f"node_cpu's {field} is null without its error, or given with one"
+        if given is None:
+            continue
+        shaped = (isinstance(given, str) and bool(given.strip())) if field == "model" else (_whole(given) and given > 0)
+        if not shaped:
+            return f"node_cpu's {field} {given!r} is not of its form"
+    return None
+
+
 def record_doc(**fields) -> dict:
-    """A run's ``record.json``: every key of :data:`RECORD_KEYS` (``TypeError`` for a missing or extra one)."""
+    """A run's ``record.json``, format :data:`RECORD_FORMAT`: every key of :data:`RECORD_KEYS` (``TypeError`` for a
+    missing or extra one), its ``node_cpu`` of :func:`read_node_cpu`'s form and its ``sample`` that of its run id
+    (:func:`check_identity`) (``ValueError``)."""
     if set(fields) != RECORD_KEYS - {"format"}:
         raise TypeError(f"record fields {sorted(set(fields) ^ (RECORD_KEYS - {'format'}))} missing or extra")
-    return {"format": FORMAT, **fields}
+    problem = node_cpu_problem(fields["node_cpu"])
+    if problem is not None:
+        raise ValueError(problem)
+    check_identity(fields["run_id"], fields["sample"])
+    return {"format": RECORD_FORMAT, **fields}
 
 
 def _number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+    """Whether ``value`` is a finite number of 0 or more: an int or a float, not a bool, that a float holds as a finite
+    value. An int beyond the float range is not one (``math.isfinite`` raises for it)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:
+        return False
+    return finite and value >= 0
 
 
 def read_record(data: object) -> dict:
     """A run's ``record.json`` (:func:`record_doc`), the one reader of its form: ``ValueError`` names why it does not
-    read. A record holds ``input_refused`` or ``setup_failed`` (``rocq`` did not run) or neither (it ran)."""
+    read. It reads format 1 (no ``node_cpu``), format 2 (``node_cpu`` of :func:`node_cpu_problem`'s form) and format 3
+    (``node_cpu`` and ``sample``), each with exactly its keys, and no other format. Its run id is of :func:`run_id`'s
+    form and agrees with its sample (:func:`check_identity`): format 3's ``sample``, 1 for formats 1 and 2, which hold
+    none. The record it gives is decoded: the raw record with ``sample`` set to that index (the bytes are never
+    changed). A record holds ``input_refused`` or ``setup_failed`` (``rocq`` did not run) or neither (it ran). A record
+    of a run that ran holds wall and CPU seconds of :func:`_number`'s form, so an int beyond the float range there is a
+    ``ValueError`` too."""
     if not isinstance(data, bytes) or not data:
         raise ValueError("absent or empty")
     try:
         doc = json.loads(data)
     except ValueError:
         raise ValueError("not JSON") from None
-    if not isinstance(doc, dict) or set(doc) != RECORD_KEYS or doc["format"] != FORMAT:
-        raise ValueError("not a record of check_run's form")
+    if not isinstance(doc, dict) or not _whole(doc.get("format")) or doc["format"] not in RECORD_KEYS_BY_FORMAT:
+        raise ValueError(f"not a record of check_run's form: format {doc.get('format') if isinstance(doc, dict) else None!r} "
+                         f"is not {' or '.join(map(str, sorted(RECORD_KEYS_BY_FORMAT)))}")
+    want = RECORD_KEYS_BY_FORMAT[doc["format"]]
+    if set(doc) != want:
+        raise ValueError(f"not a record of check_run's form: its keys are not those of format {doc['format']}: missing "
+                         f"{sorted(want - set(doc))}, extra {sorted(set(doc) - want)}")
+    if doc["format"] >= 2 and node_cpu_problem(doc["node_cpu"]) is not None:
+        raise ValueError(node_cpu_problem(doc["node_cpu"]))
     if not all(isinstance(doc[key], str) and doc[key] for key in ("run_id", "pod", "started_at", "ended_at")):
         raise ValueError("no run id, pod or times")
+    sample = doc["sample"] if doc["format"] == RECORD_FORMAT else 1
+    check_identity(doc["run_id"], sample)
+    doc = {**doc, "sample": sample}
     refusals = [doc[key] for key in ("input_refused", "setup_failed") if doc[key] is not None]
     if not all(isinstance(value, str) and value for value in refusals) or len(refusals) > 1:
         raise ValueError("input_refused and setup_failed are not one text or none")
@@ -596,17 +825,21 @@ FINISHED, UNREADABLE, AGAIN = "finished", "unreadable", "again"
 
 # Not BET-1402's ``runner.finished``: it keeps a pod whose record does not read as finished, and 5.3 refuses such a
 # pod (``earlier pod unreadable``, exit 4) rather than counting it as the run's end.
-def earlier_state(records: Mapping[str, bytes | None]) -> tuple[str, str | None]:
-    """5.3's step 1 over the run directory's pods with ``done.json`` (each pod's ``record.json`` bytes, or None):
-    ``(finished, pod)`` when a pod's record shows that ``rocq`` ran (a finished run never runs again, whatever else the
-    directory holds); else ``(unreadable, pod)`` for the first pod whose record is absent or does not read; else
-    ``(again, None)``: each earlier pod refused its inputs or failed its setup, and the run starts in a new pod
-    directory."""
+def earlier_state(records: Mapping[str, bytes | None], run: str) -> tuple[str, str | None]:
+    """5.3's step 1 over the pods with ``done.json`` of the run directory of the run id ``run`` (each pod's
+    ``record.json`` bytes, or None): ``(finished, pod)`` when a pod's record of this run shows that ``rocq`` ran (a
+    finished run never runs again, whatever else the directory holds); else ``(unreadable, pod)`` for the first pod
+    whose record is absent, does not read, or is another run's (another run id, so another sample: it neither ends
+    nor reruns this one); else ``(again, None)``: each earlier pod refused its inputs or failed its setup, and the run
+    starts in a new pod directory."""
     unreadable = None
     for pod, data in sorted(records.items()):
         try:
             doc = read_record(data)
         except ValueError:
+            unreadable = unreadable or pod
+            continue
+        if doc["run_id"] != run:
             unreadable = unreadable or pod
             continue
         if rocq_ran(doc):
@@ -919,7 +1152,7 @@ class CheckJob:
 
     def __init__(self, config: dict, *, environ: Mapping[str, str], reporter, bucket, host, runner, driver_refused,
                  metadata, work: str = WORK, clock=_now, monotonic=time.monotonic, sleep=time.sleep,
-                 make_beater=None, planted: str | None, probe: bool):
+                 make_beater=None, planted: str | None, probe: bool, node_cpu: Callable[[], dict] = read_node_cpu):
         self.config, self.environ, self.reporter, self.bucket, self.host = config, environ, reporter, bucket, host
         self.runner, self.driver_refused, self.metadata, self.work = runner, driver_refused, metadata, work
         self.clock, self.monotonic, self.sleep = clock, monotonic, sleep
@@ -936,6 +1169,8 @@ class CheckJob:
         self._setup: tuple | None = None
         self._perf: tuple | None = None
         self._instance_type: str | None = None
+        self._read_node_cpu = node_cpu
+        self._node_cpu: dict | None = None
         self._log_file = None
         self._started_at: str | None = None
 
@@ -1038,7 +1273,9 @@ class CheckJob:
 
     def probe_names(self, run: Mapping) -> Fetched:
         """The declarations that the probe run of a declaration run names: its run directory's pods with ``done.json``
-        whose record shows that ``rocq`` ran on a probe build of the same object and build; ``absent`` with none."""
+        whose record is that probe run's (its run id, so its sample) and shows that ``rocq`` ran on a probe build of
+        the same object and build; ``absent`` with none. The probe may be of any sample (:func:`declaration_refusal`):
+        a declaration run of sample 2 or 3 reads the full-object probe of sample 1."""
         probe_run = run.get("probe_run")
         if parse_run_id(probe_run) is None:
             return Fetched("absent")
@@ -1047,8 +1284,8 @@ class CheckJob:
             names = self.bucket.list(prefix)
             for pod in done_pods(names, prefix):
                 doc = read_record(self.bucket.read(f"{prefix}{pod}/{RECORD}"))
-                same = (doc["object"], doc["kind"], doc["build_commit"], doc["probe"]) == (
-                    run.get("object"), OBJECT, self.config["build"]["commit"], True)
+                same = (doc["run_id"], doc["object"], doc["kind"], doc["build_commit"], doc["probe"]) == (
+                    probe_run, run.get("object"), OBJECT, self.config["build"]["commit"], True)
                 if not (rocq_ran(doc) and same):
                     continue
                 output = self.bucket.read(f"{prefix}{pod}/{OUTPUT}")
@@ -1116,6 +1353,12 @@ class CheckJob:
             self._instance_type = machine_type(self.metadata)
         return self._instance_type
 
+    def node_cpu(self) -> dict:
+        """``node_cpu`` (:func:`read_node_cpu`), read once a pod: every run of the Job runs on its node."""
+        if self._node_cpu is None:
+            self._node_cpu = self._read_node_cpu()
+        return self._node_cpu
+
     # --- one run --------------------------------------------------------------------------------------------------
 
     def _record(self, run: Mapping, **fields) -> dict:
@@ -1123,6 +1366,7 @@ class CheckJob:
         build = facts.build.data if facts is not None and facts.build.refusal is None else None
         base = dict(
             run_id=run["run_id"],
+            sample=run["sample"],
             pod=self.pod,
             job=self.reporter.pod.job,
             intent=self.reporter.pod.intent,
@@ -1144,6 +1388,7 @@ class CheckJob:
             caps=run.get("caps"),
             node=self.node,
             instance_type=self.instance_type(),
+            node_cpu=self.node_cpu(),
             check_file_sha256=None,
             argv=None,
             executable=None,
@@ -1213,9 +1458,9 @@ class CheckJob:
             except BucketError as error:
                 self.log(f"run {rid}: step 1 could not read {prefix}: {error}")
                 return Outcome("failed", f"step 1 could not read {prefix}: {error}")
-            state, pod = earlier_state(earlier)
+            state, pod = earlier_state(earlier, rid)
             if state == FINISHED:
-                self.log(f"run {rid}: pod {pod} finished it; nothing run")
+                self.log(f"run {rid} (sample {run['sample']}): pod {pod} finished it; nothing run")
                 return Outcome("skipped", pod)
             if state == UNREADABLE:
                 self.log(f"run {rid}: refused: earlier pod unreadable: {pod}; nothing run")

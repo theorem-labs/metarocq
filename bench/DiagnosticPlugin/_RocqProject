@@ -1,0 +1,7 @@
+-I src
+-R theories BET2428.Diagnostic
+
+src/META.rocq-bet2428-diagnostic
+src/g_bet2428_diagnostic.mlg
+src/bet2428_diagnostic_plugin.mlpack
+theories/Loader.v

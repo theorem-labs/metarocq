@@ -78,6 +78,22 @@ for `hand-record --never-created --create-output`.
 A record's `run_ids` are the JSON list in the Job's annotation `theorem.dev/bench-run-ids`, and null for a Job without
 it. A record's `node` and `instance_type` are null: no pod report carries them.
 
+A count of hours (a record's `hours`, and each pod entry's `hours`) is an int or a float, not a bool, 0 or more,
+that a float holds as a finite value. A JSON integer beyond the float range makes the record one of the wrong
+format: row 9 in a snapshot, and a refusal of `hand-record` when it reads that record as a prior record. A Job's
+deadline is a positive whole number of seconds, with no other bound. `_deadline_hours` converts it to hours, and
+refuses hours that no finite float holds, naming the pod, the hand record or the Job. A snapshot refuses such a record
+by row 10, and such a manager or proposed Job by row 14. The ledger converts a deadline only where a record counts
+it: a never-created hand record, or a record with no deadline pod, keeps its hours.
+
+`_sum_hours` adds counts of hours with `math.fsum` and refuses a sum that no finite float represents. Then `record-job`
+and `hand-record` write no record, `check_record` refuses by row 10, and `budget_snapshot` refuses by row 8. Row 8
+also refuses spent hours plus reservations plus the proposed deadline when that total is beyond the float range. So
+`manifests.may_submit` and `describe` never get or print an infinite total. `record-job` refuses a status count that
+gives a count of unseen pods larger than a list index takes (`sys.maxsize`), before it makes the pod list. That limit
+is the index range, not a memory limit. In `create`, a snapshot refusal of row 8, 9, 10 or 14 makes no Job, and the
+loop deletes the lock it took.
+
 Tests (fakes of the bucket, the metadata server and the manager in `conftest.py`; no test reaches gs:// or a cluster;
 fixtures and their sources in `fixtures/ledger/SOURCES.md`):
 
@@ -88,7 +104,7 @@ cd "$LEGION_WORKSPACE" && BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/g
 
 ## The builds-bet Jobs: `build/`
 
-Plan.md v20, T2 and 5.11. Three Jobs in namespace `builds-bet` on the MultiKueue manager, each rendered by
+Plan.md v20, T2 and 5.11. Four Jobs in namespace `builds-bet` on the MultiKueue manager, each rendered by
 `build/render_build.py` (host side, Python 3.13) and submitted through `ledger.py create`:
 
 | Job | `--` | Kind label | generateName | Script | Reads | Writes |
@@ -96,9 +112,12 @@ Plan.md v20, T2 and 5.11. Three Jobs in namespace `builds-bet` on the MultiKueue
 | build of one commit | (default) | `bet2428-bench-build` | `bet2428-bench-build-<12 hex>-` | `reports.sh` + `build.sh` | `in/bet/bet2428/build-inputs/` | `results/BET-2428/bench/build-outputs/<commit>/` |
 | guard-axiom read of a build | `--guard` | `bet2428-bench-guard` | `bet2428-bench-guard-<12 hex>-` | `reports.sh` + `guard.sh` | that build's folder | `results/BET-2428/bench/guard-axioms/<commit>/` |
 | TERM test of the pod reports | `--test-build-end` | `bet2428-bench-build` | `bet2428-bench-build-end-test-` | build.sh's GCS block + `test_build_end.sh` | | its own pod reports |
+| workbench of one commit (below, "The workbench") | `--workbench` | `bet2428-bench-build` | `bet2428-bench-workbench-<12 hex>-` | `reports.sh` + `workbench.sh` | `in/bet/bet2428/build-inputs/`, `in/bet/bet2428/workbench/<intent>/` | `results/BET-2428/bench/workbench/<intent>/` |
 
-`--with-test-suite` builds `all test-suite` into `build-outputs/<commit>-test-suite/` (and makes a guard read that
-build into `guard-axioms/<commit>-test-suite/`). Each Job has the shape of BET-1402's (`w4-builds/jobs/H1-F.yaml`,
+`--with-test-suite` makes the build k3's build of one tree (below, "k3's build") into
+`build-outputs/<commit>-test-suite/` (and makes a guard read that build into `guard-axioms/<commit>-test-suite/`);
+`--added-test <target>.vo` (repeated, only with `--with-test-suite`) gives it `ADDED_TESTS`. Each Job has the shape of
+BET-1402's (`w4-builds/jobs/H1-F.yaml`,
 `guard-F-H1-r2.yaml`; their JSON copies are in `build/fixtures/`, and `test_render_build.py` pins every field that
 differs): H1's image, the Spot compute class, 16 CPUs and 64 GiB for a build (2 and 16 GiB for a guard read, 1 and
 1 GiB for the test), `podReplacementPolicy: Failed`, `ttlSecondsAfterFinished` 86,400, `activeDeadlineSeconds` 14,400
@@ -116,7 +135,8 @@ with the variable unset or of another form is refused.
 
 ```sh
 python3 bench/build/render_build.py --commit <40 hex> --reports pre-drivers --session <omp session id> \
-  [--with-test-suite] [--guard | --test-build-end] [--planted no-end] [--stage] --out job.json
+  [--with-test-suite [--added-test <target>.vo]...] [--guard | --test-build-end | --workbench] [--planted no-end] \
+  [--stage] --out job.json
 ```
 
 It draws an intent id, stamps the manifest (`ledger.stamp_intent`), writes it as JSON to `--out` (never over a file:
@@ -125,18 +145,127 @@ submits. The source tarball of a commit is `git archive --format=tar.gz --prefix
 repository, run with no system, global or `GIT_*` git configuration and git's own gzip; for F it is BET-1402's staged
 tarball byte for byte (sha256 `7bf018a1…`), and its sha256 goes into the build's `INPUTS` beside BET-1402's other
 three inputs, staged already. `--stage` first writes, create-only, the tarball to
-`in/bet/bet2428/build-inputs/metarocq-<commit>.tar.gz` and `podreport.py` to `in/bet/bet2428/bench/<sha256>/podreport.py`
-(through `ledger.GcloudBucket`, so `BET2428_GT_E68F` must be set); an object there with other bytes is refused. A
-guard render reads the build's `build.json` (it must name the commit) and `metarocq.tar.gz.sha256` for `TARBALL_SHA`.
+`in/bet/bet2428/build-inputs/metarocq-<commit>.tar.gz`, and `podreport.py` plus the Job's helper modules to
+`in/bet/bet2428/bench/<sha256>/<name>` (through `ledger.GcloudBucket`, so `BET2428_GT_E68F` must be set).
+An object there with other bytes is refused. Jobs verify each helper's digest before executing it; an absent or corrupt
+helper stops before compilation, exit 2. A guard render resolves the completed build, then reads its unchanged
+`build.json` (it must name the commit) and `metarocq.tar.gz.sha256` for `TARBALL_SHA`.
+
+### Publication of build, guard and diagnostic-plugin outputs
+
+`publication.py` owns publication and resolution. Each pod uploads its artifacts, including the unchanged historical
+completion record (`build.json`, `pod-facts.txt` or `plugin.json`), below a fresh immutable
+`<output>/attempts/<random id>/` prefix. Only after all uploads succeed does it create `<output>/complete.json`.
+That reference names the commit, completion record, attempt and artifact list. It is never replaced. Readers resolve
+one complete attempt before reading any artifacts; explicit tarballs may name that resolved prefix directly.
+Historical outputs keep their direct layout and their exact bytes.
+
+| State or event | Publication and reader result |
+| --- | --- |
+| Failure after the first artifact; replacement produces different bytes | Leave the partial attempt untouched; publish a fresh attempt and read only its artifacts |
+| Failure immediately before the final reference | No finished output; a replacement can publish a fresh attempt |
+| No reference and no historical completion record | Not finished; artifacts alone do not count |
+| Incomplete, malformed or other-commit reference | Refuse with its cause; never fall back to historical artifacts |
+| Complete historical direct layout | When an expected commit is supplied, require the marker to name it; read the original prefix without rewriting any object |
+| Historical marker with a wrong or unreadable commit, expected commit supplied | Refuse with the commit identity cause; never skip work as already finished |
+| Partial historical direct layout without its completion record | Not finished; it cannot block a new immutable attempt |
+| Two attempts race to create the final reference | Resolve the complete winner; refuse an unreadable or conflicting winner |
+| Authentication, permission or service refusal | Preserve the service error; do not treat it as an absent object or a publication race |
+| Artifacts from several attempts are present | Read only the one prefix named by the final reference; never fill missing files from another attempt |
+
+Shared host operations belong to `host_ops.py`: `stage`, `write_out`, `git_archive`, `source_tarball`,
+`build_output`, `guard_output`, `podreport_object`, helper staging (`helper_input`, `helper_env`), and GCS composition
+(`gcs_block`, `compose_gcs`). `container_command(prelude, bootstrap)` keeps the strict cgroup prelude shared by the
+check and diagnostic renderers. No renderer imports another renderer.
+
+`publication.publish(store, prefix, marker, commit, files, *, attempt=None)` streams local files into an immutable
+attempt and returns the completed winner's prefix. `publication.resolve(store, prefix, marker, *, commit=None)`
+returns one completed prefix or `None`; a present malformed or incomplete reference raises `publication.Refused`.
+The store provides `read`, `exists`, `create` and `upload`; `GcsStore` uses build.sh's shared client in Jobs, while
+`host_ops.resolve_output` adapts the host bucket and checks the commit encoded by a bench output path.
+`publication.local_folder` resolves downloaded guard folders for `x4_record.compare_assumptions`, including k3's
+`assumptions` command. `render_build.built_tarball`, `render_job.read_build` and
+`capture_diagnostics.resolved_tarball` resolve before pinning any artifact paths. The raw `build.json` or `plugin.json`
+stays beside the selected tarball, so pod configs and historical records keep their accepted schemas.
+
 
 **`build.sh`** and **`guard.sh`** are BET-1402's `w4-builds/build.sh` and `guard.sh` with these changes: their input
 and output folders come from the Job (`IN`, `DEST`, and `BUILD` for the guard); BET-1402's done check, `main` and
-uploads run as the function `work`; with `WITH_TEST_SUITE=1` the build's compile line is
-`make -j"$JOBS" all test-suite TIMED=1` (rocq makefile prints each file's time, the test-suite's too, into
-`build.log`; it needs GNU time, else the build stops at exit 35), and the install loop keeps the seven directories;
-the build uploads `extracted-src.tar.gz`, a tar of `safechecker-plugin/src/` after the build, on success (required)
-and on failure. A build's `build.json` names checker `F` (BET-1402's `build_record.py` takes only its checkers), and
-its `commit` is the commit built.
+uploads run as the function `work`; with `WITH_TEST_SUITE=1` the compile step is k3's build (below; it needs GNU time
+for `TIMED=1`, else the build stops at exit 35), and the install loop keeps the seven directories; the build uploads
+`extracted-src.tar.gz`, a tar of `safechecker-plugin/src/` after the build, on success (required) and on failure. A
+build's `build.json` names checker `F` (BET-1402's `build_record.py` takes only its checkers), and its `commit` is the
+commit built.
+
+**Probe-only schedule captures** (plan.md v25, G1; `PROBE.md`): add `--schedule-capture` to a build render.
+It refuses guard, workbench, report-TERM-test and planted modes. The renderer adds `SCHEDULE_CAPTURE=1` only for
+this mode and uses a separate destination, `<commit>[-test-suite]-schedule-capture/`; ordinary builds and the
+frozen format-2 F tarball are unchanged. After plugin install, build.sh runs
+`BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture`, with those variables on this command
+only. Missing target, harness link failure or a failed capture gives deterministic exit 38. The plugin reads
+`BET2428_PROBE_ALL` in any process that loads it; only the commands that run `capture` and `capture-gc` set it.
+
+The harness calls actual extracted `convert` on schedule_rows' synthetic inputs, for S1–S7 and Conv/Cumul, and
+checks the saved ordinary/nested-fuel diagnostic and full-machine rescue. It uses real phase/declaration hooks,
+compares verdict output with the probe off, and first captures a tiny synthetic SafeCheck. Raw output, exits,
+the commands as executed, and hashes are included as `schedule-probe/` files in the selected immutable build
+attempt. A failed tiny run stops the target before the S rows and keeps its exit, stdout, stderr,
+`source-sha256.txt` and `raw-sha256.txt`. The files upload before that attempt's `build.json` and the final
+`complete.json` reference. A capture or publication failure retains partial raw files under
+`<output>/failed/<pod>/schedule-probe/`, without publishing a success marker. A failed upload of the attempt, or of
+the retained `schedule-probe/` files, ends the pod with exit 4, which is retryable: with `backoffLimit` 3, the Job
+can start up to three more pods, each a cold build, within its deadline. Shared `host_ops` build-path resolution
+recognizes both capture suffixes and checks their encoded commit, including legacy direct layouts. No compiler runs
+in the issue pod. The implementer runs H1 capture and preserves its raw files and provenance privately before any
+format-3 parser/valid-fixture work; no successful traces are fabricated.
+
+The S-row processes end before the writer's first 30-s `gc` line, so their captures hold no `gc` line. A separate
+target, `BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-gc GC_CAPTURE_DIR=<dir>`, run by
+an explicit command in the H1 Job (build.sh does not run it), captures actual writer `gc` lines inside an open
+short-machine, oracle and full-machine attempt. Its modes `gc-short`, `gc-oracle` and `gc-full` reuse S3's and S4's
+typed inputs, add only idle waits and runtime GC calls, and are labelled GC-only: no benchmark figure comes from
+them. Each runs to its end (exit 0) and under a cap inside its target attempt (exit 124); `PROBE.md`, "GC capture",
+gives the modes, the expected lines and the caps.
+
+**k3's build** (Verification document v4, k3; plan.md v25, T6; the architect's target set,
+dispatch://BET-2428/comment/38c670de-5bfb-492d-ac43-d1fc05db8500), build.sh's `k3_build`, after `configure.sh local`,
+in a subshell whose `OCAMLPATH` is this tree's `template-rocq/`, `safechecker-plugin/src` and `erasure-plugin/src`,
+then the inherited toolchain `OCAMLPATH` (set from that value alone; unset gives an empty last entry, as the root
+Makefile's own form). Each command runs through `k3_run`: its whole output goes to `k3/<name>.log`, whose first line
+is `OCAMLPATH=<value>`, and its exit to `k3/commands.tsv` and to `build.log` (`k3 <name> exit <rc>`):
+
+1. `required`: `make -j$JOBS utils common template-rocq pcuic safechecker template-pcuic safechecker-plugin quotation
+   TIMED=1`; a nonzero exit ends the build at exit 36 (nothing more runs, no inventory);
+2. keep-going, none of them failing the build: `erasure` (`make -k -j$JOBS -C erasure TIMED=1`), `erasure-plugin`
+   (the same `-C erasure-plugin`), `test-suite-makefile` (`make -C test-suite Makefile.rocq`), `test-suite`
+   (`make -k -j$JOBS -C test-suite -f Makefile.rocq TIMED=1`), then `check-1` ... `check-9`, `K3_CHECKS`, each alone
+   in `test-suite/`: `bugs`' eight shell checks and `all`'s `make -C plugin-demo`, as F's `test-suite/Makefile` lists
+   them (`test_render_build.py` holds the list equal to F's Makefile), then `added-1`, ... (`make -C test-suite -f
+   Makefile.rocq TIMED=1 <target>`, each target of `ADDED_TESTS`);
+3. `k3-inventory.json` by `k3_inventory.py`, staged unchanged as `/scratch/k3-inventory.py` (standard library);
+   a helper that refuses (an unreadable log or project file, ...) ends the build at exit 37.
+
+The install, pack, cmxs, smoke and record steps then run as in the plain build, with the inherited `OCAMLPATH`. The
+build uploads `k3-inventory.json` and every file of `k3/` beside `build.json` (before it), and on failure what it has
+below `failed/<pod>/`. `ADDED_TESTS` is checked before any work, by the helper's `targets_refusal` (the renderer and
+`k3.py` import `k3_inventory.targets_refusal` directly): each word a `.vo` target below `test-suite/` (segments of
+letters, digits, `_` and `-`), none twice; unset with the test-suite, or set without it, exits 2. Exits 36 and 37 are
+in `BUILD_DETERMINISTIC_EXITS`. A second build of the same commit resolves a completed output and does nothing,
+whatever its `ADDED_TESTS`: `k3.py compare` then refuses a head build whose `ADDED_TESTS` are not `--added`.
+
+The inventory (format 1; the helper's `inventory_problem` is the one check of its form, for the writer and for
+`k3.py`): the commit; `ocamlpath` and `ocamlpath_inherited` (null: unset); each command's text and exit; for each
+`.v` file that `erasure/_RocqProject.in`, `erasure-plugin/_RocqProject.in` and `_PluginProject.in`, and
+`test-suite/_RocqProject.in` list, `compiled` (its `.vo` exists: the tree is fresh), `failed` (its project's log, or
+an added target's for the test-suite, holds a Rocq error located in it: `File "./<path>", line ...` then `Error:`;
+the message is kept) or `blocked` (neither); for each added target, `compiled`, `failed`, `blocked` or `missing` (no
+`.v` source); `makefile_checks`, the tree's own `test-suite/Makefile` checks, or `{refused: <why>}`; and
+`tool_errors` (at most 50 of `tool_errors_total`): an exit 126 or 127, a shell's or make's "not found" / "No such
+file or directory", `Findlib error`, `ocamlfind: Package ... not found`, a missing logical path or library, `Dynlink
+error`, inconsistent assumptions, coqdep's library "not found in the loadpath", make's "No rule to make target" for
+anything but a `.vo` whose source exists (that one is a dependency block) or an added target itself (its state says
+it), and a `.vo` recipe of a keep-going build or an added target that failed with no Rocq error located in its file.
+A make line's path is read against the directory its make level entered, or the nearest level above that entered one.
 
 **`reports.sh`** (definitions only) writes the pod's reports through `podreport.py`'s command line. `reports_begin`,
 before any work: `podreport.py` downloaded and its sha256 checked, `start` (a pod that cannot write `start.json`
@@ -164,6 +293,154 @@ cd "$LEGION_WORKSPACE" && BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/g
   uv run --with pytest --no-project pytest -p no:cacheprovider bench/build/test_render_build.py -q
 ```
 
+## Check k3: `k3.py`
+
+Verification document v4, k3 (and so T6 and k8's build comparison), host side, Python 3.13; the module docstring is
+the contract. One owner function per rule, each with its table in `test_k3.py`:
+
+```sh
+python3 bench/k3.py compare --base <BASE k3-inventory.json> --base-commit <40 hex> \
+  --head <head k3-inventory.json> --head-commit <40 hex> [--added <target>.vo ...]
+python3 bench/k3.py negative-control --base <inventory> --base-commit <hex> --head <inventory> --head-commit <hex>
+python3 bench/k3.py audit --base <40 hex> --head <40 hex> --repo <jj repository>
+python3 bench/k3.py assumptions --base <BASE guard.sh output folder> --head <head guard.sh output folder>
+```
+
+Exit 0: passed; 1: refused or failed (`refused: <reason>` when no verdict can be made); 2: a usage error.
+
+- `compare_builds(base, head, added, *, base_commit, head_commit)`: no comparison (`refused:`), in this order, for a
+  claimed commit not 40 hex or an `--added` target of another form; an inventory absent, empty, unreadable or of
+  another form; one of another commit than claimed; the eight targets not exiting 0 at BASE or HEAD; a tool,
+  configuration or missing-package error line at either tree; BASE's `makefile_checks` other than the checks it ran,
+  or a head that ran other checks. Then each refusal names its item: a file compiled at BASE that is missing, failed
+  or blocked at HEAD; a check passing at BASE that does not at HEAD; a check of HEAD's `test-suite/Makefile` that was
+  not run, or that Makefile not read; an `--added` target the head build did not attempt, or attempted and not
+  compiled; a target the head build attempted that `--added` does not name; a `test-suite/` file new at HEAD that is
+  not compiled. BASE's own failed and blocked files and failing checks are printed with their state at HEAD, and
+  refuse nothing.
+- `negative_control(base, head, *, base_commit, head_commit)`: k3's negative control. Copy 1 removes the first file
+  (projects in order, paths sorted) compiled at BASE and HEAD from HEAD's inventory; copy 2 makes the first check
+  passing at both exit 1 at HEAD. Each copy, written by the helper's serializer, goes through `compare_builds` with
+  the head build's own `ADDED_TESTS`; the control passes when each adds to the real comparison exactly the refusal
+  naming its item, and BASE's and HEAD's keep-going exits (erasure, erasure-plugin, test-suite) are not all 0 in
+  each copy. The inventories are read, never written.
+- `audit_source(diff_text, head_tree)`: k3's source audit. `x4_record.diff_rules` gives the added `Admitted`,
+  `admit`, `Axiom(s)`, `Parameter(s)` and `Conjecture(s)` lines and every changed line of `quoter.ml` (each a
+  refusal) and the added extraction directives (printed for the record's trusted-code list, 5.7 rows 18 and 19).
+  `x4_record.head_changes` gives each changed file's changed lines at the head; `read_proofs` reads each changed `.v`
+  file whole at the head: its sentences (Rocq's lexer: a `.` and a blank, out of nested comments and strings), and
+  each declaration with its span and closing: `Lemma`, `Theorem` and the other theorem keywords, `Goal`,
+  `Definition`, `Fixpoint`, `CoFixpoint`, `Let`, `Instance`, `Function`, `Coercion` (a proof unless a `:=` out of
+  brackets and of `let`s gives a body; `Function ... {measure}` and `Equations?` are proofs), Program definitions,
+  `Equations`, `Derive ... for`, `MetaRocq Run` (their obligations follow: `Next Obligation`, `Obligation <n>`, `Final
+  Obligation`, `Admit Obligations`), past attributes, `Local`/`Global`/`Program`/... and `Time`/`Timeout`/`Redirect`;
+  `Fail` and `Succeed` change nothing. A proof is touched when its span holds an added line or a removal right
+  after one of its lines; the obligations of a touched declaration are touched too. Each touched one is printed with
+  its closing; anything but `Qed`, `Defined`, `Proof <term>` or a body (`:=`) is refused: `Admitted`, `Abort`, `Save`,
+  an obligation or proof left open (a declaration begins first, or the file ends), `Admit Obligations`, also when the
+  closing line is unchanged. A closer or `Proof` with no proof open, or an obligation of no declaration, refuses its
+  file as not read. Over F's 838 `.v` files the reader reads all but `erasure/theories/EGlobalFragment.v` (an
+  `Abort.Lemma` with no blank, in no project), and finds no unclosed proof in utils, common, template-rocq,
+  template-pcuic, safechecker or safechecker-plugin (`test_read_proofs_over_every_v_file_of_f`).
+- `audit` reads `jj --ignore-working-copy diff --git --from BASE --to HEAD` and each changed `.v` file with `jj file
+  list` (empty: no such file) then `jj file show`, each call bounded by 120 s.
+- `assumptions` prints `x4_record.compare_assumptions` over two `guard.sh` folders (5.8): F's read against U's gives
+  the five names only U's has and `PrimInt63.leb`, only F's.
+
+Tests (inventories written by build.sh's real `k3_build` and its helper over trees of F's files, with make and the
+check scripts as bash fakes; F's real erasure errors from workbench `da8f74685bed`'s `base/log.txt`; diffs made by git
+of F's files in a scratch repository, and one real jj repository for the command line):
+
+```sh
+cd "$LEGION_WORKSPACE" && BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/gt-e68f \
+  uv run --with pytest --no-project pytest -p no:cacheprovider bench/test_k3.py -q
+```
+
+## The workbench: `build/workbench.sh`, `workbench.py`
+
+Plan.md v23, G1: development tooling for T5 and T6. The issue pod runs no Rocq, and a build Job takes about 35 minutes
+a try, so one builds-bet Job builds a tree once and then compiles, one at a time, the file sets a proof worker sends
+it, and returns each log. `render_build.py --workbench` renders it: the build Job's shape (H1's image, 16 CPUs and
+64 GiB, the kind `bet2428-bench-build`, `theorem.dev/cpu-qos: guaranteed` on the pod) with the generateName
+`bet2428-bench-workbench-<12 hex>-`, `activeDeadlineSeconds` 21,600, the pool's on-demand compute class `default`
+(it cannot resume and runs past 4 hours, the case that class's use rule names; a Spot reclaim ended workbench
+`243e4d926a35` after 18 minutes), `backoffLimit` 0 and the disruption rule alone;
+the build's variables without `PATCH`, `WITH_TEST_SUITE` and `DEST`, and `WB_IN`
+(`gs://theorem-build-io/in/bet/bet2428/workbench`), `WB_OUT` (`gs://theorem-build-io/results/BET-2428/bench/workbench`),
+`WB_SECONDS` 20,700 (the loop's own stop, 900 s before the deadline) and `WB_POLL` 15. Its script is `reports.sh`, then
+`workbench.sh` with its marker line replaced by build.sh's GCS client block (`host_ops.compose_gcs`; a marker other
+than once, as a line of its own, is refused). It refuses `--with-test-suite` and `--planted`; `--stage`
+stages the source tarball, `podreport.py` and `workbench_sync.py`.
+
+```sh
+export PATH="$TMPDIR/gke/bin:$PATH"   # kubectl's gke-gcloud-auth-plugin, for wait
+python3 bench/build/render_build.py --workbench --commit <40 hex> --reports pre-drivers --session <omp session id> \
+  --stage --out wb.json                # then the ledger.py create line it prints
+python3 bench/workbench.py send --intent <id> --repo <jj workspace root> --base <the same commit> \
+  --cmd 'make -C test-suite -f Makefile.rocq eta_cbn_schedule.vo' [--output <path>]...
+python3 bench/workbench.py wait --intent <id> --n <n> [--timeout 10800] [--log-out <file>]
+python3 bench/workbench.py stop --intent <id>
+```
+
+**`workbench.sh`** (in the Job only): build.sh's phases start, inputs, env, deps-check, extlib, equations and configure,
+with their commands and exit codes (the tree is copied to `/scratch/pristine` before configure); then
+`make -j"$JOBS" $TARGETS TIMED=1` (build.sh's seven TARGETS; at F the root `all` fails in `erasure/`), uploaded as `base/log.txt` and `base/exit.json` (`{exit, seconds, commit}`), and the line
+`workbench base exit <rc> seconds <s>` (a failed base build ends the work, exit 33). Then the loop over
+n = 1, 2, ...: the object `stop` ends it (`workbench stop`, exit 0); past `WB_SECONDS` it ends (`workbench out of time`,
+exit 0, and a request found then is not started); request `<n>.tar.gz` is processed, then n + 1; else
+`workbench idle <UTC time>` at most once a minute and a poll every `WB_POLL` s. Three polls in a row with a failed
+bucket read (an existence check or a request's download) end the work, exit 70; a failed upload, exit 4; a failed step
+on the pod's disk, exit 5. A request tarball holds `cmd` (bash text, required), `files/<path>` (the whole content of
+each file that differs from the base commit), `deleted` and `outputs` (optional, one repository path a line). It is
+extracted to `/scratch/wb/<n>/`, synced (below), and its `cmd` runs in the tree under `timeout <L>`, L = 10,800 s, or
+the seconds left before `WB_SECONDS` when fewer. Then, each create-only: `<n>/log.txt` (the sync's and the command's
+output), `<n>/outputs.tar.gz` when the request lists outputs and its command ran (each listed path there, a directory
+with its tree, and a member `missing` naming the others), and `<n>/exit.json` last
+(`{n, exit, seconds, tarball_sha256, cmd}`); then the line `workbench <n> exit <rc> seconds <s>`. `exit` is the
+command's (124: its time ran out) or, when it did not run, tar's or the sync's (1: refused, the reason in the log).
+
+The sync (`workbench_sync.py`, imported directly by the host and staged as `/scratch/wb-helper.py`): for each path of the previous request,
+or given or deleted by this one, the tree gets the request's file, else nothing when the request deletes it, else the
+pristine tree's file, else nothing. A file is written only where its bytes differ, so an unchanged file keeps its mtime
+and make rebuilds only what changed; a file created takes the mode of the file it copies; each written or removed path
+is printed; `/scratch/wb/state.json` keeps the request's paths for the next one. It refuses (exit 1, writing nothing) a
+path that is empty, absolute, holds a `..`, `.` or empty segment or is below `.git/`, a path both given and deleted, an
+outputs line `missing`, a member other than the four, a `cmd` absent or empty, a list that is empty, not UTF-8 or
+without its last newline, a symbolic link or other non-regular file on the way, and a file to write whose parent is a
+file in the tree.
+
+**`workbench.py`** (host side, standard library; `jj`, `gcloud` and `kubectl` as subprocesses, each with a timeout).
+`send` takes the paths of `jj -R <repo> diff --from <base> --name-only` (run in the workspace root), but those below
+`bench/` and below any `__pycache__`: a regular file on disk goes to `files/`, an absent path to `deleted`, and
+`jj diff --summary` of the same snapshot must agree line by line (`M`, `A`, `C` on disk, `D` absent). It refuses a
+rename (`--name-only` lists only its new path, so the old one would stay in the tree), a symbolic link or directory, a
+path or `--output` that the helper's own `path_refusal` refuses, an empty `--cmd`, a `--base` that is not 40 hex and an
+intent of another form. n is one more than the largest `<n>.tar.gz` of the intent's folder (1 when there is none); a
+listing that fails, holds `stop` or another name, or lacks a number below its largest is refused. The tarball is built
+below `$TMPDIR` and uploaded with `gcloud storage cp --if-generation-match=0`: an object there already is refused as a
+race with another send. `wait` finds the one pod of the intent in builds-bet of the worker (`$TMPDIR/central-kubeconfig`,
+context `gke_theorem-agent-infra_us-central1_theorem-us-central1`), reads its log with
+`timeout --foreground <s> kubectl logs -f --tail=-1 <pod>` up to the line `workbench <n> exit <rc> seconds <s>`, closes
+the pipe (no signal: kubectl ends at its next write, the workbench prints a line at least once a minute and a poll),
+reads `<n>/exit.json` (which must agree with the line) and `<n>/log.txt` with `gcloud storage cat`, writes the log to
+`$TMPDIR/bet2428-impl/wb-logs/<id>-<n>.log` (never over a file), prints its last 150 lines, and exits with the
+request's exit code. A read that ends with exit 0 before the line is no refusal: kubectl ended so while the pod still
+ran for request 23 of workbench 25932694c07f. `wait` prints a line, pauses `PAUSE_SECONDS` (10 s) or half the time
+left of `--timeout` if that is less, and reads the log again from its first line for all the time left (one timeout
+for all the reads; less than a second left is still a read). It reads again so until it finds the line or `--timeout`
+ends. Not one pod of the intent, a read that ends with another exit (124: the timeout passed), or the end of
+`--timeout` (at or after it) without the line, is a refusal (exit 1) that still prints `exit.json` as read once; it
+does not stop the workbench. `stop` writes `stop` create-only.
+
+Tests (the staged module run with `python3` on temporary trees; the requests made by send's
+writer and extracted by tar; workbench.sh's `request` and `loop` run in bash over a local folder as the bucket; fakes of
+jj, gcloud and kubectl in the shapes they print, and `fixtures/nodes/pods-builds-bet.json`):
+
+```sh
+cd "$LEGION_WORKSPACE" && BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/gt-e68f \
+  uv run --with pytest --no-project pytest -p no:cacheprovider bench/test_workbench.py -q
+```
+
 ## The check Jobs: `render_job.py`, `check_run.py`, `make_f_rows.py`
 
 Plan.md v20, T3, 5.2, 5.3, 5.12, C3 and Section 11. One Job in namespace `grade` of the MultiKueue manager runs one or
@@ -173,7 +450,7 @@ the 45 objects F accepts go in Jobs of 15, each of the 15 slow objects and each 
 
 ```sh
 python3 bench/render_job.py --object <object> [--object <object> ...] --kind object|declaration --profile none|perf \
-  [--declaration <qualified name> [--probe-run <run id>]] \
+  [--declaration <qualified name> [--probe-run <run id>]] [--sample N] \
   --build-tarball <object .../metarocq.tar.gz> --build-sha256 <sha256> [--probe] [--rerun] [--instance-type] \
   [--planted-deadline S | --planted-cap S | --planted-no-end] --reports pre-drivers|post-cutover \
   --session <omp session id> [--stage] --out job.json
@@ -184,12 +461,31 @@ python3 bench/render_job.py --object <object> [--object <object> ...] --kind obj
 (`f_rows.json` of the private fixture store, below), and `answers/r188/objects.json`, `compile.json`, `runner.py`,
 `setup_gate.py` and the strict cgroup prelude of BET-1402 at `e68f6769c57e` (`git show` in `BET2428_GT_E68F`). It
 checks each run with the pod's own rules
-(`check_run.declaration_refusal`, `caps_refusal`, `parse_config`), draws an intent id, and writes the Job as JSON to
+(`check_run.sample_problem`, `run_id`, `declaration_refusal`, `caps_refusal`, `parse_config`), draws an intent id, and
+writes the Job as JSON to
 `--out` (never over a file), stamped by `ledger.stamp_intent`; it prints the manifest's sha256 and the
-`ledger.py create` command, and never submits. `--stage` first writes, create-only (`render_build.stage`: an object
+`ledger.py create` command, and never submits. `--stage` first writes, create-only (`host_ops.stage`: an object
 there with other bytes is refused), `check_run.py`, `podreport.py`, the store's `f_rows.json`, BET-1402's `runner.py` and
 `setup_gate.py` and `objects.json` to `gs://theorem-build-io/in/bet/bet2428/driver/<sha256>/<name>`, and prints each
 sha256. `in/` objects expire after 14 days: stage again before a later Job.
+
+**Independent samples** (plan.md v23, "Independent samples and historical records";
+dispatch://BET-2428/comment/1192695f-dc70-414b-abeb-9f7c4d2b71d3): `--sample N` (default 1) gives every run of the Job
+its sample index, a whole number of 1 or more (any other text, `0`, `-1`, `1.5`, `nan`, `+2` or `02` included, is
+refused, naming `--sample`, before anything is written). An independent sample is its own run: its own run id, run
+directory and record. Sample 1's run id has no suffix: it is the run id, and the directory, that every run had before
+the sample index, and a run id with no suffix means sample 1. Sample 2 and above end in `-sample<N>`; `-sample1`, a
+suffix with a leading zero and any other suffix are refused. A retry of a sample renders the same `--sample`, so it
+lands in the same directory and step 1 skips it once finished; a new Job, pod or session alone makes no new sample.
+The full-object probe a declaration run names by default is sample 1's, whatever the declaration's own sample. The
+config carries `sample` in each run (config format 2, `check_run.CONFIG_FORMAT`), and the run ids in the annotation
+`theorem.dev/bench-run-ids` carry the suffix, which `ledger.py` keeps as opaque text. Tests: rows I1 to I15 are the
+cases of `test_check_run.py::test_sample_identity_table` (I9 to I13 through `CheckJob.run_one`, counting the fake
+host's runs of `rocq`; I14 and I15 also of `::test_sample_probe_admission`, over a probe that check_run wrote), rows
+I1 to I8 through the renderer those of `test_render_job.py::test_sample_manifest_table`; the readers are held by
+`test_probe_read.py::test_sample_profile_rows`, `test_x4_record.py::test_schedule_record_evidence` (its sample part)
+and `test_check_run.py::test_sample_fixture_inventory`, which pins the historical fixtures byte for byte. No run of
+sample 2 or above has run yet: the sampled inputs of these tests are the renderer's and the record writer's own output.
 
 The Job has the shape of BET-1402's check Jobs (`submit.render`). `test_render_job.py::DIFFERS_FROM_BET1402` lists
 every field that differs from the Job `submit.render` makes for F's run of the same object: the name
@@ -228,7 +524,9 @@ rerun (`--rerun`), each alone in its Job. A planted deadline (`--planted-deadlin
 `theorem.dev/planted: deadline`. The planted modes `deadline`, `cap` (`--planted-cap S`, a test cap of 1 to 19,779 s
 for object runs) and `no-end` (the pod writes no `end.json`) each carry their label; `check_planted` refuses a mode
 without its label, the label without its mode, an unknown value, or a value by any route but the label's downward API,
-and argparse refuses two modes at once.
+and argparse refuses two modes at once. D3 refuses the render for an object that F accepts with no F row, or with an F
+wall that is not a positive int or float that a float holds as a finite value. A JSON integer beyond the float range
+is such a wall.
 
 **The bootstrap** (`render_job.BOOTSTRAP`, run after the cgroup prelude in the image's `python3 -I`) downloads the four
 driver files of `BET2428_CONFIG` with the metadata server's token into `/tmp/bet2428-driver/`, three tries each:
@@ -237,26 +535,43 @@ them; no `end.json`, so the ledger charges the pod by P5); BET-1402's two files 
 in `fetched.json`, for `check_run.py`'s driver row. Then `python3 -I check_run.py`.
 
 **`check_run.py`** (pod side, standard library, Python 3.12; its module docstring is the contract). Its inputs are
-`BET2428_CONFIG` (`parse_config`; another form exits 2 after `start.json`, with `end.json` naming `config`),
-`BET2428_PLANTED`, `BET2428_PROBE`, `NODE_NAME` and `podreport`'s. Per run, 5.3's steps: earlier pods (step 1); the
+`BET2428_CONFIG` (`parse_config`; another form exits 2 after `start.json`, with `end.json` naming `config`: config
+format 2 gives each run its `sample`, never defaulted, which must be its run id's; format 1, every Job before the
+sample index, gives none and its runs read as sample 1), `BET2428_PLANTED`, `BET2428_PROBE`, `NODE_NAME` and
+`podreport`'s. Per run, 5.3's steps: earlier pods (step 1, over this run id's directory only: a record there of
+another run id, so of another sample, refuses the run as `earlier pod unreadable`); the
 gate `check_inputs` (5.2), whose refusals `record.json` keeps as `input_refused`: `image`, `driver: <file>: absent |
 empty | sha256 | download | import`, `objects: absent | empty | sha256 | download`, `object`, `build: absent | empty |
 sha256 | download`, `build: build.json: absent | empty | sha256 | download | commit`, `tree: absent | empty | sha256 |
 download`, `kind`, `profile`, `declaration`, `caps`, `caps: f_rows.json: absent | empty | sha256 | download |
 unreadable`, `run id`; then `setup_failed` for `child environment`, `rocq`, `build extraction`, `tree extraction`,
 `cgroup: ...` (step 3) and `stack: ...` (step 4); then `rocq`. The run id is
-`<12 hex of the build commit>-<object>-<kind>-<12 hex of the declaration's sha256, or none>-<profile>-cap<time cap>`
+`<12 hex of the build commit>-<object>-<kind>-<12 hex of the declaration's sha256, or none>-<profile>-cap<time cap>`,
+then `-sample<N>` for sample 2 and above (none for sample 1; `run_id`, read by `read_run_id`, at most 200 bytes),
 and the run directory `gs://theorem-build-io/results/BET-2428/bench/run-dirs/<run id>/<pod>/`, which receives, each
 object create-only, the check file `bet1402_check.v`, `output.txt`, `pod.log`, `samples.jsonl` (with
 `samples-<n>.jsonl` every 15 minutes during the run), `perf.data` and `perf-report.txt` for a perf run, `record.json`,
-then `done.json`. `record.json` (`read_record` is its reader) holds every key of `check_run.RECORD_KEYS`: the run id,
-pod, Job, intent, object, kind, declaration and its probe run, profile and `perf` (`{probe, used, report}`), `probe`,
-`planted`, the build commit, the sha256 of the build, tree, `objects.json`, `f_rows.json` and the driver files, the
-image digest, caps, node, instance type (the metadata server's `instance/machine-type`, or `not served`), the check
-file's sha256, `argv` and the executable, `input_refused`, `setup_failed`, exit status, `time_cap`, `oom_killed`, wall
-and CPU seconds, `memory_peak_bytes`, the raw facts, and the times. A kind=declaration run passes only for a
-declaration that a finished probe run of the same object at the same build names in a `decl-start` probe line
-(`BET2428-PROBE {"ev": "decl-start", "name": ...}`).
+then `done.json` (`{format: 1, run_id, pod}`: its run id names the sample). `record.json` (`read_record` is its
+reader) is format 3 and holds every key of `check_run.RECORD_KEYS`: the run id and its `sample`, pod, Job, intent,
+object, kind, declaration and its probe run, profile and `perf`
+(`{probe, used, report}`), `probe`, `planted`, the build commit, the sha256 of the build, tree, `objects.json`,
+`f_rows.json` and the driver files, the image digest, caps, node, instance type (the metadata server's
+`instance/machine-type`, or `not served`: the grade pods' metadata server serves no instance type, so `node_types.py`
+reads it on the worker), `node_cpu` (`read_node_cpu`: `{model, cpus, mem_total_kb, errors}`, the first `model name` of
+`/proc/cpuinfo`, `os.cpu_count()` and `MemTotal` of `/proc/meminfo`, read once a pod; each value that does not read
+is null and `errors` names why, never a default; the architect's ruling,
+dispatch://BET-2428/comment/d14334bd-abf8-4840-8592-59717c600ec8), the check file's sha256, `argv` and the
+executable, `input_refused`, `setup_failed`, exit status, `time_cap`, `oom_killed`, wall and CPU seconds,
+`memory_peak_bytes`, the raw facts, and the times. `read_record` reads format 1 too (`RECORD_KEYS_V1`, no
+`node_cpu`: every run before 2026-12-06) and format 2 (`RECORD_KEYS_V2`, no `sample`: every run before the sample
+index), each format with exactly its keys, and no other format; formats 1 and 2 mean sample 1, their bytes unchanged,
+and the record `read_record` gives carries `sample` for all three. Every record's run id is of `run_id`'s form and
+its sample is the run id's, else the record is refused. A record of a run that ran holds wall and CPU seconds of 0 or
+more that a float holds as finite values. A JSON integer beyond the float range there does not read: step 1 gives
+`earlier pod unreadable`, and the probe read of a declaration run is `unreadable`. A kind=declaration run passes only
+for a declaration that a finished probe run of the same object at the same build, of any sample (a declaration of
+sample 2 or 3 names the full-object probe of sample 1), names in a `decl-start` probe line (`BET2428-PROBE {"ev":
+"decl-start", "name": ...}`), the probe directory's record being that probe run id's.
 
 It reuses BET-1402's `runner` (loaded from the staged copy): `answer_check_file` and `compile_argv` for the command,
 its GCS client (`_request`, `download`, `upload`), `_extract`, `_make_leaf`, `Child` (16 GiB stack, the leaf joined
@@ -274,14 +589,19 @@ no `end.json`, and the ledger charges its newest written beat plus 60 s (P3, P12
 verdict (BET-1402's T1 over the record and the whole output), wall, CPU, `memory.peak`, caps, exit status,
 `timer_fired`, node, instance type (BET-1402's Job record, `unknown` where null: 47 `n2-highmem-80`, 13 `unknown`),
 the check file's sha256, the object's entry of `objects.json`, and the record's sha256. `make_f_rows.py` makes it from
-the store's `f-runs/` and `f-jobs/` (sources in the store's `SOURCES.md`), byte for byte as from `gs://` itself.
+the store's `f-runs/` and `f-jobs/` (sources in the store's `SOURCES.md`), byte for byte as from `gs://` itself. Its
+format stays 1 (`check_run.FORMAT`, which `done.json` uses too), apart from the config's format (plan.md v23, note 1).
 
 Departures from the plan's words, each to the implementer:
 
 - The config carries the object's entry, and the pod also downloads `objects.json` (5.2's row) and `f_rows.json` (to
   read F's memory cap by the object's name); a config entry other than `objects.json`'s is refused `object`, an
   `f_rows.json` that does not read `caps: f_rows.json: <reason>`.
-- A run with no usable run id stops the pod before any run (exit 2): no directory can hold its `run id` refusal.
+- A run with no usable run id, or of no `sample` or another than its run id's (plan.md v23, I5), stops the pod before
+  any run (exit 2): no directory can hold its `run id` refusal, and a sample that is not its run id's names no one
+  directory.
+- A run directory's pod whose record is another run id's (another sample's, I12) refuses step 1 as `earlier pod
+  unreadable` (exit 4) rather than ending or rerunning the run.
 - A pod whose `runner.py` was refused writes each run's refusal through `podreport`'s client without step 1, which
   reads through `runner.py`: the refusal goes into the pod's own new directory, and no earlier pod's files change.
 - A step-1 listing that fails is a run that failed without records (exit 1), not an earlier pod unreadable.
@@ -298,8 +618,37 @@ file; no fork, cgroup, kill, bucket or cluster):
 ```sh
 cd "$LEGION_WORKSPACE" && BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/gt-e68f \
   uv run --with pytest --no-project pytest -p no:cacheprovider bench/test_check_run.py bench/test_render_job.py \
-  bench/test_private_fixtures.py -q
+  bench/test_private_fixtures.py bench/test_node_types.py -q
 ```
+
+## The nodes' instance types: `node_types.py`
+
+The architect's ruling (dispatch://BET-2428/comment/d14334bd-abf8-4840-8592-59717c600ec8): each run records its
+node's instance type and the CPU model beside its wall and CPU time. `check_run.py` records the CPU model
+(`node_cpu`), but not the instance type: the grade pods' metadata server does not serve `instance/machine-type`, and a
+pod has no Kubernetes token. The issue pod reads the node's label `node.kubernetes.io/instance-type` on the worker,
+while the node exists (a worker scales a node away after its Job):
+
+```sh
+export PATH="$TMPDIR/gke/bin:$PATH"
+python3 bench/node_types.py snapshot          # while the issue's Jobs run
+python3 bench/node_types.py lookup <node> [<node> ...]
+```
+
+`snapshot` lists the pods labelled `theorem.dev/issue=BET-2428` in namespace `grade` of both grade workers
+(`$TMPDIR/grade-kubeconfig`, contexts `gke_theorem-agent-infra_us-central1_theorem-us-central1` and
+`gke_theorem-agent-infra_us-west1-b_grade-us-west1`) and in namespace `builds-bet` of the builds worker
+(`$TMPDIR/central-kubeconfig`), reads each scheduled pod's node once (`grade_stage.kubectl`, each call bounded by
+`grade_stage.READ_SECONDS`), and writes one JSON line per pod, `{format, time, context, namespace, job, pod, phase,
+node, instance_type, error}`, to stdout and create-only to
+`gs://theorem-build-io/results/BET-2428/bench/node-types/<YYYYmmddTHHMMSSZ>.jsonl`. A pod not yet scheduled has
+`node` null; a node read that fails (a node already gone: `NotFound`) or a node without the label has
+`instance_type` null and the read's message in `error`; a pod list that fails is one line of its worker with `error`.
+Exit 0: written and every read answered; 1: written with a failed read, or refused. `lookup` reads that folder:
+the `.jsonl` snapshots and the implementer's hand snapshot `node-types-20261206T0339Z.tsv` (tab-separated: context,
+job, pod, phase, node, instance type). It refuses a node that no snapshot gives an instance type (naming the failed
+reads, if any), two snapshots that give a node two types, and any object or line of another form. The fixtures are
+real worker answers read 2026-12-06, the pods' env values removed (`fixtures/nodes/SOURCES.md`).
 
 ## The private fixture store: `private_fixtures.py`, `private_fixtures.lock`
 
@@ -308,11 +657,14 @@ repository's leak check on 441 lines of task data (the object entries, check fil
 60 runs, and test literals naming the answer's library and checked roots). The tests and the check Jobs read that
 data from one tarball, `gs://theorem-build-io/results/BET-2428/bench/private-fixtures/<sha256>.tar.gz`, whose sha256
 and object name `private_fixtures.lock` pins. It holds `f_rows.json` (F's 60 rows, `make_f_rows.py`), `f-runs/` (F's
-60 run directories), `f-jobs/` (their 60 Job records, the image repository replaced) and `SOURCES.md` (the commands
-and sha256 of each copy). Objects, requires and declarations in the tests are read from it, or from `objects.json` in
-`BET2428_GT_E68F`, never written as literals; `test_private_fixtures.py::test_no_task_data_in_repo` fails on any file
-that `jj file list` lists under `bench/` and that holds an r188 object's name, the answer's library or the checked
-roots' leading word, each read from `objects.json`.
+60 run directories), `f-jobs/` (their 60 Job records, the image repository replaced), `forged/` (F's reads of the 111
+forged cases on H1: `submit.py read`'s lines and each run's `record.json` and `pod.log`, which `x4_record.check_forged`
+reads), `probe/first-run/` (T2's first probe run, cut; `test_probe_read.py`), `probe/schedule-v3/` (the real typed
+native S-row and GC captures, their commands and provenance) and `SOURCES.md` (the commands and sha256 of
+each copy). Objects, requires and declarations in the tests are read from it, or from `objects.json` in
+`BET2428_GT_E68F`, never written as literals. `test_private_fixtures.py::test_no_task_data_in_repo` rejects actual
+object names, answer libraries and qualified checked roots in tracked bench files. It does not reject generic
+fragments that also occur in the public checker API, such as the prefix of its `Checked_c` constructor.
 
 ```sh
 python3 bench/private_fixtures.py fetch      # BET2428_GT_E68F set: gcloud storage cp of the pinned object, sha256
@@ -333,12 +685,317 @@ without the store fails (it is never skipped).
 
 ## The probe build: `PROBE.md`, `../safechecker-plugin/probe_patch.py`
 
-Plan.md v20, T2 and C1. The probe build is the base (F, or a later head merged with this branch) with hooks that
-only print, and only when `BET2428_PROBE=1` reaches the `rocq` process (`render_job.py --probe` sets it). The hooks
-are written into the extracted OCaml after extraction by `safechecker-plugin/probe_patch.py`, which
-`safechecker-plugin/clean_extraction.sh` runs: each text it rewrites must be found exactly once, else the build stops.
-No Rocq source and no proof changes. The module the hooks call is `safechecker-plugin/src/bet2428_probe.ml`;
-`PROBE.md` is the format of every line it prints, written before its writer and its reader (`probe_read.py`, plan
-5.4). `test_probe_patch.py` runs the patch over F's real extracted files, read from `BET2428_EXTRACTED_SRC` (the
-`src/` of `extracted-src.tar.gz` of F's build, `results/BET-2428/bench/build-outputs/66799c56d6f73adcaef876c1328b96e2180c5837/`),
-each pinned by its sha256; with the variable unset the test fails, it never skips.
+Plan.md v20, T2 and C1; plan.md v27, G1. The current probe build is this branch's head: F with the candidate
+conversion schedule (`3d91392c`, merged at `925fb26e`), plus hooks that only print, and only when `BET2428_PROBE=1`
+reaches the `rocq` process (`render_job.py --probe` sets it). `safechecker-plugin/probe_patch.py` writes the hooks
+into the extracted OCaml after extraction, and `safechecker-plugin/clean_extraction.sh` runs it: each text it
+rewrites must be found exactly once, else the build stops. The patch needs the candidate's new entry points, so it
+refuses F's extraction; F's frozen format-2 probe tarball is never rebuilt. The hooks change no Rocq source and no
+proof. The module the hooks call is `safechecker-plugin/src/bet2428_probe.ml`; `PROBE.md` is the format of every
+line it prints, written before its writer and its reader (`probe_read.py`, plan 5.4).
+
+`test_probe_patch.py` requires two real extractions, each file pinned by its sha256. With either variable unset, the
+test fails; it never skips.
+
+- F's extraction, from `BET2428_EXTRACTED_SRC` (the `src/` of `extracted-src.tar.gz` of F's build,
+  `results/BET-2428/bench/build-outputs/66799c56d6f73adcaef876c1328b96e2180c5837/`): the patch must refuse it and
+  write no file.
+- The unpatched candidate extraction, from `BET2428_CANDIDATE_EXTRACTED_SRC` (`PROBE.md`, "Where the hooks are"):
+  the patch and cleanup checks run the production `probe_patch.py` and `clean_extraction.sh` over it.
+
+## The probe's reading: `probe_read.py`
+
+`read_probe(output_text, samples_text, record)` reads a record-bound probe run (plan.md v20, 5.4, T4 and k1).
+Its inputs are `output.txt`, the samples, and `record.json`, through `check_run.read_record`.
+Samples can be `samples.jsonl` or the `samples-<n>.jsonl` parts joined in order.
+The reader accepts historical probe wire format 2 and the schedule's wire format 3 (plan.md v27, `PROBE.md`).
+`_fold` binds the format of the first probe header once. Every event must match that format's keys and values.
+Unsupported headers and mixed-format streams refuse with a line reason.
+`_num` accepts numeric values that a float can hold as finite values.
+It checks timestamps, CPU clocks, durations in both formats, and sample `seconds`.
+A JSON integer beyond that range is refused with its line.
+For an open declaration, the reader can compute elapsed time from a later `t` and `decl-start.t`.
+It refuses an unrepresentable result and names both lines. It ignores a representable negative result.
+`read_probe` also checks the slowest declaration's share of process wall time.
+If that ratio is not finite, the refusal names the declaration's timing line.
+`profile_md` refuses an unrepresentable percentage and names the run and declaration.
+`_finite` applies `_num`'s rule to these three computed values: the elapsed time, the share and the percentage.
+A zero run wall gives a null share.
+**Probe wire format and check_run record format are separate numbers.**
+The existing record formats 1, 2 and 3 keep their sample and identity rules.
+
+Refusal precedence remains:
+
+1. `_record` refuses diagnostic captures and absent or invalid records, including records where `rocq` did not run and records whose wall or CPU seconds no float holds.
+2. `read_probe` checks output text and probe-line presence (`_probe_lines`, shared with `read_native_capture`), then the record's probe flag.
+3. `_fold` binds the wire header's format, then checks each event's fields against it, the sequence numbers, and declaration/phase framing.
+
+`_fold` is record-free and shared with `read_native_capture(stderr_text)`.
+The standalone reader returns `format`, `declarations`, `phases`, `open_phases`, `gc_lines` and `lost_lines`.
+Declarations contain their conversions and last GC snapshot.
+It returns no run id, sample, grade verdict, run directory, output location, or censoring judgment.
+Native stdout and exits 0/124 remain separate capture facts.
+Do not create a check_run record for native captures. `row17_evidence` rejects their folds as `no evidence`.
+`read_or_refusal` remains the record-bound reader's read or `{"refused": <reason>}`.
+BET-1402's `outcome.run_verdict` still owns verdict classification.
+
+Wire format 2 retains its three stages, `machine_answer`, `machine_why`, `steps`, and historical read shape.
+Its single machine has no recorded attempt budget. The reader does not invent one or rename it short/full.
+Wire format 3 retains ordered attempts: syntactic, short-machine, oracle, and optionally full-machine.
+Each attempt has exactly `stage`, `budget`, `answer`, `why`, `seconds` and `steps`.
+Machine budgets are nonnegative integers, not bools. Other stages have null budgets and steps.
+The decoder does not require the observed 1,000,000/4,000,000,000 budgets.
+Positive answers stop the path. Oracle errors and fuel errors require the full pass.
+Final result, fuel, heads and deciding stage must agree with the attempts.
+The oracle attempt retains its original fuel site even when the full pass rescues it.
+Known machine steps cannot exceed budget. `CbnWSteps` reports that budget.
+Successful and NoRule attempts have known steps. Other machine failures have unknown steps.
+Durations are finite and nonnegative: `_secs` adds the nonnegative rule to `_num`'s finite-number rule.
+Total conversion seconds include every attempt, and machine seconds include both passes.
+For a sum of `n` independently six-decimal-rounded terms, the tolerance is `(n + 1) * 0.5` microseconds plus 1 ns.
+Copied syntactic/oracle and active-stage seconds must match their attempt exactly.
+
+GC snapshots keep completed attempts and one `active_attempt`, whose answer and why are null.
+Its seconds and steps describe only that attempt. `conv_steps` counts known completed machine steps plus active steps once.
+`decl_steps` is already the writer's declaration total. The reader never adds `conv_steps` to it.
+Machine aggregates can include an active machine whose answer returned before diagnostic construction.
+The reader does not reconstruct an unrecorded `m_ran` value or replace unknown steps with an invented answer.
+Without a conversion, attempts are empty and the active attempt and conversion fields are null.
+
+Both readers retain each declaration's seconds, words, collections, heap, stack, stuck constants and conversions.
+Only `read_probe` marks a cap-stopped declaration `censored`.
+A declaration open at another ending gets the T1 verdict and first `Error:` message.
+Open declarations take counters and stuck constants from their last GC snapshot.
+Their timing ends at the last captured event: `gc.decl_s`, or the event's `t` minus `decl-start.t`.
+No plugin-load time or unobserved tail is added.
+`timing_basis`, `timing_line` and `timing_t` identify the observation.
+Without one, `wall_s` stays null with basis `no usable timing observation`.
+Completed declarations retain their `decl-end` measurements.
+The record-bound read also gives the run's identity, sample, locations, slowest declaration and share, and stopping declaration.
+
+`profile_md(reads)` renders record-bound reads of both wire formats together.
+Each sample keeps its own row and titled section.
+The cells use each aggregate's validated stage keys and the format's fixed execution order, including tie order.
+Format 3 keeps short/full stages distinct and labels machine reasons and steps `(both machine passes)`.
+An open conversion's format-3 sentence lists completed attempts and the active attempt's own budget, seconds and steps.
+Wire-2 profile cells retain their historical labels and measurements.
+A record-bound wire-3 read needs an actual candidate probe run with its own `record.json` in the private fixture store.
+No test makes one. The mixed-format cell tests read real standalone wire-3 declarations, with no candidate grade identity.
+
+### Schedule fixture and contract tests
+
+Valid wire-3 inputs come only from `private_fixtures.root() / "probe/schedule-v3/"`.
+Requests 23 and 25 contain all 18 S-row variants and tiny SafeCheck output, with commands, exits and probe-off parity.
+Request 25 supplies complete/capped short/full GC snapshots. Request 26 supplies the corrected oracle snapshots.
+Request 25's oracle files remain counterexamples: capped files have no GC event, and completed files first report full-machine.
+`SOURCES.md`, per-folder raw/source hashes, and workbench exit records retain provenance.
+The inventory checks the immutable writer digest recorded by H1 requests 23, 25 and 26, not current working-tree source bytes.
+Later wire-compatible producer changes do not re-pin historical captures or change their provenance checks.
+GC captures contain idle waits and runtime collections. Their durations are not benchmark measurements.
+
+| Rule | Contract test |
+| --- | --- |
+| Historical header 2, both real S-row requests, tiny SafeCheck, capture commands/hashes/exits/framing, and all 12 accepted GC snapshots | `test_schedule_fixture_inventory` |
+| Missing, empty, unreadable and wrong-shape captures refuse visibly | `test_schedule_fixture_inventory_refuses_unusable_captures` |
+| S1–S7 decisions/order, observed budgets, original direct/nested fuel sites, rescues, all attempt seconds and both machine passes | `test_schedule_probe_table` |
+| Complete/capped short/oracle/full snapshots, active attempts without invented answers, totals counted once | `test_schedule_probe_table_gc` |
+| Unsupported/mixed versions, malformed fields/types/numbers/answers, impossible paths and contradictory totals/results/fuel/accounting | `test_schedule_probe_table_refuses_malformed_input` |
+| A time, CPU clock, duration or sample `seconds` beyond the float range refuses with its line through both readers, never as an `OverflowError` | `test_schedule_probe_table_refuses_malformed_input`, `test_read_probe_refuses_a_number_beyond_the_float_range`, `test_read_samples_refuses_seconds_beyond_the_float_range` |
+| A record's wall or CPU seconds beyond the float range is `no record` for `read_probe`, `unreadable` for the probe admission and `earlier pod unreadable` at step 1, never an `OverflowError` | `test_read_probe_row10_no_record_numeric_overflow`, `test_check_run.py::test_sample_probe_admission`, `test_check_run.py::test_step_failures`, `test_check_run.py::test_read_record_refuses` |
+| Record and diagnostic refusal precede wire checks | `test_read_probe_refuses_its_record_before_reading_format_3_lines`, `test_diagnostic_capture_read_probe_refuses_before_format_3_checks` |
+| Native folds cannot supply row-17 identity evidence | `test_row17_evidence_gives_no_evidence_for_a_standalone_native_fold` |
+| Unchanged declaration admission reads real wire-3 decl-start lines | `test_schedule_probe_admission_reads_real_format_3_decl_start_lines` |
+| Mixed-format summary cells and historical stage tie order after sorted JSON | `test_profile_cells_of_real_format_2_and_format_3_declarations`, `test_stage_of_preserves_historical_tie_order_after_sorted_json` |
+
+Malformed wire-3 tests mutate copies of real raw captures in memory. They do not alter the private originals.
+The historical `ProbeLines`, record/sample factories, and `test_schedule_record_evidence` sample tests remain separate compatibility cases.
+`test_read_probe_on_the_first_real_probe_run` still reads T2's real wire-2 record, samples and cut output.
+After a reader change, use "Rebuilding profile inputs from local raw runs" below.
+Compare the rebuilt t4/t4d reads and markdown with an earlier rebuild from identical raw runs.
+
+### Evidence and timing failure rules
+
+| Rule | Failure input | Required result |
+| --- | --- | --- |
+| Evaluate the reported head run | successful local A supplied for a report naming failed B, even with the same basename | refuse the source mapping before evaluating an outcome |
+| Bind returned provenance | returned run, answer/object, checker or checker commit differs; provenance is absent or malformed | refuse with the mismatched or missing field; retain the upstream failure row and reason when identity was unavailable |
+| Execute the selected forged candidate | F substituted for the candidate across all 111 cases; wrong or missing candidate checker/immutable commit; non-F baseline | refuse provenance before command normalization; changed driver, issue and staging prefix remain allowed |
+| Measure historical open declarations on one clock | plugin-load delay or a cap after the last captured event | use only elapsed time through the last captured event, never plugin-load time plus process wall |
+| Distinguish missing timing from zero work | no usable observation after a declaration starts | keep its elapsed seconds unknown and state `no usable timing observation` |
+| Preserve complete measurements | a declaration has its `decl-end` event | keep its measured wall and CPU seconds unchanged |
+
+## The record: `x4_record.py`
+
+Plan.md v20, 5.5 to 5.9, T9 and k3, k6, k7: pure functions over plain data, no command, bucket or cluster call.
+
+- `l2_margin(cpu_seconds, censored)`: 6,603 s less the CPU seconds, exact; `at most` for a run at its cap. CPU seconds
+  that are not `_number`'s (an int or a float, not a bool, 0 or more, that a float holds as a finite value, so no JSON
+  integer beyond the float range) give `the row is not complete`.
+- `packed_seconds(walls, expected_count, processes=16)`: longest-processing-time first over `{object: {wall_seconds,
+  censored}}`; F's 45 accepted walls give 74.573 s, which BET-1402's record v12 gives as 74.6 s (section 6, line 1285).
+  A wall that is not `_number`'s is refused, naming its object.
+- `machine_note(f_row, head_row)`: `same`, `differs: <F's>, <head's>`, or `unknown` (`unknown`, `not served`, null).
+- `diff_rules(diff_text)` over `git diff BASE..HEAD`: the added lines of `.v` files holding `Extract` or an
+  `ExtrOcaml`/`ExtrOCaml` library (`added_extractions`; a directive inside a comment too), the added lines of `.v`
+  files holding `Admitted`, `admit`, `Axiom(s)`, `Parameter(s)` or `Conjecture(s)`, each changed line and header line
+  (rename, deletion, mode) of `template-rocq/src/quoter.ml`, and the files the diff adds; any line not of git's diff
+  form is refused. `head_changes(diff_text)`, from the same reader of the diff: each file the head holds with its
+  added lines and the head lines after which lines were removed (k3's touched-proof audit). `directive_refusals`
+  holds 5.7 rows 18 and 19; `rocq_project_files` reads `_RocqProject.in`.
+- `compare_assumptions(base_out, head_out)` over two `guard.sh` output folders (`print-assumptions.out`, `.exit`,
+  `roots.txt`), read by BET-1402's `axioms.py`: the same roots and the same assumption names, or the names each lacks.
+- `check_forged(inventory, f_reads, head_reads, *, expected_commit, expected_checker)`: the 111 H1 runs of
+  `forged_cases.json` (`forged_inventory` checks its sha256), F's reads and the head's (`read_forged` over
+  `submit.py read`'s line and the pod's `record.json` and `pod.log`). Both expected candidate fields are required;
+  the commit is immutable (40 lowercase hex digits). Each F record must name checker F and F's pinned commit,
+  and each candidate record must name the selected checker and candidate commit. These checks precede command
+  normalization and verdict credit. The child commands come from `pod.log` (`runner.py:1293-1302`); `normalize_argv` maps only H1's Rocq,
+  each `-Q`/`-R` directory and the file compiled below the staging root (`bet1402_staging_root`: BET-1402's runner's
+  `<WORK>/runs/<run id>`; a head read names its own) to `<ROCQ>` and `<STAGING>/...`. Only BET-1402's `pod.log` form
+  is read: a head read of BET-2432's drivers in another form is refused (row 10) until its first real read is a
+  fixture (plan 6.2).
+- `check_record(record, objects, *, object_outcome, outcome_inputs, drivers_hours, pre_drivers_hours, diff_text,
+  rocq_project_files)`: every refusal of 5.7's rows 1 to 19 (empty: pass). BET-2432's `goal.object_outcome` and the
+  drivers' `submit.ledger_hours` are injected callables until BET-2432 merges (the module docstring gives their
+  signatures); the record's form is `RECORD_KEYS`, `OBJECT_KEYS` and `ROW_FIELDS`. The header's `pod_hours` figures
+  and a price's `agent_hours` must be `_number`'s too: another value gives `no pod-hours` or row 4's refusal, never an
+  `OverflowError`.
+  `outcome_inputs[name]` has one mapping contract: `run_dir` is the selected local driver-read directory;
+  `source_run_dir` is its original reported GCS directory; `expected_checker` is the selected checker identity.
+  For a local reported directory, `source_run_dir` may be omitted and the resolved local paths must match.
+  For a GCS report it is required, and the full bucket/key must match, not just a directory basename.
+  Only the remaining driver arguments are forwarded to `object_outcome`. Its returned `evidence.run` must resolve
+  to the local read, `evidence.subject` must name the answer and reported object, and `evidence.identity` must
+  name the selected checker and report's `head_commit`. Missing identity refuses with the upstream row/reason
+  when available; it never creates identity for a malformed or absent run. The pending upstream API does not
+  return a download-origin attestation: the caller supplies the explicit local-to-GCS mapping from its download.
+- `row17_evidence(object, final_row, probe_read, probe_build, base_commit, *, ancestry, forms)`: 5.5's rows 1 to 9,
+  the evidence in BET-2432 plan v9's `special_evidence` shape (`base_commit`, `ancestry`, `operation_stop`, which
+  also names the probe run's `run_id` and `sample`; a read whose run id is not of `run_id`'s form with its own sample
+  gives `no evidence`). The
+  BET-2433 ancestry command and its answer are data (`ancestry_answer`): `gh pr list ... --state merged --json
+  mergeCommit` printing `[]` is no; `git merge-base --is-ancestor <merge> <base>` answers 0 yes, 1 no, and any other
+  exit stops the record with git's message (`Stopped`). The operations are matched by the kernames
+  `Corelib.Numbers.Cyclic.Int63.PrimInt63.compare`, `Corelib.Strings.PrimString.compare`, `.make`, `.sub`, not yet
+  seen in a probe run: another spelling gives `stops for another cause`, never row 17.
+
+Departures: `check_record` and `row17_evidence` take keyword arguments beyond plan 5.5's and 5.7's signatures (the
+injected callables, the diff, `_RocqProject.in`, the ancestry answer, the three forms); `row17_evidence` gives `final
+row <n> takes no row 17` for a final row of 10 or 12 to 16, which 5.5's table does not list; the diffs of
+`fixtures/record/diffs/` were made in a scratch clone, not with `git -C "$LEGION_WORKSPACE"`.
+`test_row17_evidence_reaches_object_outcome` is not written: it needs BET-2432's merged `goal.py`.
+
+### Reader migration inventory
+
+Source searches for `check_forged`, `check_record`, `outcome_inputs`, `_fake_outcome`, `_inputs`, `read_probe`,
+`read_or_refusal`, `profile_md`, `slowest` and `wall_s` found:
+
+| Changed interface/data | Readers and migration |
+| --- | --- |
+| Required forged candidate identity | `test_x4_record.py`: all direct `check_forged` calls and `_one` pass `expected_commit` and `expected_checker`; no production caller exists in this tree |
+| Outcome local/source/checker mapping and returned provenance | `x4_record.check_record` consumes it; independent `_inputs`, `_source_runs`, `_source_outcome` and `_check` in `test_x4_record.py` replace the report-echo fixture; `test_capture_diagnostics.py` imports/calls the independent helpers |
+| Nullable open `wall_s`, declaration `timing_basis`/`timing_line`/`timing_t` | `probe_read.read_probe` ranks only measured declarations; `profile_md` handles unknown values and labels captured bounds; `test_probe_read.py` covers both; completed `slowest` output retains its old fields |
+| `stopped_in.timing_basis` | emitted by `read_probe`; `profile_md` reads declaration timing; `x4_record.row17_evidence` consumes only the unchanged stopped declaration/stuck/quoted fields; `test_x4_record.py` and `test_capture_diagnostics.py` retain those contracts |
+| Unchanged raw records and probe bytes | `check_run.probe_declarations` and `CheckJob.probe_names` parse declaration names independently, not normalized times; `test_check_run.py` and `test_capture_diagnostics.py` also call `read_probe`, with no changed signature |
+| Wire-3 attempt/event keys and four-stage aggregates | `probe_read._fold` binds the stream's format from its header and validates each event against it (`_parse_event`). `_fold` is shared by `read_probe` and `read_native_capture`; only the former adds record identity/verdict/censoring |
+| Wire-2 versus wire-3 summary fields | `_stages`, `_stage_of`, `_whys`, `_steps_text` and `_in_progress` normalize summary access without inventing legacy attempts or budgets. `profile_md` uses those cells |
+| Native wire-3 evidence | `x4_record.row17_evidence` stays unchanged: identity checks reject record-free folds. `object_outcome` remains in grading-tools |
+| Real wire-3 declaration starts | `check_run.probe_declarations`, `CheckJob.probe_names` and `declaration_refusal` stay unchanged. They read declaration names and record identity, not conversion stages or probe versions |
+| Historical profile consumers outside this repo | regenerate the local `t4` and `t4d` reads and profile/cause tables from raw files below; do not load `reads.pkl` |
+| A JSON integer beyond the float range in a record's wall or CPU seconds, an x4 figure, a ledger count of hours or F's wall | Each module's own predicate refuses it: `check_run._number` (through `read_record`, so `earlier_state`, `CheckJob.probe_names` and `probe_read._record`), `x4_record._number` (`_exact`, so `l2_margin` and `packed_seconds`; `check_record`), `ledger._hours_value` (`record_shape`, so `check_record` and the prior records of `hand_record_doc`) and `render_job.expected_seconds` (D3). Ledger deadlines and sums go through `ledger._deadline_hours`, `_sum_hours` and `_record_hours` (`unseen_pod`, `pod_hours`, `job_record`, `hand_record_doc`, `check_record`, `budget_snapshot`); `describe` is unchanged and prints a total only when `budget_snapshot` made a decision on a finite total |
+
+### Rebuilding profile inputs from local raw runs
+
+Run this against the fixed reader from the repository root, with `BET2428_PROFILE_RAW` naming the directory that
+holds the existing `t4/` and `t4d/` trees. It writes only to a new `$TMPDIR` directory, reads all 15 full runs and all
+15 declaration runs, and does not publish anything. It reads each original `record.json`, `output.txt` and the
+consolidated samples, or numerically ordered sample parts when no consolidated file exists.
+
+```sh
+export BET2428_PROFILE_RAW=/path/to/local/profile-raw
+export BET2428_GT_E68F=/path/to/pinned/gt-e68f
+export PYTHONDONTWRITEBYTECODE=1
+export PROFILE_REBUILT="$(mktemp -d "$TMPDIR/bet2428-profile-fixed.XXXXXX")"
+uv run --no-project python - "$PROFILE_REBUILT" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path("bench").resolve()))
+import probe_read
+
+raw = Path(os.environ["BET2428_PROFILE_RAW"])
+dest = Path(sys.argv[1])
+for arm in ("t4", "t4d"):
+    records = sorted((raw / arm).glob("*/*/record.json"))
+    assert len(records) == 15, (arm, len(records))
+    reads = []
+    with (dest / f"{arm}.reads.jsonl").open("w", encoding="utf-8") as normalized:
+        for record in records:
+            folder = record.parent
+            samples = folder / "samples.jsonl"
+            if samples.is_file():
+                sample_text = samples.read_text(encoding="utf-8")
+            else:
+                parts = sorted(folder.glob("samples-*.jsonl"), key=lambda p: int(p.stem.split("-")[-1]))
+                sample_text = "".join(p.read_text(encoding="utf-8") for p in parts)
+            read = probe_read.read_probe((folder / "output.txt").read_text(encoding="utf-8"),
+                                         sample_text, record.read_bytes())
+            json.dump(read, normalized, sort_keys=True)
+            normalized.write("\n")
+            reads.append(read)
+    (dest / f"{arm}.reader.md").write_text(probe_read.profile_md(reads), encoding="utf-8")
+    print(arm, len(reads), dest / f"{arm}.reads.jsonl")
+print("Local regenerated inputs:", dest)
+PY
+```
+
+Raw run wall/CPU/peak fields and completed `decl-end` measurements do not change. Open-declaration times and their
+displayed shares now cover only the named captured observation; the unobserved tail remains unknown. The affected
+censored figures must not support speed factors, subsystem shares, prefix ceilings or resource decisions. Recompute
+the published profile and cause tables from these fresh reads, identify changed conclusions, and obtain gap review
+of that exact corrected profile version. Do not treat a regenerated pickle or a pre-fix summary as raw evidence.
+
+## The diagnostic captures: `capture_diagnostics.py`, `diagnostic_fuel.v`, `diagnostic_stack.v`, `DiagnosticPlugin/`
+
+Plan.md v20, T3d and 5.10: two fixed captures of Rocq's own output, never comparison runs (the module docstring is
+the contract). `diagnostic_spec(preset)`: `fuel` (16 GiB stack) and `stack` (1 MiB), each 60 s and 1 GiB, every other
+preset refused before a Job.
+
+```sh
+python3 bench/capture_diagnostics.py render-plugin --commit <40 hex of bet-2428/probe> --session <id> [--stage] --out plugin.json
+python3 bench/capture_diagnostics.py render --preset fuel|stack --build-tarball results/BET-1402/builds/H1-F/metarocq.tar.gz \
+  --build-sha256 <sha256> --plugin-tarball <...-diagnostic-plugin/diagnostic-plugin.tar.gz> --plugin-sha256 <sha256> \
+  --session <id> [--stage] --out job.json
+```
+
+The plugin's build Job (`builds-bet`, kind `bet2428-bench-diagnostic-build`, 2 CPUs, 8 GiB, 1,800 s) runs
+build.sh's GCS block, `build/reports.sh` and `DiagnosticPlugin/build_job.sh`: `make` in `bench/DiagnosticPlugin` of
+the commit's `git archive`, then `diagnostic-plugin.tar.gz`, its sha256, `build.log` and `plugin.json` into an immutable
+attempt below `results/BET-2428/bench/build-outputs/<commit>-diagnostic-plugin/`, followed by its create-only reference.
+The separate plugin renderer shares host operations through `host_ops`, not through `build/render_build.py`. The capture Job (`grade`, kind
+`bet2428-bench-diagnostic`, `theorem.dev/planted: diagnostic`, deadline 1,860 s, `backoffLimit` 0) installs F's
+build over `/`, runs `/bin/sh -c 'ulimit -s <stack> && ulimit -s > stack.txt && exec rocq compile -native-compiler no
+-I <plugin>/src -Q <plugin>/theories BET2428.Diagnostic <file>'` in a leaf of 1 GiB under the 60 s cap (BET-1402's
+`runner` through `check_run.PodHost`), and writes `output.txt` and `capture.json` (`purpose: diagnostic`), each
+create-only, into `results/BET-2428/bench/diagnostics/<preset>/<pod>/`. The outcome is `fixture` only for exit status 1
+and one `Error:` block whose message is the preset's expected text; any other output, the cap, an input of another
+sha256 or a plugin that does not load is `failed`, the raw output kept. `is_diagnostic_capture` is the one test the
+comparison readers (`read_probe`, `check_record`, `row17_evidence`) use to refuse a capture.
+
+The Rocq and OCaml files are unbuilt: no Rocq build runs in the issue pod. `DiagnosticPlugin/` (a `rocq makefile`
+project: `_RocqProject`, `src/g_bet2428_diagnostic.mlg`, its `.mlpack` and `META`, `theories/Loader.v`) follows
+`safechecker-plugin` and `template-rocq`'s own code at F: `BET2428 Diagnostic Error <term>` normalizes the term,
+decodes its MetaRocq bytestring by the constructors `metarocq.string.nil` and `metarocq.string.cons` registered in
+`MetaRocq.Template.Constants`, and gives it to `CErrors.user_err`; `BET2428 Diagnostic Stack Overflow` recurses, not
+in tail position. The expected `stack` text, `Stack overflow.`, is not yet seen from this plugin: the first capture
+settles it, and until then a capture of another text fails and keeps its output.
+
+Tests (the private fixture store; `BET2428_GT_E68F`; fakes of the bucket, the pod's host and its reporter):
+
+```sh
+cd "$LEGION_WORKSPACE" && BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/gt-e68f \
+  uv run --with pytest --no-project pytest -p no:cacheprovider bench/test_x4_record.py bench/test_probe_read.py \
+  bench/test_capture_diagnostics.py -q
+```
