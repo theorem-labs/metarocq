@@ -404,14 +404,20 @@ def test_plugin_work_uses_the_shared_publisher(tmp_path, publish_rc):
                          f"build.log={out}/build.log", f"plugin.json={out}/plugin.json"]
 
 
+@pytest.mark.parametrize("capture,suffix", [("schedule_capture", "-schedule-capture"),
+                                            ("preforce_capture", "-preforce-capture")])
 @pytest.mark.parametrize("suite", [False, True])
 @pytest.mark.parametrize("layout", ["legacy", "reference"])
-def test_diagnostic_build_resolution_accepts_capture_paths_and_binds_commit(tmp_path, bucket, store, suite, layout):
+def test_diagnostic_build_resolution_accepts_capture_paths_and_binds_commit(tmp_path, bucket, store, suite, layout,
+                                                                            capture, suffix):
+    """A build tarball below a schedule capture's or a pre-force census capture's folder (plan.md v31, G1, row B8),
+    with or without the test-suite, resolves to its complete same-commit attempt, and its folder binds the commit."""
     import host_ops
     import publication
     from test_publication import COMMIT, Store, files
 
-    prefix = host_ops.build_output(COMMIT, suite, schedule_capture=True)
+    prefix = host_ops.build_output(COMMIT, suite, **{capture: True})
+    assert prefix == f"results/BET-2428/bench/build-outputs/{COMMIT}" + ("-test-suite" if suite else "") + suffix
     artifacts = files(tmp_path, "capture-build")
     if layout == "legacy":
         store[prefix + "/build.json"] = artifacts["build.json"].read_bytes()

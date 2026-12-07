@@ -17,6 +17,10 @@ workbench's marker line becomes build.sh's one GCS client, through ``host_ops.co
 ``test_build_end.sh``, with ``reports.sh`` in ``BET2428_REPORTS_SH``. ``--with-test-suite`` makes the build k3's build of
 one tree (Verification document v4, k3; ``build.sh``'s ``k3_build``), with ``ADDED_TESTS``: the ``--added-test``
 targets, each refused unless ``k3_inventory.targets_refusal`` passes it (the host imports that ordinary module).
+``--schedule-capture`` (``SCHEDULE_CAPTURE=1``) or ``--preforce-capture`` (``PREFORCE_CAPTURE=1``, plan.md v31, G1's
+B rows) adds one probe-only native capture to a build, after the plugin's install, and gives the build its own output
+folder (``host_ops.build_output``); either works with ``--with-test-suite``. Both together, or either with
+``--guard``, ``--test-build-end``, ``--workbench`` or ``--planted``, are refused before any archive, stage or write.
 
 The manifest is stamped with a fresh intent id (``ledger.new_intent_id``, ``ledger.stamp_intent``: the intent label,
 ``BET2428_INTENT`` and ``BET2428_JOB_NAME`` from the downward API, ``BET2428_REPORTS``) and written as JSON to
@@ -209,12 +213,13 @@ def _container(name: str, script: str, env: list, cpu: str, memory: str, ephemer
 _COUNT_DISRUPTION = {"action": "Count", "onPodConditions": [{"type": "DisruptionTarget"}]}
 #: The exit codes of build.sh's ``main`` that fail the same way on any pod (a sha256 that is not the pinned one, a
 #: compile or install error, a smoke check that does not pass; with the test-suite, 36: the eight required targets
-#: fail, 37: k3's inventory is not written), and 2 (an input of the Job refused): a new pod would repeat the failure,
+#: fail, 37: k3's inventory is not written; 38: the schedule capture fails; 39: the pre-force census capture fails or
+#: leaves a required output out), and 2 (an input of the Job refused): a new pod would repeat the failure,
 #: so the Job fails at once. Not here, so a new pod tries again: 10 (a download failed), 3 (the output folder could not
 #: be read), 4 (an upload failed), 6 (the beat loop died) and 143 (TERM). Measured on
 #: builds-bet/bet2428-bench-build-cd5d0867a126-lcw62 (2026-12-06): a syntax error of the probe stopped the compile at
 #: exit 33, and with BET-1402's rules alone the Job made a new pod to compile it again.
-BUILD_DETERMINISTIC_EXITS = [2, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 41, 50, 51, 60, 61]
+BUILD_DETERMINISTIC_EXITS = [2, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 50, 51, 60, 61]
 _FAIL_BUILD = {
     "action": "FailJob",
     "onExitCodes": {"containerName": "build", "operator": "In", "values": BUILD_DETERMINISTIC_EXITS},
@@ -224,11 +229,13 @@ BUILD_RESOURCES = ("16", "64Gi", "64Gi")
 BUILD_SCRATCH = "48Gi"
 
 
-def _build_env(commit: str, *, with_test_suite: bool, schedule_capture: bool, source_sha256: str,
-               added_tests: tuple[str, ...] = ()) -> list:
+def _build_env(commit: str, *, with_test_suite: bool, schedule_capture: bool, preforce_capture: bool,
+               source_sha256: str, added_tests: tuple[str, ...] = ()) -> list:
     """The build's variables before the pod reports' (H1-F.yaml's, with ``WITH_TEST_SUITE``, ``IN`` and ``DEST``, and
     with the test-suite ``ADDED_TESTS``, the added targets space-separated, empty for none). A schedule capture adds
-    ``SCHEDULE_CAPTURE=1`` and has its own ``DEST``."""
+    ``SCHEDULE_CAPTURE=1``, a pre-force census capture ``PREFORCE_CAPTURE=1``; each has its own ``DEST``."""
+    destination = host_ops.build_output(commit, with_test_suite, schedule_capture=schedule_capture,
+                                        preforce_capture=preforce_capture)
     return [
         _value("BASH_ENV", ""),
         _value("HOST", HOST),
@@ -241,9 +248,10 @@ def _build_env(commit: str, *, with_test_suite: bool, schedule_capture: bool, so
         _field("NODE_NAME", "spec.nodeName"),
         _value("WITH_TEST_SUITE", "1" if with_test_suite else "0"),
         _value("IN", host_ops.gs(host_ops.BUILD_INPUTS.rstrip("/"))),
-        _value("DEST", host_ops.gs(host_ops.build_output(commit, with_test_suite, schedule_capture=schedule_capture))),
+        _value("DEST", host_ops.gs(destination)),
         *([_value("ADDED_TESTS", " ".join(added_tests))] if with_test_suite else []),
         *([_value("SCHEDULE_CAPTURE", "1")] if schedule_capture else []),
+        *([_value("PREFORCE_CAPTURE", "1")] if preforce_capture else []),
     ]
 
 
@@ -258,15 +266,18 @@ def build_manifest(
     suspend: bool,
     added_tests: tuple[str, ...] = (),
     schedule_capture: bool = False,
+    preforce_capture: bool = False,
 ) -> dict:
     """The build Job of ``commit`` (H1-F.yaml's shape), before its intent stamp."""
     if added_tests and not with_test_suite:
         raise Refused("added tests are built only by a build with the test-suite")
     if schedule_capture and planted is not None:
         raise Refused("schedule capture takes no planted mode")
+    if preforce_capture and planted is not None:
+        raise Refused("preforce capture takes no planted mode")
     env = [
         *_build_env(commit, with_test_suite=with_test_suite, schedule_capture=schedule_capture,
-                    source_sha256=source_sha256, added_tests=added_tests),
+                    preforce_capture=preforce_capture, source_sha256=source_sha256, added_tests=added_tests),
         *_reports_env(podreport_sha256, planted),
         *host_ops.helper_env("publication.py", "PUBLICATION"),
         *(host_ops.helper_env("k3_inventory.py", "K3_INVENTORY") if with_test_suite else []),
@@ -288,7 +299,8 @@ def workbench_manifest(commit: str, *, source_sha256: str, podreport_sha256: str
     """The workbench Job of ``commit``, before its intent stamp: the build Job's shape without the build's patch,
     test-suite and outputs (``BUILD_ONLY_ENV``), with the workbench's folders (``WB_IN``, ``WB_OUT``), its loop's stop
     and poll (``WB_SECONDS``, ``WB_POLL``), its own name and deadline, no retry, and the disruption rule alone."""
-    shared = _build_env(commit, with_test_suite=False, schedule_capture=False, source_sha256=source_sha256)
+    shared = _build_env(commit, with_test_suite=False, schedule_capture=False, preforce_capture=False,
+                        source_sha256=source_sha256)
     env = [
         *(entry for entry in shared if entry["name"] not in BUILD_ONLY_ENV),
         _value("WB_IN", host_ops.gs(workbench.IN_PREFIX.rstrip("/"))),
@@ -452,6 +464,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--with-test-suite", action="store_true", help="the build with the test-suite (its own folder)")
     parser.add_argument("--schedule-capture", action="store_true",
                         help="probe build only: run the real extracted schedule harness after installing the plugin")
+    parser.add_argument("--preforce-capture", action="store_true",
+                        help="probe build only: run the native pre-force census capture (bench/preforce_probe) after "
+                             "installing the plugin; not with --schedule-capture")
     parser.add_argument("--added-test", action="append", default=[], metavar="TARGET",
                         help="with --with-test-suite: a .vo target of test-suite/ that the change adds, built on its own "
                              "after the keep-going suite (k3); once for each")
@@ -479,8 +494,12 @@ def main(
 
     try:
         kind = GUARD if args.guard else TEST if args.test_build_end else WORKBENCH if args.workbench else BUILD
+        if args.schedule_capture and args.preforce_capture:
+            raise Refused("--schedule-capture and --preforce-capture cannot be combined: a build runs one capture")
         if args.schedule_capture and (kind != BUILD or args.planted is not None):
             raise Refused("--schedule-capture requires a build without --guard, --test-build-end, --workbench or --planted")
+        if args.preforce_capture and (kind != BUILD or args.planted is not None):
+            raise Refused("--preforce-capture requires a build without --guard, --test-build-end, --workbench or --planted")
         folder = REPORTS[args.reports]
         if not _SESSION.fullmatch(args.session):
             raise Refused(f"--session {args.session!r} is not an omp session id")
@@ -529,9 +548,11 @@ def main(
                 objects.append(host_ops.helper_input("workbench_sync.py"))
             if kind == BUILD:
                 manifest = build_manifest(args.commit, added_tests=tuple(args.added_test),
-                                          schedule_capture=args.schedule_capture, **common)
+                                          schedule_capture=args.schedule_capture,
+                                          preforce_capture=args.preforce_capture, **common)
                 destination = host_ops.build_output(args.commit, args.with_test_suite,
-                                                    schedule_capture=args.schedule_capture)
+                                                    schedule_capture=args.schedule_capture,
+                                                    preforce_capture=args.preforce_capture)
                 line = f"outputs {host_ops.gs(destination)}/"
                 if args.with_test_suite:
                     line += f", ADDED_TESTS {' '.join(args.added_test) or '(none)'}"

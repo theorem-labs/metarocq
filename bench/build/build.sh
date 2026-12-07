@@ -1,6 +1,7 @@
 # BET-2428's build Job (plan.md v20, T2): BET-1402's w4-builds/build.sh with these changes only. Inputs from $IN
 # (in/bet/bet2428/build-inputs) and outputs to $DEST (results/BET-2428/bench/build-outputs/<commit>, or
-# <commit>-test-suite), both given by render_build.py. With WITH_TEST_SUITE=1 the build is k3's build of one tree
+# <commit>-test-suite; a capture build's folder adds -schedule-capture or -preforce-capture), both given by
+# render_build.py. With WITH_TEST_SUITE=1 the build is k3's build of one tree
 # (Verification document v4, k3; plan.md v25, T6; k3_build below): the eight required targets, then erasure,
 # erasure-plugin, the test-suite, its checks and the added tests (ADDED_TESTS) keep-going, each with its own log and
 # exit, and k3-inventory.json; the install loop keeps the seven TARGETS. extracted-src.tar.gz (safechecker-plugin/src
@@ -16,6 +17,14 @@ case $WITH_TEST_SUITE in
 esac
 if [ "${SCHEDULE_CAPTURE+set}" = set ] && [ "$SCHEDULE_CAPTURE" != 1 ]; then
   echo "SCHEDULE_CAPTURE is '$SCHEDULE_CAPTURE', not 1; leave it unset for an ordinary build"; exit 2
+fi
+# The pre-force census capture (plan.md v31, G1, rows B4 and B5): PREFORCE_CAPTURE is unset or 1, and a build runs one
+# capture.
+if [ "${PREFORCE_CAPTURE+set}" = set ] && [ "$PREFORCE_CAPTURE" != 1 ]; then
+  echo "PREFORCE_CAPTURE is '$PREFORCE_CAPTURE', not 1; leave it unset for an ordinary build"; exit 2
+fi
+if [ "${SCHEDULE_CAPTURE-}" = 1 ] && [ "${PREFORCE_CAPTURE-}" = 1 ]; then
+  echo "SCHEDULE_CAPTURE and PREFORCE_CAPTURE are both 1; a build runs one capture"; exit 2
 fi
 TARGETS="utils common template-rocq pcuic safechecker template-pcuic safechecker-plugin"
 OUT=/scratch/out SRC=/scratch/src
@@ -262,6 +271,24 @@ main() {
     [ "$capture_rc" = 0 ] || { echo "schedule capture exit $capture_rc"; return 38; }
   fi
 
+  # The pre-force census (plan.md v31, G1): bench/preforce_probe's capture writes its raw outputs, commands.txt,
+  # source-sha256.txt and raw-sha256.txt to CAPTURE_DIR and fails when a row fails or a required output is absent.
+  # capture.log and capture.exit are kept beside them on success and on failure; a failure, or one of those three
+  # files absent or empty, is exit 39.
+  if [ "${PREFORCE_CAPTURE-}" = 1 ]; then
+    phase preforce-capture
+    mkdir -p "$OUT/preforce-probe" || return 39
+    BET2428_PROBE=1 make -C bench/preforce_probe capture CAPTURE_DIR="$OUT/preforce-probe" \
+      > "$OUT/preforce-probe/capture.log" 2>&1
+    capture_rc=$?
+    echo "$capture_rc" > "$OUT/preforce-probe/capture.exit"
+    cat "$OUT/preforce-probe/capture.log"
+    [ "$capture_rc" = 0 ] || { echo "preforce capture exit $capture_rc"; return 39; }
+    for f in commands.txt source-sha256.txt raw-sha256.txt; do
+      [ -s "$OUT/preforce-probe/$f" ] || { echo "preforce capture left no $f"; return 39; }
+    done
+  fi
+
   phase pack
   find /opt/opam-root -xdev -printf '%y %p\n' | LC_ALL=C sort > "$OUT/after.lst"
   LC_ALL=C comm -13 "$OUT/before.lst" "$OUT/after.lst" > "$OUT/added.lst"
@@ -325,6 +352,10 @@ main() {
 # The pod's work, which reports_run runs in the background beside the beat loop: BET-1402's done check, main and
 # uploads.
 work() {
+  # A capture build's raw files: its folder below $OUT and below the attempt or failed/<pod>/.
+  capture=
+  [ "${SCHEDULE_CAPTURE-}" = 1 ] && capture=schedule-probe
+  [ "${PREFORCE_CAPTURE-}" = 1 ] && capture=preforce-probe
   # A final reference resolves one complete attempt; historical build.json still marks a direct-layout build.
   finished=$(python3 /scratch/publication.py resolve "$DEST" build.json "$COMMIT"); rc=$?
   case $rc in
@@ -347,9 +378,9 @@ work() {
   put() { python3 /scratch/gcs.py put "$1" "$2"; }
   upload_capture() {
     local prefix=$1 f failed=0
-    for f in "$OUT"/schedule-probe/*; do
+    for f in "$OUT/$capture"/*; do
       if [ -f "$f" ]; then
-        put "$f" "$prefix/schedule-probe/${f##*/}" || failed=1
+        put "$f" "$prefix/$capture/${f##*/}" || failed=1
       fi
     done
     [ "$failed" = 0 ]
@@ -367,14 +398,14 @@ work() {
         artifacts+=("k3/${f##*/}=$f")
       done
     fi
-    if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
-      for f in "$OUT"/schedule-probe/*; do
-        [ -f "$f" ] && artifacts+=("schedule-probe/${f##*/}=$f")
+    if [ -n "$capture" ]; then
+      for f in "$OUT/$capture"/*; do
+        [ -f "$f" ] && artifacts+=("$capture/${f##*/}=$f")
       done
     fi
     artifacts+=("build.json=$OUT/build.json")
     python3 /scratch/publication.py publish "$DEST" build.json "$COMMIT" "${artifacts[@]}" || {
-      if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then upload_capture "$DEST/failed/$HOSTNAME"; fi
+      if [ -n "$capture" ]; then upload_capture "$DEST/failed/$HOSTNAME"; fi
       exit 4
     }
     phase done
@@ -390,7 +421,7 @@ work() {
       [ -f "$f" ] && put "$f" "$DEST/failed/$HOSTNAME/k3/${f##*/}"
     done
   fi
-  if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
+  if [ -n "$capture" ]; then
     upload_capture "$DEST/failed/$HOSTNAME" || exit 4
   fi
   exit "$rc"

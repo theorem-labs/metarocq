@@ -331,6 +331,32 @@ start up to three more pods, each a cold build, within its `activeDeadlineSecond
 complete attempt; `host_ops` recognizes `<commit>-schedule-capture` and `<commit>-test-suite-schedule-capture` and
 binds their commit for immutable and historical direct layouts.
 
+`render_build.py --preforce-capture` (plan.md v31, G1, rows B1 to B13) sets `PREFORCE_CAPTURE=1` only for a
+pre-force census capture build. It refuses `--schedule-capture` and the guard, workbench, report-TERM-test and planted
+modes before any archive, stage or manifest. Its output folder ends `-preforce-capture`, or
+`-test-suite-preforce-capture` with `--with-test-suite`, which it allows: k3's build runs first, then the capture.
+build.sh refuses a `PREFORCE_CAPTURE` that is set to anything but `1`, and both capture variables set to `1`, with
+exit 2 before the build starts. After installing the plugin, build.sh runs this command, with `BET2428_PROBE` on this
+command only (`$OUT` is `/scratch/out`):
+
+```sh
+BET2428_PROBE=1 make -C bench/preforce_probe capture CAPTURE_DIR="$OUT/preforce-probe"
+```
+
+The target writes its raw `*.stdout`, `*.stderr` and `*.exit` files, `commands.txt`, `source-sha256.txt` and
+`raw-sha256.txt` to `CAPTURE_DIR`. It fails when a row fails or a required output is absent. Build.sh writes
+`capture.log` in the same folder while the target runs, and `capture.exit` after it, so the target must not clear
+that folder or hash those two files. A nonzero exit, or `commands.txt`, `source-sha256.txt` or `raw-sha256.txt`
+absent or empty, gives deterministic build exit 39, and no attempt is published: `build.log`, `build.exit` and the
+`preforce-probe/` files go under the build prefix's `failed/<pod>/`, where no reader resolves them. On success the
+`preforce-probe/` files go into the one immutable build attempt, before its `build.json` and the final
+`complete.json`. An upload failure follows the schedule capture's rule above: exit 4, retried.
+
+Readers resolve that one complete attempt. `host_ops.resolve_output` reads the commit from
+`<commit>-preforce-capture` and `<commit>-test-suite-preforce-capture` as it does from the schedule suffixes, so
+`render_job.read_build` and `capture_diagnostics.resolved_tarball` refuse a marker or a completion reference of
+another commit, in the direct and the referenced layout. `publication.resolve`'s commit check is unchanged.
+
 Run no compiler or capture in an issue pod. The implementer must run H1 compilation/linking and capture, then
 preserve the real outputs with their command/build provenance and sha256 in the private fixture store. Only then
 may reader tests add valid format-3 fixtures and check S1/S2 framing, all S-row attempts and open/censored passes.

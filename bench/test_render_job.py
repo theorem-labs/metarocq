@@ -734,15 +734,28 @@ def test_check_cli_renders_without_sibling_renderers(tmp_path):
     assert _config(job)["build"]["object"] == BUILD_OBJECT
 
 
-@pytest.mark.parametrize("suite,capture", [(False, False), (True, False), (False, True), (True, True)])
-def test_build_reader_resolves_one_complete_attempt(tmp_path, bucket, store, suite, capture):
+#: The build output folders of ``host_ops.build_output``: the ordinary build, the schedule capture and the pre-force
+#: census capture (plan.md v31, G1, row B8), each with and without the test-suite.
+BUILD_FOLDERS = {"build": {}, "schedule capture": {"schedule_capture": True},
+                 "preforce capture": {"preforce_capture": True}}
+
+
+@pytest.mark.parametrize("capture", list(BUILD_FOLDERS))
+@pytest.mark.parametrize("suite", [False, True])
+@pytest.mark.parametrize("layout", ["legacy", "reference"])
+def test_build_reader_resolves_one_complete_attempt(tmp_path, bucket, store, suite, capture, layout):
     import publication
     from test_publication import COMMIT, Store, files
 
-    prefix = host_ops.build_output(COMMIT, suite, schedule_capture=capture)
+    prefix = host_ops.build_output(COMMIT, suite, **BUILD_FOLDERS[capture])
     artifacts = files(tmp_path, "build")
-    winner = publication.publish(Store(bucket), prefix, "build.json", COMMIT, artifacts, attempt="winner")
-    store[prefix + "/metarocq.tar.gz"] = b"historical partial tarball"
+    if layout == "legacy":
+        for name, path in artifacts.items():
+            store[f"{prefix}/{name}"] = path.read_bytes()
+        winner = prefix
+    else:
+        winner = publication.publish(Store(bucket), prefix, "build.json", COMMIT, artifacts, attempt="winner")
+        store[prefix + "/metarocq.tar.gz"] = b"historical partial tarball"
     sha = hashlib.sha256(artifacts["metarocq.tar.gz"].read_bytes()).hexdigest()
     read = rj.read_build(bucket, prefix + "/metarocq.tar.gz", sha)
     assert read == rj.read_build(bucket, winner + "/metarocq.tar.gz", sha)
@@ -750,14 +763,15 @@ def test_build_reader_resolves_one_complete_attempt(tmp_path, bucket, store, sui
         winner + "/metarocq.tar.gz", winner + "/build.json", COMMIT)
 
 
-@pytest.mark.parametrize("suite,capture", [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("capture", list(BUILD_FOLDERS))
+@pytest.mark.parametrize("suite", [False, True])
 @pytest.mark.parametrize("layout", ["legacy", "reference"])
 def test_build_reader_refuses_other_commit(tmp_path, bucket, store, suite, capture, layout):
     import publication
     from test_publication import COMMIT, Store, files
 
     expected = "2" * 40
-    prefix = host_ops.build_output(expected, suite, schedule_capture=capture)
+    prefix = host_ops.build_output(expected, suite, **BUILD_FOLDERS[capture])
     artifacts = files(tmp_path, "build")
     if layout == "legacy":
         store[prefix + "/build.json"] = artifacts["build.json"].read_bytes()

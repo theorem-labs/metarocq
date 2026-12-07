@@ -26,6 +26,7 @@ BUILD_OUTPUTS = ledger.ROOT + "bench/build-outputs/"
 GUARD_OUTPUTS = ledger.ROOT + "bench/guard-axioms/"
 TEST_SUITE_SUFFIX = "-test-suite"
 SCHEDULE_CAPTURE_SUFFIX = "-schedule-capture"
+PREFORCE_CAPTURE_SUFFIX = "-preforce-capture"
 GIT_SECONDS = 120
 GCS_BLOCK_START = "cat > /scratch/gcs.py <<'PY'\n"
 GCS_BLOCK_END = "\nPY\n"
@@ -101,12 +102,16 @@ class PublicationReader:
 
 
 def resolve_output(bucket, prefix: str, marker: str, *, commit: str | None = None) -> str | None:
+    """``publication.resolve`` over the host bucket. Without ``commit``, a build or guard output path binds the commit
+    its folder name encodes (``<commit>``, ``-test-suite``, ``-schedule-capture``, ``-preforce-capture``, both capture
+    suffixes after ``-test-suite``, ``-diagnostic-plugin``), so a marker or reference of another commit is refused."""
     if commit is None:
         for root in (BUILD_OUTPUTS, GUARD_OUTPUTS):
             if prefix.startswith(root):
                 leaf = prefix[len(root):].split("/", 1)[0]
                 match = re.fullmatch(
-                    r"([0-9a-f]{40})(?:(?:-test-suite)?-schedule-capture|-test-suite|-diagnostic-plugin)?", leaf)
+                    r"([0-9a-f]{40})(?:(?:-test-suite)?-(?:schedule|preforce)-capture|-test-suite|-diagnostic-plugin)?",
+                    leaf)
                 if match is not None:
                     commit = match[1]
                 break
@@ -117,10 +122,15 @@ def gs(name: str) -> str:
     return f"gs://{BUCKET}/{name}"
 
 
-def build_output(commit: str, with_test_suite: bool, *, schedule_capture: bool = False) -> str:
-    """Build outputs without the final slash; capture mode has its own completion reference."""
+def build_output(commit: str, with_test_suite: bool, *, schedule_capture: bool = False,
+                 preforce_capture: bool = False) -> str:
+    """Build outputs without the final slash; each capture mode has its own folder and completion reference, and a
+    build runs at most one capture."""
+    if schedule_capture and preforce_capture:
+        raise Refused("a build runs one capture: schedule capture and preforce capture are both asked for")
     return (BUILD_OUTPUTS + commit + (TEST_SUITE_SUFFIX if with_test_suite else "")
-            + (SCHEDULE_CAPTURE_SUFFIX if schedule_capture else ""))
+            + (SCHEDULE_CAPTURE_SUFFIX if schedule_capture else "")
+            + (PREFORCE_CAPTURE_SUFFIX if preforce_capture else ""))
 
 
 def guard_output(commit: str, with_test_suite: bool) -> str:

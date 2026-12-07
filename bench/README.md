@@ -182,7 +182,12 @@ check and diagnostic renderers. No renderer imports another renderer.
 attempt and returns the completed winner's prefix. `publication.resolve(store, prefix, marker, *, commit=None)`
 returns one completed prefix or `None`; a present malformed or incomplete reference raises `publication.Refused`.
 The store provides `read`, `exists`, `create` and `upload`; `GcsStore` uses build.sh's shared client in Jobs, while
-`host_ops.resolve_output` adapts the host bucket and checks the commit encoded by a bench output path.
+`host_ops.resolve_output` adapts the host bucket and checks the commit encoded by a bench output path. Without an
+explicit commit, it reads the commit from the output folder's name: `<commit>`, `<commit>-test-suite`,
+`<commit>-schedule-capture`, `<commit>-test-suite-schedule-capture`, `<commit>-preforce-capture`,
+`<commit>-test-suite-preforce-capture` or `<commit>-diagnostic-plugin`, then passes it to `publication.resolve`.
+`publication.resolve`'s commit check is unchanged: given a commit, it refuses a reference of another commit and, in
+either layout, a marker of another commit. A folder name of another form binds no commit.
 `publication.local_folder` resolves downloaded guard folders for `x4_record.compare_assumptions`, including k3's
 `assumptions` command. `render_build.built_tarball`, `render_job.read_build` and
 `capture_diagnostics.resolved_tarball` resolve before pinning any artifact paths. The raw `build.json` or `plugin.json`
@@ -226,6 +231,23 @@ short-machine, oracle and full-machine attempt. Its modes `gc-short`, `gc-oracle
 typed inputs, add only idle waits and runtime GC calls, and are labelled GC-only: no benchmark figure comes from
 them. Each runs to its end (exit 0) and under a cap inside its target attempt (exit 124); `PROBE.md`, "GC capture",
 gives the modes, the expected lines and the caps.
+
+**Probe-only pre-force census captures** (plan.md v31, G1, rows B1 to B13; `PROBE.md`, "H1 capture surface"): add
+`--preforce-capture` to a build render. The renderer adds `PREFORCE_CAPTURE=1` only for this mode and uses its own
+destination, `<commit>-preforce-capture/`, or `<commit>-test-suite-preforce-capture/` with `--with-test-suite` (k3's
+build, then the capture). It refuses `--schedule-capture`, guard, workbench, report-TERM-test and planted modes before
+any archive, stage or manifest. build.sh refuses a `PREFORCE_CAPTURE` that is set to anything but `1` (empty, `0` or
+another value), and both capture variables set to `1`, with exit 2 before the build starts. After plugin install,
+build.sh runs `BET2428_PROBE=1 make -C bench/preforce_probe capture CAPTURE_DIR="$OUT/preforce-probe"`, with
+`BET2428_PROBE` on this command only, and keeps `capture.log` and `capture.exit` in that folder. A nonzero exit, or
+`commands.txt`, `source-sha256.txt` or `raw-sha256.txt` absent or empty, gives deterministic exit 39 and publishes no
+attempt: `build.log`, `build.exit` and the `preforce-probe/` files go to `<output>/failed/<pod>/`, where no reader
+resolves them. On success the `preforce-probe/` files go into the immutable build attempt before its `build.json` and
+the final `complete.json`. A failed upload ends the pod with exit 4, retried as for the schedule capture. Readers
+resolve the complete same-commit attempt of either folder, in the direct or the referenced layout, and refuse a marker
+or reference of another commit (`host_ops.resolve_output`, above). `build/test_render_build.py::test_render_preforce_capture`
+runs rows B1 to B13; `test_preforce_read.py::test_preforce_capture_resolution` runs `render_job.read_build` and
+`capture_diagnostics.resolved_tarball` on valid, wrong-commit and incomplete captures.
 
 **k3's build** (Verification document v4, k3; plan.md v25, T6; the architect's target set,
 dispatch://BET-2428/comment/38c670de-5bfb-492d-ac43-d1fc05db8500), build.sh's `k3_build`, after `configure.sh local`,

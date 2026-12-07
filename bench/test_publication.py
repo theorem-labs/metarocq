@@ -344,11 +344,24 @@ def minimal_checkout(tmp_path, renderer):
     return target
 
 
+#: The capture modes of ``host_ops.build_output``: its keyword, the folder suffix, and two raw file names of the
+#: capture's folder in the attempt (plan.md v25, G1, the schedule capture; plan.md v31, G1, row B8, the pre-force
+#: census capture).
+CAPTURES = {
+    "schedule capture": ({"schedule_capture": True}, "-schedule-capture",
+                         ("schedule-probe/S1-Conv.stderr", "schedule-probe/S2-Conv.stderr")),
+    "preforce capture": ({"preforce_capture": True}, "-preforce-capture",
+                         ("preforce-probe/P5.stderr", "preforce-probe/P6.stderr")),
+}
+
+
+@pytest.mark.parametrize("capture", list(CAPTURES))
 @pytest.mark.parametrize("suite", [False, True])
 @pytest.mark.parametrize("layout", ["legacy", "reference"])
-def test_capture_prefix_binds_its_commit_without_an_explicit_argument(tmp_path, bucket, store, suite, layout):
-    prefix = host_ops.build_output(COMMIT, suite, schedule_capture=True)
-    assert prefix == PREFIX + ("-test-suite" if suite else "") + "-schedule-capture"
+def test_capture_prefix_binds_its_commit_without_an_explicit_argument(tmp_path, bucket, store, suite, layout, capture):
+    mode, suffix, _raw = CAPTURES[capture]
+    prefix = host_ops.build_output(COMMIT, suite, **mode)
+    assert prefix == PREFIX + ("-test-suite" if suite else "") + suffix
     artifacts = files(tmp_path, "capture")
     if layout == "legacy":
         store[prefix + "/build.json"] = artifacts["build.json"].read_bytes()
@@ -365,45 +378,59 @@ def test_capture_prefix_binds_its_commit_without_an_explicit_argument(tmp_path, 
     with pytest.raises(pub.Refused) as refused:
         host_ops.resolve_output(bucket, prefix, "build.json")
     assert str(refused.value) == f"build.json: completion record is not of commit {COMMIT}"
+    # COMMIT's marker or reference below the capture folder of another commit.
+    elsewhere = host_ops.build_output(other, suite, **mode)
+    if layout == "legacy":
+        store[elsewhere + "/build.json"] = artifacts["build.json"].read_bytes()
+        reason = f"build.json: completion record is not of commit {other}"
+    else:
+        pub.publish(Store(bucket), elsewhere, "build.json", COMMIT, artifacts, attempt="capture")
+        reason = f"{elsewhere}/complete.json: reference is of commit {COMMIT}, not {other}"
+    with pytest.raises(pub.Refused) as refused:
+        host_ops.resolve_output(bucket, elsewhere, "build.json")
+    assert str(refused.value) == reason
 
 
+@pytest.mark.parametrize("capture", list(CAPTURES))
 @pytest.mark.parametrize("suite", [False, True])
-def test_capture_files_belong_to_one_complete_attempt(tmp_path, bucket, store, suite):
-    prefix = host_ops.build_output(COMMIT, suite, schedule_capture=True)
+def test_capture_files_belong_to_one_complete_attempt(tmp_path, bucket, store, suite, capture):
+    mode, _suffix, (name, _second) = CAPTURES[capture]
+    prefix = host_ops.build_output(COMMIT, suite, **mode)
     artifacts = files(tmp_path, "capture")
     # Deliberately partial raw bytes, not a fabricated valid trace fixture.
     raw = artifacts["build.log"].parent / "raw.stderr"
     raw.write_bytes(b"partial raw capture\n")
-    artifacts["schedule-probe/S1-Conv.stderr"] = raw
+    artifacts[name] = raw
     io = Store(bucket)
     winner = pub.publish(io, prefix, "build.json", COMMIT, artifacts, attempt="capture")
     reference = json.loads(store[prefix + "/complete.json"])
     assert reference["files"] == sorted(artifacts)
-    assert store[winner + "/schedule-probe/S1-Conv.stderr"] == raw.read_bytes()
+    assert store[f"{winner}/{name}"] == raw.read_bytes()
     writes = [key for operation, key in bucket.writes()]
     assert writes[-2:] == [winner + "/build.json", prefix + "/complete.json"]
-    assert writes.index(winner + "/schedule-probe/S1-Conv.stderr") < writes.index(winner + "/build.json")
+    assert writes.index(f"{winner}/{name}") < writes.index(winner + "/build.json")
     assert host_ops.resolve_output(bucket, prefix, "build.json") == winner
-    del store[winner + "/schedule-probe/S1-Conv.stderr"]
-    store[prefix + "/schedule-probe/S1-Conv.stderr"] = raw.read_bytes()
+    del store[f"{winner}/{name}"]
+    store[f"{prefix}/{name}"] = raw.read_bytes()
     with pytest.raises(pub.Refused) as refused:
         host_ops.resolve_output(bucket, prefix, "build.json")
-    assert str(refused.value) == (
-        f"{prefix}/complete.json: incomplete attempt: {winner}/schedule-probe/S1-Conv.stderr is absent")
+    assert str(refused.value) == f"{prefix}/complete.json: incomplete attempt: {winner}/{name} is absent"
 
 
-def test_failed_capture_upload_keeps_partial_attempt_without_completion(tmp_path, bucket, store):
-    prefix = host_ops.build_output(COMMIT, False, schedule_capture=True)
+@pytest.mark.parametrize("capture", list(CAPTURES))
+def test_failed_capture_upload_keeps_partial_attempt_without_completion(tmp_path, bucket, store, capture):
+    mode, _suffix, (first, second) = CAPTURES[capture]
+    prefix = host_ops.build_output(COMMIT, False, **mode)
     artifacts = files(tmp_path, "capture")
     raw = artifacts["build.log"].parent / "raw.stderr"
     raw.write_bytes(b"partial raw capture\n")
-    artifacts["schedule-probe/S1-Conv.stderr"] = raw
-    artifacts["schedule-probe/S2-Conv.stderr"] = raw
+    artifacts[first] = raw
+    artifacts[second] = raw
     io = Store(bucket)
-    io.fail_upload = prefix + "/attempts/first/schedule-probe/S2-Conv.stderr"
+    io.fail_upload = f"{prefix}/attempts/first/{second}"
     with pytest.raises(pub.Refused, match="^upload refused: HTTP 503$"):
         pub.publish(io, prefix, "build.json", COMMIT, artifacts, attempt="first")
-    assert store[prefix + "/attempts/first/schedule-probe/S1-Conv.stderr"] == raw.read_bytes()
+    assert store[f"{prefix}/attempts/first/{first}"] == raw.read_bytes()
     assert prefix + "/attempts/first/build.json" not in store
     assert prefix + "/complete.json" not in store
     assert host_ops.resolve_output(bucket, prefix, "build.json") is None

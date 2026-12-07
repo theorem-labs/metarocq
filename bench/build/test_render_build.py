@@ -1,5 +1,5 @@
 """Tests of ``render_build.py``, BET-2428's builds-bet Jobs (plan.md v20, T2 and 5.11), and of build.sh's k3 steps
-(Verification document v4, k3; plan.md v25, T6) as bash runs them.
+(Verification document v4, k3; plan.md v25, T6) and capture steps (plan.md v25 and v31, G1) as bash runs them.
 
 Inputs as production makes them: BET-1402's real Job specs and F's real build outputs (``fixtures/``, with their
 sources in ``fixtures/SOURCES.md``), the real ``git archive`` of F from this repository, the real scripts of this
@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -152,7 +153,7 @@ def test_build_job_is_h1f_with_the_listed_changes(tmp_path):
         {"action": "Count", "onPodConditions": [{"type": "DisruptionTarget"}]},
         {"action": "FailJob", "onExitCodes": {"containerName": "build", "operator": "In",
                                                "values": [2, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35,
-                                                          36, 37, 38, 40, 41, 50, 51, 60, 61]}},
+                                                          36, 37, 38, 39, 40, 41, 50, 51, 60, 61]}},
     ]
     # Shell return codes exclude the GCS Python block; helpers now live in ordinary modules.
     text = script("build.sh")
@@ -1149,3 +1150,415 @@ def test_capture_is_published_in_the_attempt_or_retained_without_success(tmp_pat
         assert puts == [[f"{out}/schedule-probe/{name}", f"gs://b/d/failed/pod/schedule-probe/{name}"] for name in names]
     else:
         assert puts == []
+
+
+# --- the pre-force census capture (plan.md v31, G1, rows B1 to B13) ------------------------------------------------
+
+#: The files that build.sh requires, each present and not empty, beside the raw outputs of bench/preforce_probe's
+#: capture.
+PREFORCE_REQUIRED = ("commands.txt", "source-sha256.txt", "raw-sha256.txt")
+#: The files that ``_preforce_work``'s main leaves in the capture folder: a raw row output, capture.log and capture.exit.
+CAPTURE_RAW = ("P5.stderr", "capture.exit", "capture.log")
+PREFORCE_BUILD_ONLY = ("refused: --preforce-capture requires a build without --guard, --test-build-end, --workbench "
+                       "or --planted")
+BUCKET_ROOT = "gs://theorem-build-io/"
+
+
+def _build_sh_variables(assign: str) -> tuple[int, str, str]:
+    """build.sh from its first line as bash runs it, with the Job's variables and ``assign``, its first ``mkdir``
+    replaced by a stop: (exit, stdout, stderr). Exit 99 with ``mkdir reached`` means that every variable check passed
+    and the build would start; another exit came before the build's first step."""
+    job = (f"HOST=H1 CHECKER=F COMMIT={F} IMAGE_DIGEST=d PATCH=none INPUTS=x JOBS=16 IN=gs://b/in DEST=gs://b/d "
+           "WITH_TEST_SUITE=0")
+    program = f'mkdir() {{ echo "mkdir reached"; exit 99; }}\n{job} {assign}\n{script("build.sh")}'
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                          env={"PATH": os.environ["PATH"]})
+    return done.returncode, done.stdout, done.stderr
+
+
+def _installs(with_test_suite: str = "0") -> list[str]:
+    """The printed compile and install steps of ``_preforce_steps``."""
+    compile_line = "k3_build" if with_test_suite == "1" else "-j16 " + " ".join(SEVEN) + "|unset|unset"
+    return [compile_line, *(f"-C {d} install|unset|unset" for d in SEVEN)]
+
+
+def _preforce_steps(root: Path, assign: str, *, capture_rc: int = 0, leaves: dict | None = None,
+                    with_test_suite: str = "0") -> tuple[list[str], Path]:
+    """build.sh's steps from compile to pack as bash runs them, with ``make`` and ``k3_build`` replaced by echoes (make
+    prints its arguments and both probe variables). The pre-force capture's make writes one raw row output and
+    ``leaves`` (name: text; all required files by default) into ``$OUT/preforce-probe/`` and returns ``capture_rc``.
+    (printed lines, the out folder)."""
+    leaves = {name: f"{name}\n" for name in PREFORCE_REQUIRED} if leaves is None else leaves
+    steps = _block(script("build.sh"), "  phase compile\n", "  phase pack\n").replace("/usr/bin/time", "/nonexistent/time")
+    out = root / "out"
+    out.mkdir(parents=True)
+    leave = "".join(f'printf %s {shlex.quote(text)} > "$OUT/preforce-probe/{name}"; ' for name, text in leaves.items())
+    program = (
+        "set -uo pipefail\nphase() { :; }\nk3_build() { echo k3_build; }\n"
+        'make() { printf "%s|%s|%s\\n" "$*" "${BET2428_PROBE-unset}" "${BET2428_PROBE_ALL-unset}"; '
+        'if [ "$*" = "-C bench/preforce_probe capture CAPTURE_DIR=$OUT/preforce-probe" ]; then '
+        f'echo raw > "$OUT/preforce-probe/P5.stderr"; {leave}return {capture_rc}; fi; }}\n'
+        f'OUT={shlex.quote(str(out))} JOBS=16 TARGETS="{" ".join(SEVEN)}" WITH_TEST_SUITE={with_test_suite} {assign}\n'
+        f"steps() {{\n{steps}}}\nsteps; rc=$?\n"
+        'echo "rc $rc flags ${BET2428_PROBE-unset} ${BET2428_PROBE_ALL-unset}"\n'
+    )
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                          env={"PATH": os.environ["PATH"]})
+    assert (done.returncode, done.stderr) == (0, ""), done.stdout + done.stderr
+    return done.stdout.splitlines(), out
+
+
+def _preforce_work(root: Path, dest: str, *, main_rc: int = 0, publish_rc: int = 0, assign: str = "PREFORCE_CAPTURE=1",
+                   folder: str = "preforce-probe", with_test_suite: str = "0") -> tuple[int, list[list[str]], Path]:
+    """build.sh's ``work`` as bash runs it, with python3 (publication.py and gcs.py) replaced by a log that answers
+    resolve 1 (not finished) and publish ``publish_rc``. Its main leaves ``CAPTURE_RAW`` in ``$OUT/<folder>/`` (with
+    the test-suite, k3's files too), and ``$OUT/ok`` when it returns 0. (exit, each logged call split in words, out)."""
+    work = _block(script("build.sh"), "work() {\n", "\nreports_begin\n")
+    out, src = root / "work-out", root / "src"
+    (src / "metarocq" / "safechecker-plugin" / "src").mkdir(parents=True)
+    out.mkdir()
+    raw = "".join(f'echo {name} > "$OUT/{folder}/{name}"; ' for name in CAPTURE_RAW)
+    k3 = ('mkdir -p "$OUT/k3"; : > "$OUT/k3/required.log"; : > "$OUT/k3-inventory.json"; '
+          if with_test_suite == "1" else "")
+    program = (
+        "set -uo pipefail\nphase() { :; }\n"
+        'python3() { echo "$*" >> "$OUT/calls"; [ "$2" = resolve ] && return 1; '
+        f'[ "$2" = publish ] && return {publish_rc}; return 0; }}\n'
+        f'main() {{ mkdir -p "$OUT/{folder}"; {raw}{k3}' + ('touch "$OUT/ok"; ' if main_rc == 0 else "")
+        + f"return {main_rc}; }}\n{work}\n"
+        f"OUT={shlex.quote(str(out))} SRC={shlex.quote(str(src))} DEST={dest} PATCH=none HOSTNAME=pod "
+        f"COMMIT={F} WITH_TEST_SUITE={with_test_suite} {assign}\nwork\n"
+    )
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                          env={"PATH": os.environ["PATH"]})
+    calls = [line.split() for line in (out / "calls").read_text().splitlines()]
+    return done.returncode, calls, out
+
+
+def _capture_artifacts(out: Path, folder: str = "preforce-probe") -> list[str]:
+    return [f"{folder}/{name}={out}/{folder}/{name}" for name in sorted(CAPTURE_RAW)]
+
+
+def _refused_first(ctx, *argv: str) -> tuple[int, list[str]]:
+    """``render_build.main`` with ``--stage``, the fake bucket and a repository that does not exist: no bucket call
+    and no manifest, and a refusal other than the archive's, so it came before the archive, the stage and the write."""
+    out = io.StringIO()
+    path = ctx.tmp_path / "refused.json"
+    code = rb.main([*argv, "--reports", "pre-drivers", "--stage", "--session", SESSION, "--out", str(path)],
+                   bucket=ctx.bucket, repo=ctx.tmp_path / "no-repository", new_intent=lambda: INTENT, out=out)
+    assert ctx.bucket.calls == []
+    assert not path.exists()
+    return code, out.getvalue().splitlines()
+
+
+def _b1(ctx):
+    code, lines, job, _ = render(ctx.tmp_path, "--commit", F, "--reports", "pre-drivers")
+    assert code == 0, lines
+    e = env(job)
+    assert "PREFORCE_CAPTURE" not in e and "SCHEDULE_CAPTURE" not in e
+    assert host_ops.build_output(F, False) == F_BUILD
+    assert e["DEST"] == {"name": "DEST", "value": BUCKET_ROOT + F_BUILD}
+    assert lines[1] == f"outputs {BUCKET_ROOT}{F_BUILD}/"
+    assert _build_sh_variables("") == (99, "mkdir reached\n", "")
+    printed, out = _preforce_steps(ctx.tmp_path / "steps", "")
+    assert printed == [*_installs(), "rc 0 flags unset unset"]
+    assert not (out / "preforce-probe").exists()
+    # Files in a preforce-probe/ folder are no part of an ordinary build's attempt.
+    rc, calls, out = _preforce_work(ctx.tmp_path / "work", BUCKET_ROOT + F_BUILD, assign="")
+    assert rc == 0
+    (publication,) = [call for call in calls if call[1] == "publish"]
+    assert publication[:5] == ["/scratch/publication.py", "publish", BUCKET_ROOT + F_BUILD, "build.json", F]
+    assert publication[-1] == f"build.json={out}/build.json"
+    assert not [word for word in publication if word.startswith("preforce-probe/")]
+
+
+def _b2(ctx):
+    code, _, plain, _ = render(ctx.tmp_path, "--commit", F, "--reports", "pre-drivers", name="plain.json")
+    code2, lines, job, _ = render(ctx.tmp_path, "--commit", F, "--reports", "pre-drivers", "--preforce-capture",
+                                  name="census.json")
+    assert (code, code2) == (0, 0), lines
+    assert changes(job, plain) == {f"{C}.env[DEST]", f"{C}.env[PREFORCE_CAPTURE]"}
+    e = env(job)
+    assert e["PREFORCE_CAPTURE"] == {"name": "PREFORCE_CAPTURE", "value": "1"}
+    prefix = host_ops.build_output(F, False, preforce_capture=True)
+    assert prefix == F_BUILD + "-preforce-capture"
+    assert e["DEST"] == {"name": "DEST", "value": BUCKET_ROOT + prefix}
+    # The checker and commit that build.json records (build_record.py's --checker and --commit) are the plain build's.
+    assert (e["CHECKER"], e["COMMIT"]) == (env(plain)["CHECKER"], env(plain)["COMMIT"]) == (
+        {"name": "CHECKER", "value": "F"}, {"name": "COMMIT", "value": F})
+    assert lines[1] == f"outputs {BUCKET_ROOT}{prefix}/"
+    assert _build_sh_variables("PREFORCE_CAPTURE=1") == (99, "mkdir reached\n", "")
+    printed, out = _preforce_steps(ctx.tmp_path / "steps", "PREFORCE_CAPTURE=1")
+    command = f"-C bench/preforce_probe capture CAPTURE_DIR={out}/preforce-probe|1|unset"
+    # After the install, with BET2428_PROBE=1 on that command only.
+    assert printed == [*_installs(), command, "rc 0 flags unset unset"]
+    capture = out / "preforce-probe"
+    assert (capture / "capture.log").read_text() == command + "\n"
+    assert (capture / "capture.exit").read_text() == "0\n"
+    assert sorted(path.name for path in capture.iterdir()) == sorted(
+        ["P5.stderr", "capture.exit", "capture.log", *PREFORCE_REQUIRED])
+    rc, calls, out = _preforce_work(ctx.tmp_path / "work", BUCKET_ROOT + prefix)
+    assert rc == 0
+    assert calls[0] == ["/scratch/publication.py", "resolve", BUCKET_ROOT + prefix, "build.json", F]
+    (publication,) = [call for call in calls if call[1] == "publish"]
+    assert publication[:5] == ["/scratch/publication.py", "publish", BUCKET_ROOT + prefix, "build.json", F]
+    assert publication[-4:] == [*_capture_artifacts(out), f"build.json={out}/build.json"]
+    assert not [call for call in calls if call[1] == "put"]
+
+
+def _b3(ctx):
+    code, _, plain, _ = render(ctx.tmp_path, "--commit", F, "--reports", "pre-drivers", name="plain.json")
+    code2, lines, job, _ = render(ctx.tmp_path, "--commit", F, "--reports", "pre-drivers", "--schedule-capture",
+                                  name="schedule.json")
+    assert (code, code2) == (0, 0), lines
+    assert changes(job, plain) == {f"{C}.env[DEST]", f"{C}.env[SCHEDULE_CAPTURE]"}
+    assert env(job)["SCHEDULE_CAPTURE"] == {"name": "SCHEDULE_CAPTURE", "value": "1"}
+    assert env(job)["DEST"]["value"] == f"{BUCKET_ROOT}{F_BUILD}-schedule-capture"
+    assert host_ops.build_output(F, True, schedule_capture=True) == F_BUILD + "-test-suite-schedule-capture"
+    assert _build_sh_variables("SCHEDULE_CAPTURE=1") == (99, "mkdir reached\n", "")
+    printed, out = _preforce_steps(ctx.tmp_path / "steps", "SCHEDULE_CAPTURE=1")
+    assert printed == [*_installs(), "-C bench/schedule_probe capture|1|1", "rc 0 flags unset unset"]
+    assert not (out / "preforce-probe").exists()
+    assert (out / "schedule-probe" / "capture.exit").read_text() == "0\n"
+    rc, calls, out = _preforce_work(ctx.tmp_path / "work", "gs://b/d", assign="SCHEDULE_CAPTURE=1",
+                                    folder="schedule-probe")
+    assert rc == 0
+    (publication,) = [call for call in calls if call[1] == "publish"]
+    assert publication[-4:] == [*_capture_artifacts(out, "schedule-probe"), f"build.json={out}/build.json"]
+
+
+def _b4(ctx):
+    for extra in ([], ["--with-test-suite"]):
+        code, lines = _refused_first(ctx, "--commit", F, "--schedule-capture", "--preforce-capture", *extra)
+        assert (code, lines) == (1, [
+            "refused: --schedule-capture and --preforce-capture cannot be combined: a build runs one capture"])
+    both = "^a build runs one capture: schedule capture and preforce capture are both asked for$"
+    with pytest.raises(host_ops.Refused, match=both):
+        host_ops.build_output(F, False, schedule_capture=True, preforce_capture=True)
+    with pytest.raises(host_ops.Refused, match=both):
+        rb.build_manifest(F, with_test_suite=False, source_sha256=F_SOURCE_SHA256, podreport_sha256=PODREPORT_SHA256,
+                          session=SESSION, planted=None, suspend=False, schedule_capture=True, preforce_capture=True)
+    assert _build_sh_variables("SCHEDULE_CAPTURE=1 PREFORCE_CAPTURE=1") == (
+        2, "SCHEDULE_CAPTURE and PREFORCE_CAPTURE are both 1; a build runs one capture\n", "")
+
+
+def _b5(ctx):
+    for value in ("", "0", "2", "yes"):
+        assert _build_sh_variables(f"PREFORCE_CAPTURE={shlex.quote(value)}") == (
+            2, f"PREFORCE_CAPTURE is '{value}', not 1; leave it unset for an ordinary build\n", "")
+
+
+def _b6(ctx):
+    import render_job as rj
+
+    # 2: make's own failure (no capture target, a link error); 7: the capture's own failure (a row failed).
+    for capture_rc in (2, 7):
+        printed, out = _preforce_steps(ctx.tmp_path / f"exit-{capture_rc}", "PREFORCE_CAPTURE=1", capture_rc=capture_rc)
+        command = f"-C bench/preforce_probe capture CAPTURE_DIR={out}/preforce-probe|1|unset"
+        assert printed == [*_installs(), command, f"preforce capture exit {capture_rc}", "rc 39 flags unset unset"]
+        assert (out / "preforce-probe" / "capture.log").read_text() == command + "\n"
+        assert (out / "preforce-probe" / "capture.exit").read_text() == f"{capture_rc}\n"
+    required = {name: f"{name}\n" for name in PREFORCE_REQUIRED}
+    for name in PREFORCE_REQUIRED:
+        for case, leaves in (("absent", {n: t for n, t in required.items() if n != name}), ("empty", {**required, name: ""})):
+            printed, out = _preforce_steps(ctx.tmp_path / f"{case}-{name}", "PREFORCE_CAPTURE=1", leaves=leaves)
+            assert printed[-2:] == [f"preforce capture left no {name}", "rc 39 flags unset unset"], (case, printed)
+            assert (out / "preforce-probe" / "capture.exit").read_text() == "0\n"
+    # The failed pod: no attempt is published; build.log, build.exit and the raw capture files go to failed/<pod>/.
+    prefix = host_ops.build_output(F, False, preforce_capture=True)
+    dest = BUCKET_ROOT + prefix
+    rc, calls, out = _preforce_work(ctx.tmp_path / "work", dest, main_rc=39)
+    assert rc == 39
+    assert not [call for call in calls if call[1] == "publish"]
+    puts = [call[2:] for call in calls if call[1] == "put"]
+    assert [f"{out}/build.log", f"{dest}/failed/pod/build.log"] in puts
+    assert [f"{out}/build.exit", f"{dest}/failed/pod/build.exit"] in puts
+    assert (out / "build.exit").read_text() == "39\n"
+    assert [put for put in puts if "/preforce-probe/" in put[1]] == [
+        [f"{out}/preforce-probe/{name}", f"{dest}/failed/pod/preforce-probe/{name}"] for name in sorted(CAPTURE_RAW)]
+    # Those retained files are never a usable capture: no reader resolves them.
+    for source, target in puts:
+        ctx.store[target.removeprefix(BUCKET_ROOT)] = Path(source).read_bytes()
+    assert host_ops.resolve_output(ctx.bucket, prefix, "build.json") is None
+    with pytest.raises(rj.Refused, match=f"^{re.escape(dest)}/build.json is absent or empty$"):
+        rj.read_build(ctx.bucket, prefix + "/metarocq.tar.gz", "a" * 64)
+
+
+def _b7(ctx):
+    import publication
+    from test_publication import COMMIT, Store, files
+
+    code, _, plain, _ = render(ctx.tmp_path, "--commit", F, "--reports", "pre-drivers", name="plain.json")
+    code2, _, job, _ = render(ctx.tmp_path, "--commit", F, "--reports", "pre-drivers", "--preforce-capture",
+                              name="census.json")
+    assert (code, code2) == (0, 0)
+    # The build's failure and retry rule: a failed capture (39) fails the Job at once, as a failed compile does; a
+    # failed upload (4) or a lost pod is retried by a new pod, up to backoffLimit 3.
+    assert (job["spec"]["podFailurePolicy"], job["spec"]["backoffLimit"]) == (
+        plain["spec"]["podFailurePolicy"], plain["spec"]["backoffLimit"])
+    assert job["spec"]["backoffLimit"] == 3
+    failing = job["spec"]["podFailurePolicy"]["rules"][1]["onExitCodes"]["values"]
+    assert 39 in failing and 4 not in failing
+    # The intent and the pod reports, as every build keeps them.
+    assert job["metadata"]["labels"]["theorem.dev/bench-intent"] == INTENT
+    assert {name: env(job)[name] for name in (*STAMP_ENV, "PODREPORT", "PODREPORT_SHA256")} == {
+        name: env(plain)[name] for name in (*STAMP_ENV, "PODREPORT", "PODREPORT_SHA256")}
+    # A failed upload of the attempt: exit 4, and the raw capture files kept under failed/<pod>/.
+    dest = BUCKET_ROOT + host_ops.build_output(F, False, preforce_capture=True)
+    rc, calls, out = _preforce_work(ctx.tmp_path / "work", dest, publish_rc=2)
+    assert rc == 4
+    assert [call[2:] for call in calls if call[1] == "put"] == [
+        [f"{out}/preforce-probe/{name}", f"{dest}/failed/pod/preforce-probe/{name}"] for name in sorted(CAPTURE_RAW)]
+    # A lost attempt is not finished, so the next pod builds again; its fresh attempt leaves the lost one's bytes and
+    # a later attempt leaves the winner's reference as they are: nothing is deleted or written twice over.
+    prefix = host_ops.build_output(COMMIT, False, preforce_capture=True)
+    artifacts = files(ctx.tmp_path, "census")
+    for name in CAPTURE_RAW:
+        path = ctx.tmp_path / "census" / name
+        path.write_bytes(f"{name} partial\n".encode())
+        artifacts[f"preforce-probe/{name}"] = path
+    writer = Store(ctx.bucket)
+    writer.fail_upload = f"{prefix}/attempts/lost/preforce-probe/capture.log"
+    with pytest.raises(publication.Refused, match="^upload refused: HTTP 503$"):
+        publication.publish(writer, prefix, "build.json", COMMIT, artifacts, attempt="lost")
+    lost = {name: data for name, data in ctx.store.items() if name.startswith(f"{prefix}/attempts/lost/")}
+    assert f"{prefix}/attempts/lost/preforce-probe/P5.stderr" in lost
+    assert host_ops.resolve_output(ctx.bucket, prefix, "build.json") is None
+    writer.fail_upload = None
+    winner = publication.publish(writer, prefix, "build.json", COMMIT, artifacts, attempt="retry")
+    assert winner == f"{prefix}/attempts/retry"
+    reference = ctx.store[f"{prefix}/complete.json"]
+    assert publication.publish(writer, prefix, "build.json", COMMIT, artifacts, attempt="late") == winner
+    assert ctx.store[f"{prefix}/complete.json"] == reference
+    assert {name: data for name, data in ctx.store.items() if name.startswith(f"{prefix}/attempts/lost/")} == lost
+    assert host_ops.resolve_output(ctx.bucket, prefix, "build.json") == winner
+    assert not [call for call in ctx.bucket.writes() if call[0] == "delete"]
+
+
+def _b8(ctx):
+    import capture_diagnostics as cd
+    import publication
+    import render_job as rj
+    from test_publication import COMMIT, Store, files
+
+    other = "2" * 40
+    for suite in (False, True):
+        for layout in ("direct", "reference"):
+            ctx.store.clear()
+            root = ctx.tmp_path / f"{'suite' if suite else 'plain'}-{layout}"
+            root.mkdir()
+            prefix = host_ops.build_output(COMMIT, suite, preforce_capture=True)
+            assert prefix == (f"results/BET-2428/bench/build-outputs/{COMMIT}" + ("-test-suite" if suite else "")
+                              + "-preforce-capture")
+            artifacts = files(root, "census")
+            if layout == "direct":
+                for name, path in artifacts.items():
+                    ctx.store[f"{prefix}/{name}"] = path.read_bytes()
+                winner = prefix
+            else:
+                winner = publication.publish(Store(ctx.bucket), prefix, "build.json", COMMIT, artifacts, attempt="winner")
+            sha = hashlib.sha256(artifacts["metarocq.tar.gz"].read_bytes()).hexdigest()
+            for tarball in (prefix + "/metarocq.tar.gz", winner + "/metarocq.tar.gz"):
+                assert host_ops.resolve_output(ctx.bucket, tarball.rpartition("/")[0], "build.json") == winner
+                read = rj.read_build(ctx.bucket, tarball, sha)
+                assert (read.object, read.build_json_object, read.commit) == (
+                    winner + "/metarocq.tar.gz", winner + "/build.json", COMMIT)
+                assert cd.resolved_tarball(ctx.bucket, tarball, "build.json") == winner + "/metarocq.tar.gz"
+            assert publication.resolve(Store(ctx.bucket), prefix, "build.json", commit=COMMIT) == winner
+            # A marker of another commit.
+            marker = ctx.store[winner + "/build.json"]
+            ctx.store[winner + "/build.json"] = json.dumps({**json.loads(marker), "commit": other}).encode()
+            for resolve in (lambda: host_ops.resolve_output(ctx.bucket, prefix, "build.json"),
+                            lambda: rj.read_build(ctx.bucket, prefix + "/metarocq.tar.gz", sha),
+                            lambda: cd.resolved_tarball(ctx.bucket, prefix + "/metarocq.tar.gz", "build.json")):
+                with pytest.raises(publication.Refused) as refused:
+                    resolve()
+                assert str(refused.value) == f"build.json: completion record is not of commit {COMMIT}"
+            ctx.store[winner + "/build.json"] = marker
+            # A marker (direct) or a reference of COMMIT below the folder of another commit.
+            elsewhere = host_ops.build_output(other, suite, preforce_capture=True)
+            if layout == "direct":
+                ctx.store[elsewhere + "/build.json"] = marker
+                reason = f"build.json: completion record is not of commit {other}"
+            else:
+                publication.publish(Store(ctx.bucket), elsewhere, "build.json", COMMIT, artifacts, attempt="winner")
+                reason = f"{elsewhere}/complete.json: reference is of commit {COMMIT}, not {other}"
+            for resolve in (lambda: host_ops.resolve_output(ctx.bucket, elsewhere, "build.json"),
+                            lambda: rj.read_build(ctx.bucket, elsewhere + "/metarocq.tar.gz", sha),
+                            lambda: cd.resolved_tarball(ctx.bucket, elsewhere + "/metarocq.tar.gz", "build.json")):
+                with pytest.raises(publication.Refused) as refused:
+                    resolve()
+                assert str(refused.value) == reason
+
+
+def _b9(ctx):
+    assert _refused_first(ctx, "--guard", "--commit", F, "--preforce-capture") == (1, [PREFORCE_BUILD_ONLY])
+
+
+def _b10(ctx):
+    assert _refused_first(ctx, "--test-build-end", "--preforce-capture") == (1, [PREFORCE_BUILD_ONLY])
+
+
+def _b11(ctx):
+    assert _refused_first(ctx, "--workbench", "--commit", F, "--preforce-capture") == (1, [PREFORCE_BUILD_ONLY])
+
+
+def _b12(ctx):
+    assert _refused_first(ctx, "--commit", F, "--planted", "no-end", "--preforce-capture") == (1, [PREFORCE_BUILD_ONLY])
+    with pytest.raises(rb.Refused, match="^preforce capture takes no planted mode$"):
+        rb.build_manifest(F, with_test_suite=False, source_sha256=F_SOURCE_SHA256, podreport_sha256=PODREPORT_SHA256,
+                          session=SESSION, planted="no-end", suspend=False, preforce_capture=True)
+
+
+def _b13(ctx):
+    suite_args = ("--commit", F, "--reports", "pre-drivers", "--with-test-suite", "--added-test", "eta_cbn_schedule.vo")
+    code, _, suite, _ = render(ctx.tmp_path, *suite_args, name="suite.json")
+    code2, lines, job, _ = render(ctx.tmp_path, *suite_args, "--preforce-capture", name="census.json")
+    assert (code, code2) == (0, 0), lines
+    assert changes(job, suite) == {f"{C}.env[DEST]", f"{C}.env[PREFORCE_CAPTURE]"}
+    e = env(job)
+    prefix = host_ops.build_output(F, True, preforce_capture=True)
+    assert prefix == F_BUILD + "-test-suite-preforce-capture"
+    assert (e["DEST"]["value"], e["WITH_TEST_SUITE"]["value"], e["ADDED_TESTS"]["value"], e["PREFORCE_CAPTURE"]["value"]) == (
+        BUCKET_ROOT + prefix, "1", "eta_cbn_schedule.vo", "1")
+    assert "K3_INVENTORY" in e
+    assert lines[1] == f"outputs {BUCKET_ROOT}{prefix}/, ADDED_TESTS eta_cbn_schedule.vo"
+    # Both operations: k3's build, the install, then the capture.
+    printed, out = _preforce_steps(ctx.tmp_path / "steps", "PREFORCE_CAPTURE=1", with_test_suite="1")
+    assert printed == [*_installs("1"), f"-C bench/preforce_probe capture CAPTURE_DIR={out}/preforce-probe|1|unset",
+                       "rc 0 flags unset unset"]
+    rc, calls, out = _preforce_work(ctx.tmp_path / "work", BUCKET_ROOT + prefix, with_test_suite="1")
+    assert rc == 0
+    (publication,) = [call for call in calls if call[1] == "publish"]
+    assert publication[-6:] == [f"k3-inventory.json={out}/k3-inventory.json", f"k3/required.log={out}/k3/required.log",
+                                *_capture_artifacts(out), f"build.json={out}/build.json"]
+
+
+PREFORCE_CAPTURE_ROWS = {
+    "B1: no capture flag, variable absent: ordinary build, unchanged output identity": _b1,
+    "B2: --preforce-capture alone, PREFORCE_CAPTURE=1: native census capture, distinct output suffix, same recorded "
+    "checker commit": _b2,
+    "B3: --schedule-capture alone: existing schedule capture behavior unchanged": _b3,
+    "B4: both capture flags: refuse before staging or creating a Job": _b4,
+    "B5: PREFORCE_CAPTURE empty, 0 or another value: refuse before building, name the invalid variable": _b5,
+    "B6: native capture exits nonzero or a required output is absent: failed build evidence with raw log and exit, "
+    "never a usable capture": _b6,
+    "B7: build, capture or upload fails, or its Job is lost: intent, pod reports and output kept, the existing "
+    "failure/retry rule, no earlier record overwritten": _b7,
+    "B8: a tarball under -preforce-capture or -test-suite-preforce-capture, direct or referenced layout: the complete "
+    "same-commit attempt; a marker or reference of another commit refused": _b8,
+    "B9: --preforce-capture with --guard: refuse before staging or create": _b9,
+    "B10: --preforce-capture with --test-build-end: refuse before staging or create": _b10,
+    "B11: --preforce-capture with --workbench: refuse before staging or create": _b11,
+    "B12: --preforce-capture with --planted: refuse before staging or create": _b12,
+    "B13: --preforce-capture with --with-test-suite: the -test-suite-preforce-capture suffix, both operations": _b13,
+}
+
+
+@pytest.mark.parametrize("row", list(PREFORCE_CAPTURE_ROWS), ids=list(PREFORCE_CAPTURE_ROWS))
+def test_render_preforce_capture(tmp_path, store, bucket, row):
+    """plan.md v31, G1, the build-mode rows B1 to B13 (owners ``render_build`` and ``host_ops.build_output``), each
+    through ``render_build.main`` or ``build_manifest``, build.sh's own text as bash runs it (make, k3_build and
+    python3 replaced by bash functions), and ``publication``, ``host_ops.resolve_output``, ``render_job.read_build``
+    and ``capture_diagnostics.resolved_tarball`` over the fake bucket."""
+    PREFORCE_CAPTURE_ROWS[row](SimpleNamespace(tmp_path=tmp_path, store=store, bucket=bucket))
