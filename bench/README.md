@@ -1,0 +1,344 @@
+# bench/: BET-2428's tools (branch `bet-2428/probe`, never merged)
+
+## The pre-drivers ledger: `podreport.py`, `ledger.py`, `bet1402.py`
+
+Plan.md v20, section 5.11. Every bench Job of the issue is known by its intent id (12 hex, `ledger.new_intent_id()`),
+on the label `theorem.dev/bench-intent` of the Job and its pod template. A report folder `<prefix>` is
+`pre-drivers/` (before the cutover) or `bench/post-cutover/` (after it), below `gs://theorem-build-io/results/BET-2428/`;
+it holds `intent/<id>.json`, `created/<id>.json`, `jobs/<id>.json`, `jobs/<id>/manager-final.json` and
+`jobs/<id>/pods/<pod>/{start.json,beats/<seq>.json,end.json}`. The create lock is
+`gs://theorem-build-io/in/bet/bet2428/lock`.
+
+**`bet1402.py`** loads BET-1402's modules (`manifests`, `records`, `runner`, `pins`, `submit`, `grade_stage...`) from
+the grading-tools checkout that `BET2428_GT_E68F` names, after checking it is at
+`e68f6769c57e3d58ca22c2075f5f78eb5aec2145`; it refuses an unset variable, a path that is no directory, a failed git
+call, another commit, and a second root in one process.
+
+**`podreport.py`** (pod side, standard library, Python 3.12) writes the pod's reports. Inputs: `BET2428_REPORTS`
+(`results/BET-2428/pre-drivers/` or `results/BET-2428/bench/post-cutover/`), `BET2428_INTENT` and `BET2428_JOB_NAME`
+(the downward API of the pod's labels `theorem.dev/bench-intent` and `batch.kubernetes.io/job-name`) and `HOSTNAME`;
+an absent or other input stops it before any work (exit 2). Every object it writes is create-only
+(`ifGenerationMatch=0`): the Job accounts (`builds-bet-jobs@`, `grade-jobs@`) hold only create under `results/`, and a
+rewrite needs delete. Measured: the first build Job, `bet2428-bench-build-66799c56d6f7-9tclr`, failed in all 4 pods
+30 s after start, when the second write of a rewritten `beat.json` got HTTP 403 `storage.objects.delete`
+(`pre-drivers/jobs/288cf6cbf394/pods/*/end.json`, `setup_error` step `beat`). So each beat is a new object,
+`beats/<seq>.json` (`<seq>` the zero-padded `000001`, `000002`, ... within the pod). Each write is tried for at most
+20 s through the metadata server's token. A beat write that fails, an `Exists` answer included (two writers), is logged
+with its time and error; its `<seq>` is skipped, never reused, and the next beat is tried 30 s later. It stops nothing
+(dispatch://BET-2428/comment/066ad4eb-dcb3-461d-b4fa-8612b74584f6): only a failed `start.json` stops a pod at its
+setup, and the work stops only when the beat thread or the `beat-loop` process itself dies. The ledger charges a pod
+with no `end.json` up to its newest written beat plus 60 s (P3, P12). So "a pod's work never runs past its last beat
+plus 60 s" now holds only while its beats are written: a pod whose beat writes fail works on, and if it then ends with
+no `end.json`, it is charged less than it ran. `end.json` is BET-1402's exact `runner.end_record` shape, with no
+intent. The `start` command keeps a local copy of `start.json` in `/tmp/bet2428-podreport/`, from which `end` takes
+`started_at`.
+
+```sh
+python3 podreport.py start                  # before the first step; exit 1: stop before any work
+python3 podreport.py beat-loop &            # a beat every 30 s until killed; a failed write is logged, the loop goes on
+python3 podreport.py end --exit-code N [--setup-error-step S --setup-error-message M]
+```
+
+From Python (`check_run.py`): `r = podreport.Reporter.from_environ(os.environ)`, `r.start()`,
+`b = r.beater(on_exit=...)`, `b.start()`; `b.failed_writes` and `b.last_error` count the failed beat writes (they stop
+nothing); `b.exited`, `b.failure()` and `on_exit(reason)` tell the caller that the beat thread died; `b.stop()`;
+`r.end(exit_code, setup_error)`.
+
+**`ledger.py`** (host side, Python 3.13) reads the bucket with `gcloud storage` (BET-1402's `submit.Bucket` for `ls`,
+`cp` and create-only writes; `gcloud storage rsync` into a scratch directory for a folder) and the MultiKueue manager
+with `kubectl` (`grade_stage.kubectl`): namespace `grade` through `$TMPDIR/grade-kubeconfig`, namespace `builds-bet`
+through `$TMPDIR/multikueue-kubeconfig`, both with the context `gke_theorem-agent-infra_us-central1_theorem-multikueue`;
+`gke-gcloud-auth-plugin` must be on `PATH` (`$TMPDIR/gke/bin`). Each call has a timeout. A snapshot or a record reads
+a pods folder without its beats (`rsync --exclude '.*/beats/[^/]+$'`), then the beats of each pod that has no
+`end.json` alone: `pod_hours` reads no beat beside an `end.json`, and the beats grow by one object every 30 s of each
+pod (`gcloud storage cp -r` copied 615 small objects in 4.8 s here, 2026-12-06). The legacy `beat.json` of the first
+two Jobs (`288cf6cbf394`, `74b4aa05b1f1`), which the issue pod cannot delete, is a known name that gives no hours
+(P8). Commands (`--help` of each):
+
+```sh
+python3 ledger.py record-job <id> --reports pre-drivers/        # an ended Job: manager-final.json and jobs/<id>.json
+python3 ledger.py record-ended --reports pre-drivers/           # record-job for every ended Job with no record yet
+python3 ledger.py hand-record <id> --reports pre-drivers/ (--never-created --create-output FILE | --unknown-outcome | --ran)
+python3 ledger.py may-create --manifest job.json --namespace grade --deadline-seconds N
+python3 ledger.py create --manifest job.json --namespace grade --deadline-seconds N
+```
+
+`may-create` and `create` take a rendered Job manifest in JSON that `ledger.stamp_intent(manifest, id)` stamped: the
+intent label on the Job and its pod template, and each container's `BET2428_INTENT`, `BET2428_JOB_NAME` (downward API)
+and `BET2428_REPORTS` (`results/BET-2428/pre-drivers/`). `create` needs `DISPATCH_SESSION_ID` (the lock names its
+writer). Its steps: the manifest checked; the lock taken (one found is refused, naming its writer and time); a fresh
+`budget_snapshot` and BET-1402's `manifests.may_submit` at 450 pod-hours; the server dry run, which must print
+`kueue.x-k8s.io/multikueue`; `intent/<id>.json`; `kubectl create`; the Job read back by its intent label into
+`created/<id>.json`; the lock deleted. A failure before the create is sent deletes the lock. A failure of the create or
+of the read-back keeps it: delete it by hand (`gcloud storage rm gs://theorem-build-io/in/bet/bet2428/lock`) once a
+fresh `may-create` shows the Job, or after the hand record of a failed create. The output of a create that failed, or
+that was never sent because its intent was not written, is kept in `$TMPDIR/bet2428-ledger/create-output-<id>.txt`
+for `hand-record --never-created --create-output`.
+
+A record's `run_ids` are the JSON list in the Job's annotation `theorem.dev/bench-run-ids`, and null for a Job without
+it. A record's `node` and `instance_type` are null: no pod report carries them.
+
+Tests (fakes of the bucket, the metadata server and the manager in `conftest.py`; no test reaches gs:// or a cluster;
+fixtures and their sources in `fixtures/ledger/SOURCES.md`):
+
+```sh
+cd "$LEGION_WORKSPACE" && BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/gt-e68f \
+  uv run --with pytest --no-project pytest bench/test_ledger.py bench/test_podreport.py -q
+```
+
+## The builds-bet Jobs: `build/`
+
+Plan.md v20, T2 and 5.11. Three Jobs in namespace `builds-bet` on the MultiKueue manager, each rendered by
+`build/render_build.py` (host side, Python 3.13) and submitted through `ledger.py create`:
+
+| Job | `--` | Kind label | generateName | Script | Reads | Writes |
+| --- | --- | --- | --- | --- | --- | --- |
+| build of one commit | (default) | `bet2428-bench-build` | `bet2428-bench-build-<12 hex>-` | `reports.sh` + `build.sh` | `in/bet/bet2428/build-inputs/` | `results/BET-2428/bench/build-outputs/<commit>/` |
+| guard-axiom read of a build | `--guard` | `bet2428-bench-guard` | `bet2428-bench-guard-<12 hex>-` | `reports.sh` + `guard.sh` | that build's folder | `results/BET-2428/bench/guard-axioms/<commit>/` |
+| TERM test of the pod reports | `--test-build-end` | `bet2428-bench-build` | `bet2428-bench-build-end-test-` | build.sh's GCS block + `test_build_end.sh` | | its own pod reports |
+
+`--with-test-suite` builds `all test-suite` into `build-outputs/<commit>-test-suite/` (and makes a guard read that
+build into `guard-axioms/<commit>-test-suite/`). Each Job has the shape of BET-1402's (`w4-builds/jobs/H1-F.yaml`,
+`guard-F-H1-r2.yaml`; their JSON copies are in `build/fixtures/`, and `test_render_build.py` pins every field that
+differs): H1's image, the Spot compute class, 16 CPUs and 64 GiB for a build (2 and 16 GiB for a guard read, 1 and
+1 GiB for the test), `podReplacementPolicy: Failed`, `ttlSecondsAfterFinished` 86,400, `activeDeadlineSeconds` 14,400
+(guard 7,200, test 900) on the Job and the pod. Labels on the Job and its pod template: `theorem.dev/issue: BET-2428`,
+the kind, `theorem.dev/omp-session` (`--session`) and the intent; `theorem.dev/cpu-qos: guaranteed` on the pod
+template; the annotation `theorem.dev/omp-session-title: BET-2428 implementer` on both; no queue label (the build
+queue policy writes it) and no BET-1402 label, annotation or variable. `--reports post-cutover` writes the pods'
+reports under `bench/post-cutover/` and renders the Job with `suspend: true`; `ledger.py create` takes pre-drivers
+manifests only, so after the cutover the drivers' `budget` gates the create (5.11, "The cutover", step 4).
+
+Every renderer takes H1's image from `bench/h1.py`: the digest is pinned there, and the repository comes from
+`BET2428_H1_IMAGE_REPO` (the reference that `dispatch://BET-2428/spec`, "Where the work runs", names, without its
+digest). The name is not written in this public repository, because its push check refuses a word in it; a render
+with the variable unset or of another form is refused.
+
+```sh
+python3 bench/build/render_build.py --commit <40 hex> --reports pre-drivers --session <omp session id> \
+  [--with-test-suite] [--guard | --test-build-end] [--planted no-end] [--stage] --out job.json
+```
+
+It draws an intent id, stamps the manifest (`ledger.stamp_intent`), writes it as JSON to `--out` (never over a file:
+a rendered manifest is never created twice), and prints its sha256 and the `ledger.py create` command. It never
+submits. The source tarball of a commit is `git archive --format=tar.gz --prefix=metarocq/ <commit>` of this
+repository, run with no system, global or `GIT_*` git configuration and git's own gzip; for F it is BET-1402's staged
+tarball byte for byte (sha256 `7bf018a1…`), and its sha256 goes into the build's `INPUTS` beside BET-1402's other
+three inputs, staged already. `--stage` first writes, create-only, the tarball to
+`in/bet/bet2428/build-inputs/metarocq-<commit>.tar.gz` and `podreport.py` to `in/bet/bet2428/bench/<sha256>/podreport.py`
+(through `ledger.GcloudBucket`, so `BET2428_GT_E68F` must be set); an object there with other bytes is refused. A
+guard render reads the build's `build.json` (it must name the commit) and `metarocq.tar.gz.sha256` for `TARBALL_SHA`.
+
+**`build.sh`** and **`guard.sh`** are BET-1402's `w4-builds/build.sh` and `guard.sh` with these changes: their input
+and output folders come from the Job (`IN`, `DEST`, and `BUILD` for the guard); BET-1402's done check, `main` and
+uploads run as the function `work`; with `WITH_TEST_SUITE=1` the build's compile line is
+`make -j"$JOBS" all test-suite TIMED=1` (rocq makefile prints each file's time, the test-suite's too, into
+`build.log`; it needs GNU time, else the build stops at exit 35), and the install loop keeps the seven directories;
+the build uploads `extracted-src.tar.gz`, a tar of `safechecker-plugin/src/` after the build, on success (required)
+and on failure. A build's `build.json` names checker `F` (BET-1402's `build_record.py` takes only its checkers), and
+its `commit` is the commit built.
+
+**`reports.sh`** (definitions only) writes the pod's reports through `podreport.py`'s command line. `reports_begin`,
+before any work: `podreport.py` downloaded and its sha256 checked, `start` (a pod that cannot write `start.json`
+stops, exit 1; an input refused, exit 2), the traps, and `beat-loop` in the background. `reports_run work`: the work
+in the background in a process group of its own (`set -m`), beside the beat loop; the work's end gives `end.json` with
+its exit code and that exit; the beat loop's end sends TERM to the work's group and gives `end.json` with exit 6 and
+`setup_error` `{step: beat}` whose message gives the loop's exit and last line. TERM sends TERM to the work's group, waits for it, and
+writes `end.json` with exit 143 (no upload: the pod has 25 s). Any other exit after the traps writes `end.json` with
+`setup_error` `{step: exit}`. A flag file lets `end.json` be tried once. `BET2428_PLANTED=no-end`, only with the Job's
+label `theorem.dev/planted: no-end` (`--planted no-end`; the renderer refuses a mode without its label, a label
+without its mode and an unknown mode), writes no `end.json` (plan Section 9). Needs bash 5.1 (`wait -n -p`).
+
+**`test_build_end.sh`** sends signals, so it runs in its Job only, never in the issue pod: it runs `reports.sh` with a
+`sleep 3141` body in a child bash, waits for the body and the pod's first beat (`beats/000001.json`, or
+`beats/000002.json` when the first write failed), sends TERM, and passes when the child exits 143, the body is gone,
+the child's log shows one `end.json` write, and the bucket holds this pod's `start.json`, its newest beat (the largest
+`<seq>` present below 20) and `end.json` (`exit_code` 143, `setup_error` null, start ≤ newest beat ≤ end). The
+child's reports are the test pod's own; the read-back after `end.json` takes seconds more of the pod.
+
+Tests (BET-1402's Job specs and F's build outputs in `build/fixtures/`, sources in `build/fixtures/SOURCES.md`; the
+real `git archive` of F; the fakes of `conftest.py`):
+
+```sh
+cd "$LEGION_WORKSPACE" && BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/gt-e68f \
+  uv run --with pytest --no-project pytest -p no:cacheprovider bench/build/test_render_build.py -q
+```
+
+## The check Jobs: `render_job.py`, `check_run.py`, `make_f_rows.py`
+
+Plan.md v20, T3, 5.2, 5.3, 5.12, C3 and Section 11. One Job in namespace `grade` of the MultiKueue manager runs one or
+more check runs in turn (one `rocq` process at a time), each with its own inputs, caps, run directory and record:
+the 45 objects F accepts go in Jobs of 15, each of the 15 slow objects and each declaration run in a Job of its own
+(5.12 D9 refuses a render that puts them beside another run).
+
+```sh
+python3 bench/render_job.py --object <object> [--object <object> ...] --kind object|declaration --profile none|perf \
+  [--declaration <qualified name> [--probe-run <run id>]] \
+  --build-tarball <object .../metarocq.tar.gz> --build-sha256 <sha256> [--probe] [--rerun] [--instance-type] \
+  [--planted-deadline S | --planted-cap S | --planted-no-end] --reports pre-drivers|post-cutover \
+  --session <omp session id> [--stage] --out job.json
+```
+
+`render_job.py` (host side, Python 3.13) reads the build's `build.json` beside its tarball (format 1, tarball
+`metarocq.tar.gz`, built on H1's image, its `commit`: the commit built, never its `checker`), F's rows
+(`f_rows.json` of the private fixture store, below), and `answers/r188/objects.json`, `compile.json`, `runner.py`,
+`setup_gate.py` and the strict cgroup prelude of BET-1402 at `e68f6769c57e` (`git show` in `BET2428_GT_E68F`). It
+checks each run with the pod's own rules
+(`check_run.declaration_refusal`, `caps_refusal`, `parse_config`), draws an intent id, and writes the Job as JSON to
+`--out` (never over a file), stamped by `ledger.stamp_intent`; it prints the manifest's sha256 and the
+`ledger.py create` command, and never submits. `--stage` first writes, create-only (`render_build.stage`: an object
+there with other bytes is refused), `check_run.py`, `podreport.py`, the store's `f_rows.json`, BET-1402's `runner.py` and
+`setup_gate.py` and `objects.json` to `gs://theorem-build-io/in/bet/bet2428/driver/<sha256>/<name>`, and prints each
+sha256. `in/` objects expire after 14 days: stage again before a later Job.
+
+The Job has the shape of BET-1402's check Jobs (`submit.render`). `test_render_job.py::DIFFERS_FROM_BET1402` lists
+every field that differs from the Job `submit.render` makes for F's run of the same object: the name
+`bet2428-bench-check-<intent id>` (an intent id is unique, so no `generateName`); the labels `theorem.dev/issue:
+BET-2428`, `theorem.dev/kind: bet2428-bench-check` and `theorem.dev/bench-intent` on the Job and its pod template, and
+`theorem.dev/cpu-qos: guaranteed` on the pod template only (architect's note 4), `theorem.dev/planted: <mode>` on both
+with a planted mode; the annotations `theorem.dev/omp-session-title: BET-2428 implementer` and, on the Job,
+`theorem.dev/bench-run-ids` (the record's `run_ids`), none of BET-1402's; `activeDeadlineSeconds` from 5.12 on the Job
+and the pod; `podReplacementPolicy: Failed`; the bootstrap of the container's command; and the env: `BET2428_CONFIG`,
+`BET2428_PLANTED` (the planted label by the downward API), `BET2428_PROBE=1` with `--probe` (the `rocq` child inherits
+it), `NODE_NAME`, and `ledger.stamp_intent`'s `BET2428_INTENT`, `BET2428_JOB_NAME` and `BET2428_REPORTS`; no
+`BET1402_*` variable. Everything else is BET-1402's: queue label `legion`, `suspend: true`, ServiceAccount
+`grade-jobs`, `hostUsers: false`, `procMount: Unmasked`, the writable-cgroups annotation, compute class `grade` with its
+toleration, Unconfined profiles, 2 CPUs, memory of the largest memory cap plus 4 GiB, 32 GiB of disk, requests equal to
+limits, the on-demand affinity for a time cap of 4 hours or more, the `podFailurePolicy` rule that ignores
+`DisruptionTarget`, `backoffLimit` 1 and `ttlSecondsAfterFinished` 86,400 s (note 4). The acceptance render of
+2026-12-05 (the first object of `objects.json`, F's build, kind object, profile none) and its diff against
+`submit.render` are `$TMPDIR/bet2428-impl/render-check-test.yaml` and `render-check-test.diff`.
+
+`podReplacementPolicy: Failed` beside a `podFailurePolicy` (note 10): Kubernetes allows only `Failed` when a Job has a
+`podFailurePolicy`, and the manager admitted the pair on 2026-12-05 in `builds-bet` (the build Job
+`bet2428-bench-build-66799c56d6f7-9tclr` was created with both). No server dry run of a check Job has been made yet;
+`ledger.py create` makes one before each create.
+
+C3's node selector, `--instance-type`: it renders `node.kubernetes.io/instance-type: <type>` in the pod's
+`nodeSelector`, the type being the one F's rows of the Job's objects ran on (`n2-highmem-80`; a render whose objects
+include a row of type `unknown`, 13 of the 60, or two types, is refused). No dry run of this form has been made. The
+manager's server dry run does not reach the worker, and running-heavy-jobs' `references/admission.md` says that GKE's
+Warden webhook on a worker refuses `node.kubernetes.io/instance-type` as a node selector or a node affinity: a dry
+run that passes on the manager does not show that the worker admits the Job. Render without `--instance-type` unless
+the first Job with it is seen admitted on its worker; each run records its node and instance type either way.
+
+**5.12, `job_deadline_for(runs)`**: 1,800 s plus each run's expected time, rounded up: ten times F's wall for an object
+F accepts, at least 300 s; the time cap for one of the 15 (F's row at the cap), a declaration run (7,200 s) and a
+rerun (`--rerun`), each alone in its Job. A planted deadline (`--planted-deadline S`) replaces it, with the label
+`theorem.dev/planted: deadline`. The planted modes `deadline`, `cap` (`--planted-cap S`, a test cap of 1 to 19,779 s
+for object runs) and `no-end` (the pod writes no `end.json`) each carry their label; `check_planted` refuses a mode
+without its label, the label without its mode, an unknown value, or a value by any route but the label's downward API,
+and argparse refuses two modes at once.
+
+**The bootstrap** (`render_job.BOOTSTRAP`, run after the cgroup prelude in the image's `python3 -I`) downloads the four
+driver files of `BET2428_CONFIG` with the metadata server's token into `/tmp/bet2428-driver/`, three tries each:
+`check_run.py` or `podreport.py` not downloaded exits 4, of another sha256 exits 5 (no record can be written without
+them; no `end.json`, so the ledger charges the pod by P5); BET-1402's two files are kept as they came, with each answer
+in `fetched.json`, for `check_run.py`'s driver row. Then `python3 -I check_run.py`.
+
+**`check_run.py`** (pod side, standard library, Python 3.12; its module docstring is the contract). Its inputs are
+`BET2428_CONFIG` (`parse_config`; another form exits 2 after `start.json`, with `end.json` naming `config`),
+`BET2428_PLANTED`, `BET2428_PROBE`, `NODE_NAME` and `podreport`'s. Per run, 5.3's steps: earlier pods (step 1); the
+gate `check_inputs` (5.2), whose refusals `record.json` keeps as `input_refused`: `image`, `driver: <file>: absent |
+empty | sha256 | download | import`, `objects: absent | empty | sha256 | download`, `object`, `build: absent | empty |
+sha256 | download`, `build: build.json: absent | empty | sha256 | download | commit`, `tree: absent | empty | sha256 |
+download`, `kind`, `profile`, `declaration`, `caps`, `caps: f_rows.json: absent | empty | sha256 | download |
+unreadable`, `run id`; then `setup_failed` for `child environment`, `rocq`, `build extraction`, `tree extraction`,
+`cgroup: ...` (step 3) and `stack: ...` (step 4); then `rocq`. The run id is
+`<12 hex of the build commit>-<object>-<kind>-<12 hex of the declaration's sha256, or none>-<profile>-cap<time cap>`
+and the run directory `gs://theorem-build-io/results/BET-2428/bench/run-dirs/<run id>/<pod>/`, which receives, each
+object create-only, the check file `bet1402_check.v`, `output.txt`, `pod.log`, `samples.jsonl` (with
+`samples-<n>.jsonl` every 15 minutes during the run), `perf.data` and `perf-report.txt` for a perf run, `record.json`,
+then `done.json`. `record.json` (`read_record` is its reader) holds every key of `check_run.RECORD_KEYS`: the run id,
+pod, Job, intent, object, kind, declaration and its probe run, profile and `perf` (`{probe, used, report}`), `probe`,
+`planted`, the build commit, the sha256 of the build, tree, `objects.json`, `f_rows.json` and the driver files, the
+image digest, caps, node, instance type (the metadata server's `instance/machine-type`, or `not served`), the check
+file's sha256, `argv` and the executable, `input_refused`, `setup_failed`, exit status, `time_cap`, `oom_killed`, wall
+and CPU seconds, `memory_peak_bytes`, the raw facts, and the times. A kind=declaration run passes only for a
+declaration that a finished probe run of the same object at the same build names in a `decl-start` probe line
+(`BET2428-PROBE {"ev": "decl-start", "name": ...}`).
+
+It reuses BET-1402's `runner` (loaded from the staged copy): `answer_check_file` and `compile_argv` for the command,
+its GCS client (`_request`, `download`, `upload`), `_extract`, `_make_leaf`, `Child` (16 GiB stack, the leaf joined
+before `exec`, `cgroup.kill` at the time cap), `_step_facts`, `stack_limits_kb`, `child_environ` with
+`submit.HOSTS["H1"]`'s opam spec, and `setup_gate.local_oom_counts`; where its behaviour is not 5.3's (its `finished`
+rule of step 1, its 6 upload tries, its per-run tree extraction, `install_metarocq`'s download that cannot tell a 404)
+`check_run.py` says why in a comment. A failed beat write stops nothing (dispatch://BET-2428/comment/066ad4eb-dcb3-461d-b4fa-8612b74584f6);
+a beat thread that ends stops the `rocq` child, leaves that run without `done.json`, runs no further run and exits 6
+with `setup_error` `{step: beat}`. Exit codes: 0, 1 (`start.json` not written, or a run failed without its records),
+2, 3 (an upload failed 3 times: the record is printed to the pod's log, no `done.json`), 4 (an earlier pod
+unreadable), 6; with several, the first of 6, 3, 1, 4. It has no `TERM` handler: a pod deleted during a run leaves
+no `end.json`, and the ledger charges its newest written beat plus 60 s (P3, P12).
+
+**`f_rows.json`** (in the private fixture store) holds F's 60 rows in `objects.json`'s order: run id, Job, pod, F's
+verdict (BET-1402's T1 over the record and the whole output), wall, CPU, `memory.peak`, caps, exit status,
+`timer_fired`, node, instance type (BET-1402's Job record, `unknown` where null: 47 `n2-highmem-80`, 13 `unknown`),
+the check file's sha256, the object's entry of `objects.json`, and the record's sha256. `make_f_rows.py` makes it from
+the store's `f-runs/` and `f-jobs/` (sources in the store's `SOURCES.md`), byte for byte as from `gs://` itself.
+
+Departures from the plan's words, each to the implementer:
+
+- The config carries the object's entry, and the pod also downloads `objects.json` (5.2's row) and `f_rows.json` (to
+  read F's memory cap by the object's name); a config entry other than `objects.json`'s is refused `object`, an
+  `f_rows.json` that does not read `caps: f_rows.json: <reason>`.
+- A run with no usable run id stops the pod before any run (exit 2): no directory can hold its `run id` refusal.
+- A pod whose `runner.py` was refused writes each run's refusal through `podreport`'s client without step 1, which
+  reads through `runner.py`: the refusal goes into the pod's own new directory, and no earlier pod's files change.
+- A step-1 listing that fails is a run that failed without records (exit 1), not an earlier pod unreadable.
+- The setup steps `child environment`, `rocq`, `build extraction` and `tree extraction` are `setup_failed` steps
+  beside 5.3's `cgroup` and `stack`; the build and the tree are extracted once a Job.
+- The perf wrapper's `perf` is run by its path on the child's `PATH` (`runner.Child` calls `execve`); `argv` records
+  the plan's form.
+- The image digest is the config's: the downward API does not expose a container's image, and the container runs H1's
+  image by that digest.
+
+Tests (the private fixture store, BET-1402's documents at `e68f6769c57e`, the fakes of `conftest.py` and of each test
+file; no fork, cgroup, kill, bucket or cluster):
+
+```sh
+cd "$LEGION_WORKSPACE" && BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/gt-e68f \
+  uv run --with pytest --no-project pytest -p no:cacheprovider bench/test_check_run.py bench/test_render_job.py \
+  bench/test_private_fixtures.py -q
+```
+
+## The private fixture store: `private_fixtures.py`, `private_fixtures.lock`
+
+This public repository holds none of the r188 answer's content: the push of 2026-12-06 was refused by the
+repository's leak check on 441 lines of task data (the object entries, check files, run records and outputs of F's
+60 runs, and test literals naming the answer's library and checked roots). The tests and the check Jobs read that
+data from one tarball, `gs://theorem-build-io/results/BET-2428/bench/private-fixtures/<sha256>.tar.gz`, whose sha256
+and object name `private_fixtures.lock` pins. It holds `f_rows.json` (F's 60 rows, `make_f_rows.py`), `f-runs/` (F's
+60 run directories), `f-jobs/` (their 60 Job records, the image repository replaced) and `SOURCES.md` (the commands
+and sha256 of each copy). Objects, requires and declarations in the tests are read from it, or from `objects.json` in
+`BET2428_GT_E68F`, never written as literals; `test_private_fixtures.py::test_no_task_data_in_repo` fails on any file
+that `jj file list` lists under `bench/` and that holds an r188 object's name, the answer's library or the checked
+roots' leading word, each read from `objects.json`.
+
+```sh
+python3 bench/private_fixtures.py fetch      # BET2428_GT_E68F set: gcloud storage cp of the pinned object, sha256
+                                             # checked, extracted to $BET2428_PRIVATE_FIXTURES, default
+                                             # $TMPDIR/bet2428-private-fixtures/<sha256>/
+python3 bench/private_fixtures.py fetch --tarball <a local copy>
+python3 bench/private_fixtures.py make <source directory> --out <tarball> [--write-lock]   # prints the upload command
+```
+
+`make` writes the tarball deterministically (members in name order, mode 0644, mtime 0, uid and gid 0, no owner names,
+GNU tar, gzip with mtime 0 and no file name), so the same files give the same sha256; it prints the
+`gcloud storage cp --if-generation-match=0` command that uploads it, and never runs it. `fetch` refuses a tarball of
+another sha256, one with a member that is not a regular file at a relative path or that `make` would not write, and a
+directory there already that holds other content; it writes a marker with the store's sha256 beside the files.
+`private_fixtures.root()`, which the tests and `render_job.py` call, gives the extracted directory once its marker
+names the locked store and its files are the store's; else it refuses, naming the fetch command, so a test run
+without the store fails (it is never skipped).
+
+## The probe build: `PROBE.md`, `../safechecker-plugin/probe_patch.py`
+
+Plan.md v20, T2 and C1. The probe build is the base (F, or a later head merged with this branch) with hooks that
+only print, and only when `BET2428_PROBE=1` reaches the `rocq` process (`render_job.py --probe` sets it). The hooks
+are written into the extracted OCaml after extraction by `safechecker-plugin/probe_patch.py`, which
+`safechecker-plugin/clean_extraction.sh` runs: each text it rewrites must be found exactly once, else the build stops.
+No Rocq source and no proof changes. The module the hooks call is `safechecker-plugin/src/bet2428_probe.ml`;
+`PROBE.md` is the format of every line it prints, written before its writer and its reader (`probe_read.py`, plan
+5.4). `test_probe_patch.py` runs the patch over F's real extracted files, read from `BET2428_EXTRACTED_SRC` (the
+`src/` of `extracted-src.tar.gz` of F's build, `results/BET-2428/bench/build-outputs/66799c56d6f73adcaef876c1328b96e2180c5837/`),
+each pinned by its sha256; with the variable unset the test fails, it never skips.

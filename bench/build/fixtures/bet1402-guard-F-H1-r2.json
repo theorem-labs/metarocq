@@ -1,0 +1,152 @@
+{
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+    "generateName": "bet1402-guard2-f-h1-",
+    "namespace": "builds-bet",
+    "labels": {
+      "theorem.dev/issue": "BET-1402",
+      "theorem.dev/omp-session": "01a23129-40d3-7267-8a8f-6e5824e46680"
+    },
+    "annotations": {
+      "theorem.dev/omp-session-title": "BET-1402 implementer",
+      "bet1402/host": "H1",
+      "bet1402/checker": "F"
+    }
+  },
+  "spec": {
+    "backoffLimit": 3,
+    "podReplacementPolicy": "Failed",
+    "ttlSecondsAfterFinished": 86400,
+    "activeDeadlineSeconds": 7200,
+    "podFailurePolicy": {
+      "rules": [
+        {
+          "action": "FailJob",
+          "onExitCodes": {
+            "containerName": "check",
+            "operator": "In",
+            "values": [
+              7
+            ]
+          }
+        },
+        {
+          "action": "Count",
+          "onPodConditions": [
+            {
+              "type": "DisruptionTarget"
+            }
+          ]
+        }
+      ]
+    },
+    "template": {
+      "metadata": {
+        "labels": {
+          "theorem.dev/kind": "bet1402-guard-axioms",
+          "theorem.dev/issue": "BET-1402",
+          "theorem.dev/omp-session": "01a23129-40d3-7267-8a8f-6e5824e46680"
+        },
+        "annotations": {
+          "theorem.dev/omp-session-title": "BET-1402 implementer",
+          "size.theorem.dev/source": "placeholder"
+        }
+      },
+      "spec": {
+        "restartPolicy": "Never",
+        "automountServiceAccountToken": false,
+        "activeDeadlineSeconds": 7200,
+        "terminationGracePeriodSeconds": 25,
+        "nodeSelector": {
+          "cloud.google.com/compute-class": "spot"
+        },
+        "containers": [
+          {
+            "name": "check",
+            "image": "registry.invalid/bet2428/h1-image@sha256:e2c2afa52c0930f4c9ca148ebc41d5d8ec25b7929788baadaf62fae2b551bbad",
+            "command": [
+              "/bin/bash",
+              "-c"
+            ],
+            "args": [
+              "set -uo pipefail\numask 022\n: \"${HOST:?}\" \"${CHECKER:?}\" \"${COMMIT:?}\" \"${IMAGE_DIGEST:?}\" \"${SRC_SHA:?}\" \"${TARBALL_SHA:?}\"\nIN=gs://theorem-build-io/in/bet/bet1402/w4\nBUILD=gs://theorem-build-io/results/BET-1402/builds/$HOST-$CHECKER\n# Run 1 (<checker>-<host>/) dropped roots whose Locate line wrapped; results objects are create-once, so this run writes <checker>-<host>-r2/.\nDEST=gs://theorem-build-io/results/BET-1402/w5/guard-axioms/$CHECKER-$HOST-r2\nOUT=/scratch/out\nmkdir -p \"$OUT\" /scratch/in /scratch/src\n\n# GCS through the metadata server's token, standard library only (the host image has no gcloud).\n# No shell tracing anywhere in this script: the token must not reach the log.\ncat > /scratch/gcs.py <<'PY'\nimport http.client, json, os, sys, urllib.error, urllib.parse, urllib.request\nMD = \"http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token\"\ndef token():\n    req = urllib.request.Request(MD, headers={\"Metadata-Flavor\": \"Google\"})\n    with urllib.request.urlopen(req, timeout=30) as r:\n        return json.load(r)[\"access_token\"]\ndef split(url):\n    assert url.startswith(\"gs://\"), url\n    bucket, _, name = url[5:].partition(\"/\")\n    return bucket, urllib.parse.quote(name, safe=\"\")\ndef exists(url):\n    b, o = split(url)\n    req = urllib.request.Request(f\"https://storage.googleapis.com/storage/v1/b/{b}/o/{o}\", headers={\"Authorization\": \"Bearer \" + token()})\n    try:\n        with urllib.request.urlopen(req, timeout=60):\n            return 0\n    except urllib.error.HTTPError as e:\n        if e.code == 404:\n            return 1\n        print(f\"gcs exists {url}: HTTP {e.code}\", file=sys.stderr)\n        return 2\ndef get(url, dest):\n    b, o = split(url)\n    req = urllib.request.Request(f\"https://storage.googleapis.com/storage/v1/b/{b}/o/{o}?alt=media\", headers={\"Authorization\": \"Bearer \" + token()})\n    try:\n        with urllib.request.urlopen(req, timeout=600) as r, open(dest, \"wb\") as f:\n            while True:\n                chunk = r.read(1 << 20)\n                if not chunk:\n                    break\n                f.write(chunk)\n    except urllib.error.HTTPError as e:\n        print(f\"gcs get {url}: HTTP {e.code}\", file=sys.stderr)\n        return 1\n    print(f\"downloaded {url} ({os.path.getsize(dest)} bytes)\")\n    return 0\ndef put(src, url):\n    b, o = split(url)\n    size = os.path.getsize(src)\n    conn = http.client.HTTPSConnection(\"storage.googleapis.com\", timeout=900, blocksize=1 << 20)\n    path = f\"/upload/storage/v1/b/{b}/o?uploadType=media&ifGenerationMatch=0&name={o}\"\n    with open(src, \"rb\") as f:\n        conn.request(\"POST\", path, body=f, headers={\"Authorization\": \"Bearer \" + token(), \"Content-Type\": \"application/octet-stream\", \"Content-Length\": str(size)})\n        r = conn.getresponse()\n        body = r.read()\n    if r.status != 200:\n        print(f\"gcs put {url}: HTTP {r.status} {body[:300]!r}\", file=sys.stderr)\n        return 1\n    print(f\"uploaded {url} ({size} bytes)\")\n    return 0\ncmd = sys.argv[1]\nsys.exit({\"exists\": lambda: exists(sys.argv[2]), \"get\": lambda: get(sys.argv[2], sys.argv[3]), \"put\": lambda: put(sys.argv[2], sys.argv[3])}[cmd]())\nPY\n\nphase() { echo \"phase $1 $(date -u +%FT%TZ)\"; }\n\n# A run whose pod-facts.txt is uploaded is done (pod-facts.txt is the last object written).\npython3 /scratch/gcs.py exists \"$DEST/pod-facts.txt\"; rc=$?\ncase $rc in\n  0) echo \"already done: $DEST/pod-facts.txt\"; exit 0 ;;\n  1) ;;\n  *) echo \"cannot read $DEST (rc $rc); refusing\"; exit 3 ;;\nesac\n\ncat > /scratch/roots.py <<'PY'\n\"\"\"Reads Extraction.v: prints its Require sentences (requires.txt) and the qualids its Extraction commands name\n(tokens.txt). Comments are dropped (nested), string literals kept whole; a sentence ends at a '.' before\nwhite space or the end of the file.\"\"\"\nimport re, sys\nsrc = open(sys.argv[1]).read()\nout, i, depth = [], 0, 0\nwhile i < len(src):\n    if src.startswith(\"(*\", i):\n        depth += 1; i += 2; continue\n    if depth and src.startswith(\"*)\", i):\n        depth -= 1; i += 2; continue\n    if depth == 0 and src[i] == '\"':\n        j = src.index('\"', i + 1)\n        out.append(src[i:j + 1]); i = j + 1; continue\n    if depth == 0:\n        out.append(src[i])\n    i += 1\ntext = \"\".join(out)\nsentences = [\" \".join(s.split()) for s in re.split(r\"\\.(?=\\s|$)\", text) if s.strip()]\nrequires, commands, tokens = [], [], []\nskip = (\"Inline\", \"NoInline\", \"Blacklist\", \"Language\", \"Implicit\", \"Library\", \"TestCompile\", \"Output\", \"Flag\", \"Reset\")\nfor s in sentences:\n    if re.match(r\"(From\\s+\\S+\\s+)?Require\\b\", s):\n        requires.append(s + \".\")\n        continue\n    m = re.match(r\"(Separate\\s+Extraction|Recursive\\s+Extraction|Extraction)\\s+(.*)$\", s)\n    if m and not m.group(2).split()[0] in skip:\n        commands.append(s + \".\")\n        rest = re.sub(r'^\"[^\"]*\"\\s*', \"\", m.group(2))\n        tokens += re.findall(r\"[A-Za-z_][\\w.']*\", rest)\nopen(sys.argv[2], \"w\").write(\"\\n\".join(requires) + \"\\n\")\nopen(sys.argv[3], \"w\").write(\"\\n\".join(tokens) + \"\\n\")\nopen(sys.argv[4], \"w\").write(\"\\n\".join(commands) + \"\\n\")\nprint(f\"{len(requires)} Require sentences, {len(commands)} extraction commands, {len(tokens)} qualids\")\nPY\n\nmain() {\n  phase start\n  echo \"pod=$HOSTNAME node=${NODE_NAME:-unknown} job=${JOB_NAME:-unknown} host=$HOST checker=$CHECKER commit=$COMMIT image_digest=$IMAGE_DIGEST\"\n  ulimit -s unlimited || echo \"ulimit -s unlimited refused\"\n  echo \"stack soft=$(ulimit -Ss) hard=$(ulimit -Hs)\"\n\n  phase inputs\n  python3 /scratch/gcs.py get \"$IN/metarocq-$COMMIT.tar.gz\" /scratch/in/src.tar.gz || return 10\n  echo \"$SRC_SHA  /scratch/in/src.tar.gz\" | sha256sum -c - || return 11\n  python3 /scratch/gcs.py get \"$BUILD/metarocq.tar.gz\" /scratch/in/metarocq.tar.gz || return 12\n  echo \"$TARBALL_SHA  /scratch/in/metarocq.tar.gz\" | sha256sum -c - || return 13\n  python3 /scratch/gcs.py get \"$BUILD/build.json\" /scratch/in/build.json || return 14\n  cat /scratch/in/build.json; echo\n\n  phase install\n  tar -xzf /scratch/in/metarocq.tar.gz -C / || return 15\n  cmxs=/opt/opam-root/harness/lib/rocq-metarocq-safechecker/metarocq_safechecker_plugin.cmxs\n  have=$(sha256sum \"$cmxs\" | cut -d' ' -f1)\n  want=$(python3 -c 'import json; print(json.load(open(\"/scratch/in/build.json\"))[\"cmxs_sha256\"])')\n  echo \"cmxs sha256 $have, build.json $want\"\n  [ \"$have\" = \"$want\" ] || return 16\n  tar -xzf /scratch/in/src.tar.gz -C /scratch/src || return 17\n\n  phase env\n  export OPAMROOT=/opt/opam-root\n  eval \"$(opam env --root=/opt/opam-root --switch=harness --set-switch)\" || return 18\n  export PATH=/opt/opam-root/harness/bin:$PATH\n  rocq --version\n\n  phase roots\n  ex=/scratch/src/metarocq/safechecker-plugin/theories/Extraction.v\n  sha256sum \"$ex\" | tee \"$OUT/extraction-v.sha256\"\n  python3 /scratch/roots.py \"$ex\" /scratch/requires.txt \"$OUT/extraction-qualids.txt\" \"$OUT/extraction-commands.txt\" || return 20\n  echo \"Require sentences:\"; cat /scratch/requires.txt\n  echo \"extraction commands:\"; cat \"$OUT/extraction-commands.txt\"\n  mkdir -p /scratch/work && cd /scratch/work || return 21\n  {\n    cat /scratch/requires.txt\n    echo \"Require Import MetaRocq.SafeCheckerPlugin.Extraction.\"\n    n=0\n    while read -r q; do\n      [ -n \"$q\" ] || continue\n      n=$((n + 1)); echo \"Redirect \\\"loc-$n\\\" Locate $q.\"\n    done < \"$OUT/extraction-qualids.txt\"\n  } > locate.v\n  cp locate.v \"$OUT/locate.v\"\n  rocq compile -native-compiler no locate.v > \"$OUT/locate.out\" 2>&1; lrc=$?\n  echo \"locate.v exit $lrc\"; cat \"$OUT/locate.out\"\n  [ \"$lrc\" = 0 ] || return 22\n  # Extraction's own rule (plugins/extraction/extract_env.ml, locate_ref): a qualid that names a module is\n  # extracted as that module, even when it also names an object (then it warns); otherwise as the object.\n  # Locate lists the term matches first, then module types, then modules; the printer may wrap a long name\n  # onto the line after its kind word, so entries are read across line breaks.\n  for f in loc-*.out; do { echo \"=== $f\"; cat \"$f\"; echo; } >> \"$OUT/locate-results.txt\"; done\n  python3 - \"$OUT/extraction-qualids.txt\" \"$OUT/roots.txt\" /scratch/roots.lst <<'PY' || return 24\nimport re, sys\nqualids = [q for q in open(sys.argv[1]).read().split() if q]\nkinds = r\"(Constant|Inductive|Constructor|Notation|Abbreviation|Module Type|Module|Library|Ltac2|Ltac)\"\nrows, roots = [], []\nfor n, q in enumerate(qualids, 1):\n    text = open(f\"loc-{n}.out\").read()\n    entries = re.findall(r\"^\" + kinds + r\"\\s+(\\S+)\", text, re.M)\n    modules = [name for kind, name in entries if kind == \"Module\"]\n    if modules:\n        rows.append((q, \"module\", modules[0]))\n    elif entries and entries[0][0] in (\"Constant\", \"Inductive\", \"Constructor\"):\n        rows.append((q, entries[0][0].lower(), entries[0][1]))\n        roots.append(entries[0][1])\n    else:\n        rows.append((q, \"unresolved\", \" \".join(text.split())))\nopen(sys.argv[2], \"w\").write(\"\".join(\"\\t\".join(r) + \"\\n\" for r in rows))\nopen(sys.argv[3], \"w\").write(\"\".join(r + \"\\n\" for r in roots))\nPY\n  echo \"roots:\"; cat \"$OUT/roots.txt\"\n  [ -s /scratch/roots.lst ] || return 23\n\n  phase print-assumptions\n  CHECK=guard_axioms_$CHECKER.v\n  {\n    cat /scratch/requires.txt\n    echo \"Require Import MetaRocq.SafeCheckerPlugin.Extraction.\"\n    while read -r r; do echo \"Locate $r.\"; echo \"Print Assumptions $r.\"; done < /scratch/roots.lst\n  } > \"$CHECK\"\n  cp \"$CHECK\" \"$OUT/$CHECK\"\n  echo \"cd /scratch/work && rocq compile -native-compiler no $CHECK\" > \"$OUT/command.txt\"\n  cat \"$OUT/$CHECK\"\n  TIMEV=; [ -x /usr/bin/time ] && TIMEV=\"/usr/bin/time -v -o $OUT/time.txt\"\n  s=$(date +%s)\n  $TIMEV rocq compile -native-compiler no \"$CHECK\" > \"$OUT/print-assumptions.out\" 2>&1; prc=$?\n  echo \"$prc\" > \"$OUT/print-assumptions.exit\"\n  echo \"print-assumptions exit $prc wall $(( $(date +%s) - s )) s\"\n  cat \"$OUT/print-assumptions.out\"\n\n  phase axiom-lines\n  ( cd /scratch/src/metarocq && grep -rnI -E '^[[:space:]]*(Axiom|Parameter|Conjecture)|Admitted\\.' . ; echo \"grep exit $?\" >&2 ) 2> /scratch/grep.err \\\n    | sed 's|^\\./||' | LC_ALL=C sort > \"$OUT/axiom-lines.txt\"\n  cat /scratch/grep.err\n  echo \"axiom-lines: $(wc -l < \"$OUT/axiom-lines.txt\") lines; of them holding 'guard' (any case): $(grep -ci guard \"$OUT/axiom-lines.txt\")\"\n  grep -i guard \"$OUT/axiom-lines.txt\"\n\n  phase facts\n  {\n    echo \"pod $HOSTNAME\"; echo \"node ${NODE_NAME:-unknown}\"; echo \"job ${JOB_NAME:-unknown}\"\n    echo \"host $HOST\"; echo \"image_digest $IMAGE_DIGEST\"; echo \"checker $CHECKER\"; echo \"commit $COMMIT\"\n    echo \"source_tarball $IN/metarocq-$COMMIT.tar.gz sha256 $SRC_SHA\"\n    echo \"metarocq_tarball $BUILD/metarocq.tar.gz sha256 $TARBALL_SHA\"\n    echo \"cmxs_sha256 $have\"\n    echo \"rocq $(rocq --version | head -1)\"\n    echo \"stack soft=$(ulimit -Ss) hard=$(ulimit -Hs)\"\n    echo \"locate_exit $lrc\"; echo \"print_assumptions_exit $prc\"\n    echo \"memory_peak_bytes $(cat /sys/fs/cgroup/memory.peak 2>/dev/null)\"\n    echo \"started_at $START_AT\"; echo \"ended_at $(date -u +%FT%TZ)\"\n  } > \"$OUT/pod-facts.txt\"\n  cat \"$OUT/pod-facts.txt\"\n  [ \"$prc\" = 0 ] || return 7\n  touch \"$OUT/ok\"\n  phase checked\n}\n\nSTART_AT=$(date -u +%FT%TZ)\n( main ) 2>&1 | tee -a \"$OUT/job.log\"; rc=${PIPESTATUS[0]}\necho \"main exit $rc\"\nput() { python3 /scratch/gcs.py put \"$1\" \"$2\"; }\nFILES=\"guard_axioms_$CHECKER.v command.txt print-assumptions.out print-assumptions.exit time.txt axiom-lines.txt roots.txt extraction-qualids.txt extraction-commands.txt extraction-v.sha256 locate.v locate.out locate-results.txt job.log\"\nif [ \"$rc\" = 0 ] && [ -f \"$OUT/ok\" ]; then\n  phase upload\n  for f in $FILES; do\n    [ -f \"$OUT/$f\" ] || continue\n    put \"$OUT/$f\" \"$DEST/$f\" || exit 4\n  done\n  put \"$OUT/pod-facts.txt\" \"$DEST/pod-facts.txt\" || exit 4\n  phase done\n  exit 0\nfi\nphase upload-failed\nfor f in $FILES pod-facts.txt; do\n  [ -f \"$OUT/$f\" ] && put \"$OUT/$f\" \"$DEST/failed/$HOSTNAME/$f\"\ndone\n# 7: this run failed; the Job's podFailurePolicy fails the Job on it rather than rerun the same input.\nexit 7\n"
+            ],
+            "env": [
+              {
+                "name": "BASH_ENV",
+                "value": ""
+              },
+              {
+                "name": "HOST",
+                "value": "H1"
+              },
+              {
+                "name": "CHECKER",
+                "value": "F"
+              },
+              {
+                "name": "COMMIT",
+                "value": "66799c56d6f73adcaef876c1328b96e2180c5837"
+              },
+              {
+                "name": "IMAGE_DIGEST",
+                "value": "sha256:e2c2afa52c0930f4c9ca148ebc41d5d8ec25b7929788baadaf62fae2b551bbad"
+              },
+              {
+                "name": "SRC_SHA",
+                "value": "7bf018a1654f981e777ee809a1c65dea9196d9f2e540267cce0140fa731b4d60"
+              },
+              {
+                "name": "TARBALL_SHA",
+                "value": "a29607a091b449933e78385310f5812dc82271784930c20ce91c3cf80f7e0b6c"
+              },
+              {
+                "name": "NODE_NAME",
+                "valueFrom": {
+                  "fieldRef": {
+                    "fieldPath": "spec.nodeName"
+                  }
+                }
+              },
+              {
+                "name": "JOB_NAME",
+                "valueFrom": {
+                  "fieldRef": {
+                    "fieldPath": "metadata.labels['job-name']"
+                  }
+                }
+              }
+            ],
+            "resources": {
+              "requests": {
+                "cpu": "2",
+                "memory": "16Gi",
+                "ephemeral-storage": "16Gi"
+              },
+              "limits": {
+                "cpu": "2",
+                "memory": "16Gi",
+                "ephemeral-storage": "16Gi"
+              }
+            },
+            "volumeMounts": [
+              {
+                "name": "scratch",
+                "mountPath": "/scratch"
+              }
+            ]
+          }
+        ],
+        "volumes": [
+          {
+            "name": "scratch",
+            "emptyDir": {
+              "sizeLimit": "10Gi"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

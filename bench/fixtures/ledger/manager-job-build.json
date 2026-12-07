@@ -1,0 +1,331 @@
+{
+  "status": {
+    "completionTime": "2026-11-12T01:44:23Z",
+    "conditions": [
+      {
+        "lastProbeTime": "2026-11-11T23:42:11Z",
+        "lastTransitionTime": "2026-11-11T23:42:11Z",
+        "message": "Job resumed",
+        "reason": "JobResumed",
+        "status": "False",
+        "type": "Suspended"
+      },
+      {
+        "lastProbeTime": "2026-11-12T01:44:23Z",
+        "lastTransitionTime": "2026-11-12T01:44:23Z",
+        "message": "Reached expected number of succeeded pods",
+        "reason": "CompletionsReached",
+        "status": "True",
+        "type": "SuccessCriteriaMet"
+      },
+      {
+        "lastProbeTime": "2026-11-12T01:44:23Z",
+        "lastTransitionTime": "2026-11-12T01:44:23Z",
+        "message": "Reached expected number of succeeded pods",
+        "reason": "CompletionsReached",
+        "status": "True",
+        "type": "Complete"
+      }
+    ],
+    "ready": 0,
+    "startTime": "2026-11-11T23:42:11Z",
+    "succeeded": 1,
+    "terminating": 0,
+    "uncountedTerminatedPods": {}
+  },
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+    "creationTimestamp": "2026-11-11T23:42:10Z",
+    "generation": 2,
+    "labels": {
+      "theorem.dev/omp-session": "01a1ccf0-6094-7462-94a2-3f2e1a06617a",
+      "theorem.dev/kind": "bet2428-bench-build",
+      "theorem.dev/issue": "BET-2428",
+      "theorem.dev/bench-intent": "b1d5a7e0c3f2"
+    },
+    "name": "bet2428-bench-build-66799c56d6f7-q7x2m",
+    "namespace": "builds-bet",
+    "resourceVersion": "1794447863312943013",
+    "uid": "5f0c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f",
+    "generateName": "bet2428-bench-build-66799c56d6f7-"
+  },
+  "spec": {
+    "activeDeadlineSeconds": 7200,
+    "backoffLimit": 0,
+    "completionMode": "NonIndexed",
+    "completions": 1,
+    "manualSelector": false,
+    "parallelism": 1,
+    "podFailurePolicy": {
+      "rules": [
+        {
+          "action": "FailJob",
+          "onPodConditions": [
+            {
+              "status": "True",
+              "type": "DisruptionTarget"
+            }
+          ]
+        }
+      ]
+    },
+    "podReplacementPolicy": "Failed",
+    "selector": {
+      "matchLabels": {
+        "batch.kubernetes.io/controller-uid": "5f0c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f"
+      }
+    },
+    "suspend": false,
+    "template": {
+      "metadata": {
+        "annotations": {
+          "cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
+          "kueue.x-k8s.io/workload": "job-t1-podsready-5a2fc",
+          "node.gke.io/enable-writable-cgroups.fetch": "true",
+          "node.gke.io/enable-writable-cgroups.main": "true",
+          "node.gke.io/enable-writable-cgroups.sync": "true"
+        },
+        "labels": {
+          "batch.kubernetes.io/controller-uid": "5f0c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f",
+          "batch.kubernetes.io/job-name": "bet2428-bench-build-66799c56d6f7-q7x2m",
+          "controller-uid": "5f0c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f",
+          "theorem.dev/omp-session": "01a1ccf0-6094-7462-94a2-3f2e1a06617a",
+          "job-name": "bet2428-bench-build-66799c56d6f7-q7x2m",
+          "kueue.x-k8s.io/cluster-queue-name": "grade-legion",
+          "kueue.x-k8s.io/local-queue-name": "legion",
+          "kueue.x-k8s.io/podset": "main",
+          "theorem.dev/issue": "BET-2428",
+          "theorem.dev/bench-intent": "b1d5a7e0c3f2",
+          "theorem.dev/kind": "bet2428-bench-build"
+        }
+      },
+      "spec": {
+        "automountServiceAccountToken": false,
+        "containers": [
+          {
+            "command": [
+              "/bin/bash",
+              "/work/in/t1_probe.sh"
+            ],
+            "env": [
+              {
+                "name": "POD_NAME",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.name"
+                  }
+                }
+              },
+              {
+                "name": "NODE_NAME",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "spec.nodeName"
+                  }
+                }
+              },
+              {
+                "name": "HOST_IP",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "status.hostIP"
+                  }
+                }
+              },
+              {
+                "name": "HOST_IPS",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "status.hostIPs"
+                  }
+                }
+              },
+              {
+                "name": "POD_IP",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "status.podIP"
+                  }
+                }
+              },
+              {
+                "name": "RUN",
+                "value": "t1-podsready"
+              },
+              {
+                "name": "OUT_PREFIX",
+                "value": "out/grade-client/t1/t1-podsready"
+              },
+              {
+                "name": "WAIT_BEFORE",
+                "value": "7200"
+              },
+              {
+                "name": "MODE",
+                "value": "wait"
+              }
+            ],
+            "image": "us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/ubuntu@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "main",
+            "resources": {
+              "limits": {
+                "cpu": "34",
+                "ephemeral-storage": "300Gi",
+                "memory": "264Gi"
+              },
+              "requests": {
+                "cpu": "34",
+                "ephemeral-storage": "300Gi",
+                "memory": "264Gi"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "privileged": false,
+              "procMount": "Unmasked"
+            },
+            "terminationMessagePath": "/dev/termination-log",
+            "terminationMessagePolicy": "File",
+            "volumeMounts": [
+              {
+                "mountPath": "/work",
+                "name": "work"
+              }
+            ]
+          }
+        ],
+        "dnsPolicy": "ClusterFirst",
+        "enableServiceLinks": false,
+        "hostUsers": false,
+        "initContainers": [
+          {
+            "command": [
+              "/bin/bash",
+              "-c",
+              "set -eu; mkdir -p /work/in /work/out; gcloud storage cp 'gs://theorem-build-io/in/grade-client/t1/pod/*' /work/in/; cd /work/in && sha256sum -c SHA256SUMS && echo fetch-ok"
+            ],
+            "image": "us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/google-cloud-cli@sha256:98c1ee595323614b2047419ac313080c65c033d166eca1f8d642ea6925d47a25",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "fetch",
+            "resources": {
+              "limits": {
+                "cpu": "1",
+                "ephemeral-storage": "1Gi",
+                "memory": "2Gi"
+              },
+              "requests": {
+                "cpu": "1",
+                "ephemeral-storage": "1Gi",
+                "memory": "2Gi"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "privileged": false,
+              "procMount": "Unmasked"
+            },
+            "terminationMessagePath": "/dev/termination-log",
+            "terminationMessagePolicy": "File",
+            "volumeMounts": [
+              {
+                "mountPath": "/work",
+                "name": "work"
+              }
+            ]
+          },
+          {
+            "command": [
+              "/bin/bash",
+              "-c",
+              "set -u; push() { gcloud storage rsync -q -r -x 'dockerd\\.log$' /work/out \"$DEST\" >/dev/null 2>&1 || echo \"sync: rsync rc=$?\"; gcloud storage cp -q /work/out/dockerd.log \"$DEST/dockerd.log\" >/dev/null 2>&1; }; trap 'push; echo sync: final push; exit 0' TERM; while true; do sleep 20 & wait $!; push; done"
+            ],
+            "env": [
+              {
+                "name": "DEST",
+                "value": "gs://theorem-build-io/out/grade-client/t1/t1-podsready"
+              }
+            ],
+            "image": "us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/google-cloud-cli@sha256:98c1ee595323614b2047419ac313080c65c033d166eca1f8d642ea6925d47a25",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "sync",
+            "resources": {
+              "limits": {
+                "cpu": "500m",
+                "ephemeral-storage": "1Gi",
+                "memory": "1Gi"
+              },
+              "requests": {
+                "cpu": "500m",
+                "ephemeral-storage": "1Gi",
+                "memory": "1Gi"
+              }
+            },
+            "restartPolicy": "Always",
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "privileged": false,
+              "procMount": "Unmasked"
+            },
+            "terminationMessagePath": "/dev/termination-log",
+            "terminationMessagePolicy": "File",
+            "volumeMounts": [
+              {
+                "mountPath": "/work",
+                "name": "work"
+              }
+            ]
+          }
+        ],
+        "nodeSelector": {
+          "cloud.google.com/compute-class": "grade",
+          "cloud.google.com/gke-nodepool": "grade-spot",
+          "node.gke.io/enable-writable-cgroups": "true"
+        },
+        "restartPolicy": "Never",
+        "schedulerName": "default-scheduler",
+        "securityContext": {
+          "appArmorProfile": {
+            "type": "Unconfined"
+          },
+          "seccompProfile": {
+            "type": "Unconfined"
+          }
+        },
+        "serviceAccount": "grade-jobs",
+        "serviceAccountName": "grade-jobs",
+        "terminationGracePeriodSeconds": 120,
+        "tolerations": [
+          {
+            "effect": "NoSchedule",
+            "key": "grade",
+            "operator": "Equal",
+            "value": "true"
+          },
+          {
+            "effect": "NoSchedule",
+            "key": "cloud.google.com/compute-class",
+            "operator": "Equal",
+            "value": "grade"
+          }
+        ],
+        "volumes": [
+          {
+            "emptyDir": {
+              "sizeLimit": "300Gi"
+            },
+            "name": "work"
+          }
+        ]
+      }
+    },
+    "ttlSecondsAfterFinished": 86400,
+    "managedBy": "kueue.x-k8s.io/multikueue"
+  }
+}

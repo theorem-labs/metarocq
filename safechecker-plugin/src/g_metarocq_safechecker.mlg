@@ -71,10 +71,16 @@ let with_safecheck_gc f =
     Gc.set { saved with Gc.space_overhead = safecheck_space_overhead };
     f ())
 
+(* BET-2428's probe (bench/PROBE.md) prints the phases [quoting] and [glue-checking]
+   (the spans of the [Quoting] and [Checking] lines of [Set MetaRocq Timing.]) when
+   BET2428_PROBE=1; otherwise [Bet2428_probe.phase] only calls its function. *)
 let safecheck_program ~opaque_access env evm poly term =
   with_trans_memo_reset @@ fun () ->
   let env = safecheck_env env evm poly in
-  let prog = time (str"Quoting") (quote_safecheck_program ~opaque_access env evm) term in
+  let prog =
+    Bet2428_probe.phase "quoting" @@ fun () ->
+    time (str"Quoting") (quote_safecheck_program ~opaque_access env evm) term
+  in
   let uctx =
     if poly then
       let uctx = Evd.to_universe_context evm in
@@ -83,6 +89,7 @@ let safecheck_program ~opaque_access env evm poly term =
     else Ast_quoter.mkMonomorphic_ctx ()
   in
   with_safecheck_gc @@ fun () ->
+  Bet2428_probe.phase "glue-checking" @@ fun () ->
   time (str"Checking")
     (Extraction.infer_and_print_template_program_with_guard
       Config0.default_checker_flags

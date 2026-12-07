@@ -37,3 +37,8 @@ then
 else
     echo "Extraction up-to date"
 fi
+
+# BET-2428's probe (branch bet-2428/probe only; bench/PROBE.md): write the hooks into the extracted
+# modules, or check that they are there.  probe_patch.py fails when a text it rewrites is not found
+# exactly once, and then the build stops here.
+python3 probe_patch.py src || exit 1

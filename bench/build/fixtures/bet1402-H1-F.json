@@ -1,0 +1,142 @@
+{
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+    "generateName": "bet1402-mr-h1-f-",
+    "namespace": "builds-bet",
+    "labels": {
+      "theorem.dev/issue": "BET-1402",
+      "theorem.dev/omp-session": "01a23129-40d3-7267-8a8f-6e5824e46680"
+    },
+    "annotations": {
+      "theorem.dev/omp-session-title": "BET-1402 implementer",
+      "bet1402/host": "H1",
+      "bet1402/checker": "F"
+    }
+  },
+  "spec": {
+    "backoffLimit": 3,
+    "podReplacementPolicy": "Failed",
+    "ttlSecondsAfterFinished": 86400,
+    "activeDeadlineSeconds": 14400,
+    "podFailurePolicy": {
+      "rules": [
+        {
+          "action": "Count",
+          "onPodConditions": [
+            {
+              "type": "DisruptionTarget"
+            }
+          ]
+        }
+      ]
+    },
+    "template": {
+      "metadata": {
+        "labels": {
+          "theorem.dev/kind": "bet1402-metarocq-build",
+          "theorem.dev/issue": "BET-1402",
+          "theorem.dev/omp-session": "01a23129-40d3-7267-8a8f-6e5824e46680"
+        },
+        "annotations": {
+          "theorem.dev/omp-session-title": "BET-1402 implementer",
+          "size.theorem.dev/source": "placeholder"
+        }
+      },
+      "spec": {
+        "restartPolicy": "Never",
+        "automountServiceAccountToken": false,
+        "activeDeadlineSeconds": 14400,
+        "terminationGracePeriodSeconds": 25,
+        "nodeSelector": {
+          "cloud.google.com/compute-class": "spot"
+        },
+        "containers": [
+          {
+            "name": "build",
+            "image": "registry.invalid/bet2428/h1-image@sha256:e2c2afa52c0930f4c9ca148ebc41d5d8ec25b7929788baadaf62fae2b551bbad",
+            "command": [
+              "/bin/bash",
+              "-c"
+            ],
+            "args": [
+              "set -uo pipefail\numask 022\n: \"${HOST:?}\" \"${CHECKER:?}\" \"${COMMIT:?}\" \"${IMAGE_DIGEST:?}\" \"${PATCH:?}\" \"${INPUTS:?}\" \"${JOBS:?}\"\nIN=gs://theorem-build-io/in/bet/bet1402/w4\nDEST=gs://theorem-build-io/results/BET-1402/builds/$HOST-$CHECKER\nTARGETS=\"utils common template-rocq pcuic safechecker template-pcuic safechecker-plugin\"\nOUT=/scratch/out SRC=/scratch/src\nmkdir -p \"$OUT\" \"$SRC\" /scratch/in /scratch/cache\nexport XDG_CACHE_HOME=/scratch/cache DUNE_CACHE=disabled\n\n# GCS through the metadata server's token, standard library only (the host image has no gcloud).\n# No shell tracing anywhere in this script: the token must not reach the log.\ncat > /scratch/gcs.py <<'PY'\nimport http.client, json, os, sys, urllib.error, urllib.parse, urllib.request\nMD = \"http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token\"\ndef token():\n    req = urllib.request.Request(MD, headers={\"Metadata-Flavor\": \"Google\"})\n    with urllib.request.urlopen(req, timeout=30) as r:\n        return json.load(r)[\"access_token\"]\ndef split(url):\n    assert url.startswith(\"gs://\"), url\n    bucket, _, name = url[5:].partition(\"/\")\n    return bucket, urllib.parse.quote(name, safe=\"\")\ndef exists(url):\n    b, o = split(url)\n    req = urllib.request.Request(f\"https://storage.googleapis.com/storage/v1/b/{b}/o/{o}\", headers={\"Authorization\": \"Bearer \" + token()})\n    try:\n        with urllib.request.urlopen(req, timeout=60):\n            return 0\n    except urllib.error.HTTPError as e:\n        if e.code == 404:\n            return 1\n        print(f\"gcs exists {url}: HTTP {e.code}\", file=sys.stderr)\n        return 2\ndef get(url, dest):\n    b, o = split(url)\n    req = urllib.request.Request(f\"https://storage.googleapis.com/storage/v1/b/{b}/o/{o}?alt=media\", headers={\"Authorization\": \"Bearer \" + token()})\n    try:\n        with urllib.request.urlopen(req, timeout=600) as r, open(dest, \"wb\") as f:\n            while True:\n                chunk = r.read(1 << 20)\n                if not chunk:\n                    break\n                f.write(chunk)\n    except urllib.error.HTTPError as e:\n        print(f\"gcs get {url}: HTTP {e.code}\", file=sys.stderr)\n        return 1\n    print(f\"downloaded {url} ({os.path.getsize(dest)} bytes)\")\n    return 0\ndef put(src, url):\n    b, o = split(url)\n    size = os.path.getsize(src)\n    conn = http.client.HTTPSConnection(\"storage.googleapis.com\", timeout=900, blocksize=1 << 20)\n    path = f\"/upload/storage/v1/b/{b}/o?uploadType=media&ifGenerationMatch=0&name={o}\"\n    with open(src, \"rb\") as f:\n        conn.request(\"POST\", path, body=f, headers={\"Authorization\": \"Bearer \" + token(), \"Content-Type\": \"application/octet-stream\", \"Content-Length\": str(size)})\n        r = conn.getresponse()\n        body = r.read()\n    if r.status != 200:\n        print(f\"gcs put {url}: HTTP {r.status} {body[:300]!r}\", file=sys.stderr)\n        return 1\n    print(f\"uploaded {url} ({size} bytes)\")\n    return 0\ncmd = sys.argv[1]\nsys.exit({\"exists\": lambda: exists(sys.argv[2]), \"get\": lambda: get(sys.argv[2], sys.argv[3]), \"put\": lambda: put(sys.argv[2], sys.argv[3])}[cmd]())\nPY\n\nphase() { echo \"phase $1 $(date -u +%FT%TZ)\"; }\n\n# A build whose build.json is uploaded is done (build.json is the last object written).\npython3 /scratch/gcs.py exists \"$DEST/build.json\"; rc=$?\ncase $rc in\n  0) echo \"already built: $DEST/build.json\"; exit 0 ;;\n  1) ;;\n  *) echo \"cannot read $DEST (rc $rc); refusing\"; exit 3 ;;\nesac\n\ncpu_usec() { awk '$1 == \"usage_usec\" {print $2}' /sys/fs/cgroup/cpu.stat 2>/dev/null; }\n\nmain() {\n  phase start\n  echo \"pod=$HOSTNAME node=${NODE_NAME:-unknown} host=$HOST checker=$CHECKER commit=$COMMIT patch=$PATCH image_digest=$IMAGE_DIGEST jobs=$JOBS\"\n  ulimit -s unlimited || echo \"ulimit -s unlimited refused\"\n  echo \"stack soft=$(ulimit -Ss) hard=$(ulimit -Hs)\"\n  echo \"cgroup memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null) cpu.max=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null) nproc=$(nproc)\"\n  start_s=$(date +%s); start_cpu=$(cpu_usec)\n\n  phase inputs\n  while read -r sha name; do\n    [ -n \"$name\" ] || continue\n    python3 /scratch/gcs.py get \"$IN/$name\" \"/scratch/in/$name\" || { echo \"download $name failed\"; return 10; }\n    echo \"$sha  /scratch/in/$name\" | sha256sum -c - || return 11\n  done <<< \"$INPUTS\"\n  tar -xzf \"/scratch/in/metarocq-$COMMIT.tar.gz\" -C \"$SRC\" || return 12\n\n  phase env\n  export OPAMROOT=/opt/opam-root\n  eval \"$(opam env --root=/opt/opam-root --switch=harness --set-switch)\" || return 13\n  export COQBIN=/opt/opam-root/harness/bin/ PATH=/opt/opam-root/harness/bin:$PATH COQEXTRAFLAGS='-native-compiler no'\n  {\n    echo \"rocq --version:\"; rocq --version\n    echo \"rocq c -where: $(rocq c -where)\"\n    echo \"ocamlfind ocamlopt -version: $(ocamlfind ocamlopt -version)\"\n    echo \"dune: $(command -v dune) $(dune --version 2>&1)\"\n    echo \"git: $(git --version 2>&1)\"\n    echo \"python3: $(python3 --version 2>&1)\"\n    echo \"/etc/bet-toolchain-fingerprint.json:\"; cat /etc/bet-toolchain-fingerprint.json 2>&1\n  } 2>&1 | tee \"$OUT/host-facts.txt\"\n  COQLIB=$(rocq c -where)\n\n  phase deps-check\n  find /opt/opam-root -name 'Equations*' -o -name 'ExtLib*' > \"$OUT/deps-find.txt\" 2>&1\n  echo \"find /opt/opam-root -name 'Equations*' -o -name 'ExtLib*': $(wc -l < \"$OUT/deps-find.txt\") paths\"\n  head -40 \"$OUT/deps-find.txt\"\n  need_extlib=1; grep -q '/user-contrib/ExtLib$' \"$OUT/deps-find.txt\" && need_extlib=0\n  need_eq=1; grep -q '/user-contrib/Equations$' \"$OUT/deps-find.txt\" && need_eq=0\n  echo \"need_extlib=$need_extlib need_equations=$need_eq (COQLIB $COQLIB)\"\n\n  phase snapshot\n  find /opt/opam-root -xdev -printf '%y %p\\n' | LC_ALL=C sort > \"$OUT/before.lst\"\n  touch /scratch/stamp; sleep 1\n\n  if [ \"$need_extlib\" = 1 ]; then\n    phase extlib\n    tar -xzf /scratch/in/ext-lib-*.tar.gz -C \"$SRC\" || return 20\n    ( cd \"$SRC/extlib\" && make -j\"$JOBS\" theories && make install ) || return 21\n  fi\n  if [ \"$need_eq\" = 1 ]; then\n    phase equations\n    tar -xzf /scratch/in/equations-*.tar.gz -C \"$SRC\" || return 22\n    ( cd \"$SRC/equations\" && ./configure.sh && make -j\"$JOBS\" && dune install rocq-equations --prefix=/opt/opam-root/harness ) || return 23\n  fi\n\n  phase patch\n  cd \"$SRC/metarocq\" || return 30\n  if [ \"$PATCH\" != none ]; then\n    git apply --check -v \"/scratch/in/$PATCH\" && git apply -v \"/scratch/in/$PATCH\" || return 31\n  fi\n\n  phase configure\n  ./configure.sh local || return 32\n\n  phase compile\n  TIMEV=; [ -x /usr/bin/time ] && TIMEV=\"/usr/bin/time -v\"\n  $TIMEV make -j\"$JOBS\" $TARGETS || return 33\n\n  phase install\n  for d in $TARGETS; do\n    make -C \"$d\" install || { echo \"install $d failed\"; return 34; }\n  done\n\n  phase pack\n  find /opt/opam-root -xdev -printf '%y %p\\n' | LC_ALL=C sort > \"$OUT/after.lst\"\n  LC_ALL=C comm -13 \"$OUT/before.lst\" \"$OUT/after.lst\" > \"$OUT/added.lst\"\n  cut -d' ' -f2- \"$OUT/added.lst\" | LC_ALL=C sort > /scratch/added.paths\n  find /opt/opam-root -xdev -newer /scratch/stamp ! -type d -printf '%p\\n' | LC_ALL=C sort > /scratch/newer.paths\n  LC_ALL=C comm -23 /scratch/newer.paths /scratch/added.paths > \"$OUT/modified.lst\"\n  echo \"added entries: $(wc -l < \"$OUT/added.lst\") (by type: $(cut -c1 \"$OUT/added.lst\" | sort | uniq -c | tr '\\n' ' '))\"\n  echo \"pre-existing files changed by the install: $(wc -l < \"$OUT/modified.lst\")\"; head -20 \"$OUT/modified.lst\"\n  echo \"added top-level dirs:\"; sed 's|^/opt/opam-root/harness/||' /scratch/added.paths | cut -d/ -f1-3 | sort | uniq -c | sort -rn | head -20\n  cat /scratch/added.paths \"$OUT/modified.lst\" | sed 's|^/||' > /scratch/pack.paths\n  tar -C / --no-recursion -czf /scratch/metarocq.tar.gz -T /scratch/pack.paths || return 40\n  ( cd /scratch && sha256sum metarocq.tar.gz ) > \"$OUT/metarocq.tar.gz.sha256\"\n  echo \"tarball: $(stat -c %s /scratch/metarocq.tar.gz) bytes, $(tar -tzf /scratch/metarocq.tar.gz | wc -l) members, sha256 $(cut -d' ' -f1 \"$OUT/metarocq.tar.gz.sha256\")\"\n\n  phase cmxs\n  grep '/metarocq_safechecker_plugin\\.cmxs$' /scratch/added.paths | while read -r p; do sha256sum \"$p\"; done > \"$OUT/cmxs.txt\"\n  cat \"$OUT/cmxs.txt\"\n  pkg=$(ocamlfind query rocq-metarocq-safechecker.plugin 2>/dev/null || true)\n  CMXS=\n  [ -n \"$pkg\" ] && [ -f \"$pkg/metarocq_safechecker_plugin.cmxs\" ] && CMXS=\"$pkg/metarocq_safechecker_plugin.cmxs\"\n  [ -n \"$CMXS\" ] || CMXS=$(head -1 \"$OUT/cmxs.txt\" | awk '{print $2}')\n  echo \"ocamlfind query rocq-metarocq-safechecker.plugin: ${pkg:-none}; cmxs for build.json: ${CMXS:-none}\"\n  [ -n \"$CMXS\" ] || return 41\n\n  phase smoke\n  mkdir -p /scratch/smoke && cd /scratch/smoke || return 50\n  printf '%s\\n' 'From MetaRocq.SafeCheckerPlugin Require Import Loader.' 'Definition two := 2.' 'MetaRocq SafeCheck two.' > smoke.v\n  rocq compile -native-compiler no smoke.v > \"$OUT/smoke.out\" 2>&1; smoke_rc=$?\n  echo \"$smoke_rc\" > \"$OUT/smoke.exit\"\n  echo \"smoke.v:\"; cat smoke.v; echo \"smoke output:\"; cat \"$OUT/smoke.out\"; echo \"smoke exit $smoke_rc\"\n\n  phase record\n  patch_sha=none\n  [ \"$PATCH\" != none ] && patch_sha=$(sha256sum \"/scratch/in/$PATCH\" | cut -d' ' -f1)\n  python3 /scratch/in/build_record.py --checker \"$CHECKER\" --commit \"$COMMIT\" --patch-sha256 \"$patch_sha\" \\\n    --host-image-digest \"$IMAGE_DIGEST\" --cmxs \"$CMXS\" --targets \"${TARGETS// /,}\" --tarball metarocq.tar.gz \\\n    --out \"$OUT/build.json\" || return 51\n  cat \"$OUT/build.json\"; echo\n\n  phase measure\n  end_s=$(date +%s); end_cpu=$(cpu_usec)\n  {\n    echo \"wall_seconds $((end_s - start_s))\"\n    echo \"cpu_seconds $(( (end_cpu - start_cpu) / 1000000 ))\"\n    echo \"mean_cores $(awk -v c=$((end_cpu - start_cpu)) -v w=$((end_s - start_s)) 'BEGIN {printf \"%.2f\", c / 1e6 / w}')\"\n    echo \"memory_peak_bytes $(cat /sys/fs/cgroup/memory.peak 2>/dev/null)\"\n    echo \"memory_max $(cat /sys/fs/cgroup/memory.max 2>/dev/null)\"\n    echo \"scratch_du $(du -sb /scratch 2>/dev/null | cut -f1)\"\n    echo \"src_du $(du -sb \"$SRC\" 2>/dev/null | cut -f1)\"\n    echo \"added_file_bytes $(grep '^f ' \"$OUT/added.lst\" | cut -d' ' -f2- | tr '\\n' '\\0' | du -cb --files0-from=- 2>/dev/null | tail -1 | cut -f1)\"\n    echo \"opam_root_du $(du -sb /opt/opam-root 2>/dev/null | cut -f1)\"\n    df -B1 /scratch / 2>/dev/null\n  } | tee \"$OUT/measure.txt\"\n\n  [ \"$smoke_rc\" = 0 ] || { echo \"smoke compile exit $smoke_rc\"; return 60; }\n  grep -q 'Environment is well-formed' \"$OUT/smoke.out\" || { echo \"smoke output lacks 'Environment is well-formed'\"; return 61; }\n  touch \"$OUT/ok\"\n  phase built\n}\n\n( main ) 2>&1 | tee -a \"$OUT/build.log\"; rc=${PIPESTATUS[0]}\necho \"main exit $rc\"\necho \"$rc\" > \"$OUT/build.exit\"\n[ \"$PATCH\" != none ] && cp \"/scratch/in/$PATCH\" \"$OUT/\" 2>/dev/null\nput() { python3 /scratch/gcs.py put \"$1\" \"$2\"; }\nif [ \"$rc\" = 0 ] && [ -f \"$OUT/ok\" ]; then\n  phase upload\n  put /scratch/metarocq.tar.gz \"$DEST/metarocq.tar.gz\" || exit 4\n  for f in metarocq.tar.gz.sha256 build.log build.exit smoke.out smoke.exit host-facts.txt deps-find.txt added.lst modified.lst cmxs.txt measure.txt $([ \"$PATCH\" != none ] && echo \"$PATCH\"); do\n    put \"$OUT/$f\" \"$DEST/$f\" || exit 4\n  done\n  put \"$OUT/build.json\" \"$DEST/build.json\" || exit 4\n  phase done\n  exit 0\nfi\nphase upload-failed\nfor f in build.log build.exit smoke.out smoke.exit host-facts.txt deps-find.txt cmxs.txt measure.txt; do\n  [ -f \"$OUT/$f\" ] && put \"$OUT/$f\" \"$DEST/failed/$HOSTNAME/$f\"\ndone\nexit \"$rc\"\n"
+            ],
+            "env": [
+              {
+                "name": "BASH_ENV",
+                "value": ""
+              },
+              {
+                "name": "HOST",
+                "value": "H1"
+              },
+              {
+                "name": "CHECKER",
+                "value": "F"
+              },
+              {
+                "name": "COMMIT",
+                "value": "66799c56d6f73adcaef876c1328b96e2180c5837"
+              },
+              {
+                "name": "IMAGE_DIGEST",
+                "value": "sha256:e2c2afa52c0930f4c9ca148ebc41d5d8ec25b7929788baadaf62fae2b551bbad"
+              },
+              {
+                "name": "PATCH",
+                "value": "none"
+              },
+              {
+                "name": "INPUTS",
+                "value": "7bf018a1654f981e777ee809a1c65dea9196d9f2e540267cce0140fa731b4d60 metarocq-66799c56d6f73adcaef876c1328b96e2180c5837.tar.gz\n20700251021076519b4afc5f53725ab15b2ad169c40801562cf1eb1f610b83af ext-lib-dd32f1c56f41d699ed2ffd4193a876c87fc44926.tar.gz\n636f43e9d48bb9792380f3781e1accf6e744b2679a2c55546571718e08d7e077 equations-80195d4db7de6544dddde9d03f583b42497cc846.tar.gz\n81fc1bef6e1684d42388dc1f473bbc4d312d252e42e805cbe361ba6341d69b83 build_record.py\n"
+              },
+              {
+                "name": "JOBS",
+                "valueFrom": {
+                  "resourceFieldRef": {
+                    "resource": "limits.cpu"
+                  }
+                }
+              },
+              {
+                "name": "NODE_NAME",
+                "valueFrom": {
+                  "fieldRef": {
+                    "fieldPath": "spec.nodeName"
+                  }
+                }
+              }
+            ],
+            "resources": {
+              "requests": {
+                "cpu": "16",
+                "memory": "64Gi",
+                "ephemeral-storage": "64Gi"
+              },
+              "limits": {
+                "cpu": "16",
+                "memory": "64Gi",
+                "ephemeral-storage": "64Gi"
+              }
+            },
+            "volumeMounts": [
+              {
+                "name": "scratch",
+                "mountPath": "/scratch"
+              }
+            ]
+          }
+        ],
+        "volumes": [
+          {
+            "name": "scratch",
+            "emptyDir": {
+              "sizeLimit": "48Gi"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

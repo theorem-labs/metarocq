@@ -1,0 +1,18 @@
+{
+  "checker": "F",
+  "cmxs_sha256": "ec49457203f83f66a8207f6362e46807499f57396e5b42beff217255e55b7be3",
+  "commit": "66799c56d6f73adcaef876c1328b96e2180c5837",
+  "format": 1,
+  "host_image_digest": "sha256:e2c2afa52c0930f4c9ca148ebc41d5d8ec25b7929788baadaf62fae2b551bbad",
+  "patch_sha256": null,
+  "tarball": "metarocq.tar.gz",
+  "targets": [
+    "utils",
+    "common",
+    "template-rocq",
+    "pcuic",
+    "safechecker",
+    "template-pcuic",
+    "safechecker-plugin"
+  ]
+}
