@@ -410,6 +410,16 @@ conversion and the `last_gc` object keep, instead of copying them. It never reus
 snapshots, and never changes an earlier parsed snapshot while it processes a later one. The writer likewise makes
 each line in a new buffer.
 
+`bench/probe_read.py` reads format 4 by these rules. It refuses, naming the line, every census field that this
+section does not describe, and totals that do not hold in a scope with no fault and no overflow. It keeps each parsed
+envelope where its line is kept: a declaration's latest (`preforce`, with `preforce_line`), each printed
+conversion's, the `last_gc` line's and each phase end's. It also gives a top-level `preforce` object of the header's
+`schema`, `env_limit` and `counter_max` and the last `outside` snapshot. A conversion of no declaration may come
+before the first declaration in format 4, though format 2's reader refuses one there: the outside counts start with
+the `checking` phase. `bench/preforce_read.py` reads the counts: it uses only valid snapshots, lists every other one
+as unknown with its cause, and gives a zero only for a complete, valid census (bench/README.md, "Format 4 and the
+census reading").
+
 ## Native census rows: `bench/preforce_probe`
 
 Plan v31: real native captures come before the parser work. `bench/preforce_probe/` sits beside
@@ -426,7 +436,8 @@ the writer. Each row below is one process, `./preforce_probe.exe <row>`, run wit
 `env -u BET2428_PROBE`. A row runs one or more `checking` phases with the real phase hook, and one declaration
 `Bet2428PreforceProbe.<case>` with the real declaration hooks for each case. A case runs the actual observer on a
 machine state that the harness builds through the generated interface (`cbn_init`, `cbn_alloc_now`,
-`cbn_memo_add_entry`), or the actual `cbn_run` or `convert` on synthetic terms. The harness classifies nothing and
+`cbn_memo_add_entry`, `cbn_new_entry`), the actual `cbn_conv_term` on constructed environments (P11), or the actual
+`cbn_run` or `convert` on synthetic terms. The harness classifies nothing and
 prints no probe line: the writer's lines carry the counts, and `bench/test_preforce_read.py::test_preforce_class_rows`
 checks them against the plan's table. Stdout has one line per case, the same with the probe on and off.
 
@@ -442,7 +453,7 @@ checks them against the plan's table. Stdout has one line per case, the same wit
 | P8 | `P8`: `P8.left-short`, `P8.right-short`, `P8.nvals-above`, `P8.nvals-below`, `P8.255-256` | lengths 2/3 and 3/2 with `nvals` 3, 2/2 with `nvals` 3, 3/3 with `nvals` 2, 255/256 with `nvals` 256 |
 | P9 | `P9`: `P9.255`, `P9.256`, `P9.257`, `P9.256-257`, `P9.257-300`, `P9.100-300`, `P9.300-nvals-10`, `P9.256-nvals-300` | equal addresses at those lengths; the last three meet a length error before position 256, or at 256 with both lists ended |
 | P10 | `P10`: `P10.equal-structure`, `P10.different-structure`, `P10.ill-formed` | different code IDs with one term and equal environments, with two terms, and with two entries that the state's memo records as not well formed |
-| P11 | `P11`: `P11.inline-inline`, `P11.address-inline`, `P11.inline-address`, `P11.direct` | `cbn_run` on `K a` against `K b`, `K := fun y z => y`: both sides unfold `K`'s one code, so the machine compares the two environments' slots for `y`, here `Prop` (inline) or a context definition (an address); and `Prop` against `Prop`, which compares no slot |
+| P11 | `P11`: `P11.inline-inline`, `P11.address-inline`, `P11.inline-address`, `P11.direct` | the actual `cbn_conv_term` on two closures of one code of `fun z : Prop => Rel 1`, whose body uses environment position 0, with one slot in each environment: `Prop` inline on both sides, or on one side the address of a cell holding `Prop`'s value (as `cbn_materialize` allocates a sort). `cbn_same_code_cells` compares position 0 with `cbn_conv_slot`, which takes its inline/inline, address/inline or inline/address arm and calls no observer. `P11.direct`: `cbn_conv_term` on two codes of `Prop` in empty environments, which compares no slot. The codes are made by `cbn_new_entry`, as `cbn_run` makes them. |
 | P12 | `P12-fault`: `P12.fault` | P5's observer call; the support module raises `Failure` at the observer's first allocation: counted as a fault, the observer returns |
 | P12 | `P12-critical`: `P12.critical` | the same with `Sys.Break`: counted as a fault, and it comes out of the observer |
 | P12 | `P12-overflow`: `P12.max-1`, `P12.max`, `P12.max+1` | P5's observer call after the support module presets the declaration's `visits`, `susp/susp` and `free_same_id` to max−2, max−1 and max: the counts reach max−1 and max, and the third attempt, max+1, sets `overflow` |

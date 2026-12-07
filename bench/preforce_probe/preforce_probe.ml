@@ -2,8 +2,9 @@
    P1-P12).  Each row is one process, [preforce_probe.exe ROW]: one or more checking phases with
    the real phase hook, and one declaration with the real declaration hooks for each case.  A
    case runs the actual observer [PCUICCallByNeedEta.bet2428_preforce_observe] on a machine
-   state built here through the generated interface, or the actual extracted machine
-   ([cbn_run]) or [convert] on synthetic terms.  Nothing here classifies a visit or prints a
+   state built here through the generated interface, the actual extracted machine ([cbn_run],
+   or [cbn_conv_term] on constructed environments) or [convert] on synthetic terms.  Nothing
+   here classifies a visit or prints a
    probe line: the writer's lines carry the counts, and bench/test_preforce_read.py checks them
    against the plan's table.  Stdout has one line per case, the same with the probe on or off.
    The harness fails (exits nonzero) when a case does not run as it says: an injected exception
@@ -61,16 +62,13 @@ let const name = Coq_tConst (kn name, [])
 let constant ty body =
   { cst_type = ty; cst_body = body; cst_universes = Monomorphic_ctx; cst_relevance = Relevant }
 
-(* A : Prop -> Prop and A2 : Prop -> Prop -> Prop have no body; H := A (id Prop);
-   K := fun y z => y.  The machine unfolds H and K through its delta memo, so each unfolding of
-   one of them evaluates the same code. *)
-let a = const "A" and a2 = const "A2" and h = const "H" and k = const "K"
+(* A : Prop -> Prop and A2 : Prop -> Prop -> Prop have no body; H := A (id Prop).  The machine
+   unfolds H through its delta memo, so each unfolding of H evaluates the same code. *)
+let a = const "A" and a2 = const "A2" and h = const "H"
 
 let census_env = {
   universes = (LevelSet.empty, ConstraintSet.empty);
   declarations = [
-    kn "K", ConstantDecl (constant (Coq_tProd (na, prop, pp))
-                            (Some (Coq_tLambda (na, prop, Coq_tLambda (na, prop, rel1)))));
     kn "H", ConstantDecl (constant prop (Some (app a (app id prop))));
     kn "A2", ConstantDecl (constant (Coq_tProd (na, prop, pp)) None);
     kn "A", ConstantDecl (constant pp None) ];
@@ -89,7 +87,6 @@ let ext =
 
 (* Contexts, Rel 0 first: x := Prop (a definition) and f : Prop -> Prop (an assumption). *)
 let gamma_xf = [ vdef na prop prop; vass na pp ]
-let gamma_x = [ vdef na prop prop ]
 let gamma_f = [ vass na pp ]
 
 let why_name = function
@@ -124,6 +121,39 @@ let converted ?(oracle = error_only) gamma t u =
    and answers CbnNoRule. *)
 let t1 = app rel0 (app id prop) and u1 = app rel0 (app id pp)
 let t2 = app (app a2 h) prop and u2 = app (app a2 (app id h)) pp
+
+(* P11's inputs, for the actual [cbn_conv_term] (the entry of F's mutual conversion, as
+   [cbn_run] calls it) on constructed environments.  [lam] is one code of
+   [fun z : Prop => Rel 1], whose body uses environment position 0; [sort] one code of Prop.
+   Both are made by [cbn_new_entry], as [cbn_run] makes its two codes.  [addr] is the address
+   of a cell holding Prop's value, as [cbn_materialize] allocates a sort; [inl] is Prop as an
+   inline slot.  The state is [cbn_init] with these entries and that cell. *)
+let p11_inputs () =
+  let (lam, s) = cbn_new_entry cf implementation ext (Coq_tLambda (na, prop, rel1)) [] cbn_init in
+  let (sort, s) = cbn_new_entry cf implementation ext prop [] s in
+  let (a, s) = cbn_alloc_now (CbnCDone (CbnVOpen (cbn_env_empty, sort))) s in
+  (lam, sort, CbnSInl ([], O, O, sort), CbnSAddr a, s)
+
+(* [cbn_conv_term] at depth [cbn_depth], level 0, in the empty context: its answer. *)
+let conv_term e1 c1 e2 c2 s =
+  match cbn_conv_term cf implementation ext [] O cbn_depth O Conv e1 c1 e2 c2 [] s with
+  | CbnCOk ((b, _), _) -> if b then "CbnCOk true" else "CbnCOk false"
+  | CbnCFail w -> "CbnCFail " ^ why_name w
+
+(* Two closures of [lam] whose environments hold one slot each, [left] and [right]: the
+   machine compares them with cbn_conv_same_code and cbn_same_code_cells, which call
+   cbn_conv_slot on the two slots of environment position 0. *)
+let p11_slots left right () =
+  let (lam, _, inl, addr, s) = p11_inputs () in
+  let env x = { cbn_ev_vals = [ (match x with `Inline -> inl | `Address -> addr) ];
+                cbn_ev_nvals = S O; cbn_ev_goff = O } in
+  conv_term (env left) lam (env right) lam s
+
+(* Prop against Prop, two codes of two entries in empty environments: no slot is compared. *)
+let p11_direct () =
+  let (_, sort, _, _, s) = p11_inputs () in
+  let (sort', s) = cbn_new_entry cf implementation ext prop [] s in
+  conv_term cbn_env_empty sort cbn_env_empty sort' s
 
 (* ------------------------------------------------------------ machine states for the observer *)
 
@@ -297,15 +327,14 @@ let rows : (string * (unit -> unit)) list = [
                                       (Some (susp ~nvals:0 [] (ill i2)))) ]);
 
   (* P11: inline/inline, address/inline and inline/address slots, which cbn_conv_slot compares
-     without the observer, and a comparison with no slot (the direct cbn_conv_term site).
-     K a against K b: both unfold K's one code, so the machine compares the two environments'
-     slot for y; a is Prop (an inline slot) or x, a definition of the context (an address). *)
+     without the observer, and a comparison with no slot (the direct cbn_conv_term site).  Each
+     case calls cbn_conv_term itself, on p11_inputs' codes and environments. *)
   "P11", (fun () ->
       cases [
-        "P11.inline-inline", (fun () -> machine [] (app k prop) (app k prop));
-        "P11.address-inline", (fun () -> machine gamma_x (app k rel0) (app k prop));
-        "P11.inline-address", (fun () -> machine gamma_x (app k prop) (app k rel0));
-        "P11.direct", (fun () -> machine [] prop prop) ]);
+        "P11.inline-inline", p11_slots `Inline `Inline;
+        "P11.address-inline", p11_slots `Address `Inline;
+        "P11.inline-address", p11_slots `Inline `Address;
+        "P11.direct", p11_direct ]);
 
   (* P12: a noncritical exception inside the observer (counted as a fault, the observer
      returns), a critical one (counted, raised again), and P5 visits at the counter limit. *)
