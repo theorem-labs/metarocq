@@ -260,7 +260,7 @@ def test_read_probe_row4_a_probe_line_of_format_1():
     w = ProbeLines()
     w.probe(fmt=1)
     w.decl_start("Diag.example.a", 0)
-    with pytest.raises(pr.Refused, match="^probe line 1 is not the probe line of format 2 or 3 at seq 0$"):
+    with pytest.raises(pr.Refused, match="^probe line 1 is not the probe line of format 2 or 3 or 4 at seq 0$"):
         pr.read_probe(w.text(), "", record_bytes())
 
 
@@ -1101,8 +1101,8 @@ _P4, _P5 = "probe line 4 does not parse: ", "probe line 5 does not parse: "
 #: Each case: a real capture, an edit of its lines, and the start of the refusal. The S4 capture's lines are 1 probe,
 #: 2 phase start, 3 decl-start, 4 convert, 5 decl-end, 6 phase end; a capped GC capture's line 4 is its gc line.
 MALFORMED = {
-    "unsupported header": (_S4, _line(1, _put("format", value=4)),
-                           "probe line 1 is not the probe line of format 2 or 3 at seq 0"),
+    "unsupported header": (_S4, _line(1, _put("format", value=5)),
+                           "probe line 1 is not the probe line of format 2 or 3 or 4 at seq 0"),
     "a format-2 header over format-3 lines": (_S4, _line(1, _put("format", value=2)), _P4 + "a convert line has the keys"),
     "a format-2 convert line in a format-3 run": (_S4, _line(4, _historical_convert), _P4 + "a convert line has the keys"),
     "a format-2 aggregate in a format-3 run": (_S4, _line(5, _historical_stages),

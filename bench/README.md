@@ -682,11 +682,15 @@ and object name `private_fixtures.lock` pins. It holds `f_rows.json` (F's 60 row
 60 run directories), `f-jobs/` (their 60 Job records, the image repository replaced), `forged/` (F's reads of the 111
 forged cases on H1: `submit.py read`'s lines and each run's `record.json` and `pod.log`, which `x4_record.check_forged`
 reads), `probe/first-run/` (T2's first probe run, cut; `test_probe_read.py`), `probe/schedule-v3/` (the real typed
-native S-row and GC captures, their commands and provenance) and `SOURCES.md` (the commands and sha256 of
-each copy). Objects, requires and declarations in the tests are read from it, or from `objects.json` in
-`BET2428_GT_E68F`, never written as literals. `test_private_fixtures.py::test_no_task_data_in_repo` rejects actual
-object names, answer libraries and qualified checked roots in tracked bench files. It does not reject generic
-fragments that also occur in the public checker API, such as the prefix of its `Checked_c` constructor.
+native S-row and GC captures, their commands and provenance), `probe/preforce-v4/` (the real format-4 census capture
+of the H1 build Job at DIAG: every file of `make -C bench/preforce_probe capture`, and a `SOURCES.md` that names the
+Job, its intent and attempt, the commit and the capture command, and lists each file as `<sha256>  <name>`, as
+`sha256sum` prints it; `test_preforce_read.py::test_preforce_fixture_inventory`) and `SOURCES.md` (the commands and
+sha256 of each copy). Each new store version keeps every older member's bytes. Objects, requires and declarations in
+the tests are read from it, or from `objects.json` in `BET2428_GT_E68F`, never written as literals.
+`test_private_fixtures.py::test_no_task_data_in_repo` rejects actual object names, answer libraries and qualified
+checked roots in tracked bench files. It does not reject generic fragments that also occur in the public checker API,
+such as the prefix of its `Checked_c` constructor.
 
 ```sh
 python3 bench/private_fixtures.py fetch      # BET2428_GT_E68F set: gcloud storage cp of the pinned object, sha256
@@ -743,7 +747,8 @@ store's `probe/preforce-v4/` and fails, naming each missing capture, until they 
 `read_probe(output_text, samples_text, record)` reads a record-bound probe run (plan.md v20, 5.4, T4 and k1).
 Its inputs are `output.txt`, the samples, and `record.json`, through `check_run.read_record`.
 Samples can be `samples.jsonl` or the `samples-<n>.jsonl` parts joined in order.
-The reader accepts historical probe wire format 2 and the schedule's wire format 3 (plan.md v27, `PROBE.md`).
+The reader accepts historical probe wire format 2, the schedule's wire format 3 (plan.md v27) and the census's wire
+format 4 (plan v31, G1 census; `PROBE.md`).
 `_fold` binds the format of the first probe header once. Every event must match that format's keys and values.
 Unsupported headers and mixed-format streams refuse with a line reason.
 `_num` accepts numeric values that a float can hold as finite values.
@@ -766,7 +771,8 @@ Refusal precedence remains:
 3. `_fold` binds the wire header's format, then checks each event's fields against it, the sequence numbers, and declaration/phase framing.
 
 `_fold` is record-free and shared with `read_native_capture(stderr_text)`.
-The standalone reader returns `format`, `declarations`, `phases`, `open_phases`, `gc_lines` and `lost_lines`.
+The standalone reader returns `format`, `declarations`, `phases`, `open_phases`, `gc_lines` and `lost_lines`, and for
+format 4 the top-level `preforce` census object.
 Declarations contain their conversions and last GC snapshot.
 It returns no run id, sample, grade verdict, run directory, output location, or censoring judgment.
 Native stdout and exits 0/124 remain separate capture facts.
@@ -808,7 +814,7 @@ Without one, `wall_s` stays null with basis `no usable timing observation`.
 Completed declarations retain their `decl-end` measurements.
 The record-bound read also gives the run's identity, sample, locations, slowest declaration and share, and stopping declaration.
 
-`profile_md(reads)` renders record-bound reads of both wire formats together.
+`profile_md(reads)` renders record-bound reads of all three wire formats together; a format-4 read gives format 2's cells.
 Each sample keeps its own row and titled section.
 The cells use each aggregate's validated stage keys and the format's fixed execution order, including tie order.
 Format 3 keeps short/full stages distinct and labels machine reasons and steps `(both machine passes)`.
@@ -816,6 +822,57 @@ An open conversion's format-3 sentence lists completed attempts and the active a
 Wire-2 profile cells retain their historical labels and measurements.
 A record-bound wire-3 read needs an actual candidate probe run with its own `record.json` in the private fixture store.
 No test makes one. The mixed-format cell tests read real standalone wire-3 declarations, with no candidate grade identity.
+
+### Format 4 and the census reading: `preforce_read.py`
+
+Wire format 4 is format 2 with the census (plan v31, G1 census; `PROBE.md`, "The pre-force census").
+`FORMATS` is `(2, 3, 4)`; format 4 keeps format 2's stages (`STAGES_BY_FORMAT[4]`), fields, seconds rule and meanings.
+Its header adds `preforce_schema` (exactly 1), `preforce_env_limit` (exactly 256) and `preforce_counter_max` (a
+positive whole number). The `decl-end`, `phase` end, `convert` and `gc` lines end with a `preforce` envelope of exactly
+`declaration`, `conversion`, `outside`, `conversion_index` and `pending`.
+The reader refuses, naming the line, an envelope or counter object of other keys and a count that is a bool, a
+fraction, negative or above the header's maximum.
+It also refuses a scope set or null against the event's table, a pending snapshot on a line other than `gc`, and a
+conversion number that is not set exactly while a conversion runs.
+A scope with no fault and no overflow must have its totals: `visits` the cell pairs' sum, and the classes' sum
+`susp/susp`. A scope with a fault or an overflow is read as it is; it is invalid evidence, never refused or repaired.
+One format-2 framing rule is relaxed for format 4 alone: a conversion of no declaration may come before the first
+declaration, since the census counts the time outside a declaration from the `checking` phase's start.
+Both readers return the top-level `preforce` object, exactly `schema`, `env_limit`, `counter_max` and `outside`.
+`outside` is the last line made while no declaration was open (`{"line", "envelope"}`), or null.
+Each declaration keeps under `preforce` its latest envelope that holds its counts (its end line, else its last
+`convert` or `gc` line) and its line under `preforce_line`. Each printed conversion, `last_gc` and phase keeps its
+line's envelope.
+An envelope is the parsed object of its line, kept where its line is kept, never copied; two lines never share one.
+A format-2 or format-3 read has none of these keys, so its bytes are unchanged.
+
+`preforce_read.py` reads the counts (its docstring is the contract):
+
+```sh
+python3 bench/preforce_read.py --input "$PRIVATE_RUN_INDEX" --baseline "$F_RUN_INDEX" --out "$NEW_EVIDENCE_DIR"
+```
+
+Each index is `{"format": 1, "f_rows": <null or {"path", "sha256"}>, "runs": [...]}`. It lists every run
+explicitly, a missing one with its cause, so the command never takes a denominator from a directory glob.
+A check run is `{"run_id", "sample", "dir", "files"}`: `files` maps `record.json`, `output.txt` and the samples to
+their sha256. F's plain run is `{"f_run", "dir", "files"}`, its row from `f_rows`.
+A file of another sha256 refuses the command.
+`summary` (V5 to V10) gives one entry per run. It counts only valid snapshots and lists every other scope as unknown
+with its cause. It lists the unknown classes and the abnormal cell pairs apart. A run's finding is `zero` only for a
+complete, valid census. `compare_control` (V1 to V4) compares declarations complete in both runs on their logical
+counters, lists coverage gaps with each run's captured prefix, and applies T2's 10% wall check and byte equality of the
+output without its probe lines for F's accepted rows. Wall, CPU and memory stay diagnostic overhead.
+
+| Rule | Test |
+| --- | --- |
+| Every case of P1–P12 replayed from its real capture through `read_native_capture` | `test_preforce_read.py::test_preforce_class_rows` |
+| Scopes, numbers, resets, nulls, pending `gc`, no copies; each malformed census field refused | `test_preforce_protocol_rows` |
+| Format-2 and format-3 results byte for byte the reader's before format 4; a format-4 read is format 2's plus the census | `test_preforce_legacy_reads`, and "Rebuilding profile inputs from local raw runs" |
+| Older store members unchanged; the format-4 capture listed with its command and hashes | `test_preforce_fixture_inventory` |
+| V1–V4, the run index and the command | `test_preforce_control_rows` |
+| V5–V10 | `test_preforce_summary_rows` |
+| Census counts change no row-17 decision; a format-4 native fold gives no evidence; diagnostic captures and Rocq errors keep their readers | `test_preforce_record_evidence` |
+| Format-4 probe runs admit declaration runs at the same build and object only | `test_check_run.py::test_sample_probe_admission` |
 
 ### Schedule fixture and contract tests
 
@@ -936,6 +993,7 @@ Source searches for `check_forged`, `check_record`, `outcome_inputs`, `_fake_out
 | Wire-2 versus wire-3 summary fields | `_stages`, `_stage_of`, `_whys`, `_steps_text` and `_in_progress` normalize summary access without inventing legacy attempts or budgets. `profile_md` uses those cells |
 | Native wire-3 evidence | `x4_record.row17_evidence` stays unchanged: identity checks reject record-free folds. `object_outcome` remains in grading-tools |
 | Real wire-3 declaration starts | `check_run.probe_declarations`, `CheckJob.probe_names` and `declaration_refusal` stay unchanged. They read declaration names and record identity, not conversion stages or probe versions |
+| Wire-4 census header and envelopes (plan v31, G1 census) | `probe_read` reads them (`FORMATS`, `STAGES_BY_FORMAT`, `EVENT_KEYS[4]`, `_parse_event`, `_fold`) and adds `preforce` to format-4 reads only; `preforce_read` reads the counts. `check_run.probe_declarations`, `CheckJob.probe_names`, `declaration_refusal`, `x4_record.row17_evidence`, `capture_diagnostics.is_diagnostic_capture` and `error_messages` stay unchanged: they read declaration names, record identity, stop evidence and Rocq lines, never census counts. `test_probe_read.py`'s two refusals of other headers now name formats 2, 3 and 4 |
 | Historical profile consumers outside this repo | regenerate the local `t4` and `t4d` reads and profile/cause tables from raw files below; do not load `reads.pkl` |
 | A JSON integer beyond the float range in a record's wall or CPU seconds, an x4 figure, a ledger count of hours or F's wall | Each module's own predicate refuses it: `check_run._number` (through `read_record`, so `earlier_state`, `CheckJob.probe_names` and `probe_read._record`), `x4_record._number` (`_exact`, so `l2_margin` and `packed_seconds`; `check_record`), `ledger._hours_value` (`record_shape`, so `check_record` and the prior records of `hand_record_doc`) and `render_job.expected_seconds` (D3). Ledger deadlines and sums go through `ledger._deadline_hours`, `_sum_hours` and `_record_hours` (`unseen_pod`, `pod_hours`, `job_record`, `hand_record_doc`, `check_record`, `budget_snapshot`); `describe` is unchanged and prints a total only when `budget_snapshot` made a decision on a finite total |
 

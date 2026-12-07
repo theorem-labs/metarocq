@@ -9,21 +9,54 @@ with the commit as its cause. An incomplete capture is never read as a build: an
 without its ``build.json``, an attempt whose upload failed before its reference, or raw files kept only under
 ``failed/<pod>/``. The build outputs are ``test_publication.files``' and the publisher's own; no capture bytes are
 made up beyond one deliberately partial raw file.
+
+The census's reading reads the real native captures of the private store's ``probe/preforce-v4/``
+(``bench/test_preforce_probe.py`` requires them), always through ``private_fixtures.root()``: no test pins a
+capture's bytes, times or pids, so a store version with the H1 build Job's capture passes the same tests.
+
+- ``test_preforce_class_rows``: the recorded class of every case of the plan's rows P1 to P12, read through
+  ``probe_read.read_native_capture``, with the fields it returns (format 4, the census object, no run identity).
+- ``test_preforce_protocol_rows``: every scope, number, reset and null of the envelopes, a ``gc`` line during the
+  observer's update, the envelopes kept without copying, and every malformed census field refused with its line and
+  cause (one line of a real capture changed in memory; the stored file is left unchanged).
+- ``test_preforce_legacy_reads``: the format-2 and format-3 reads of the store's real inputs are those of the reader
+  before format 4, and a record-bound format-4 read is format 2's read plus the census.
+- ``test_preforce_fixture_inventory``: the older members of the store keep their bytes, and the format-4 captures
+  are listed with their command and each file's sha256.
+- ``test_preforce_control_rows`` (V1 to V4) and ``test_preforce_summary_rows`` (V5 to V10): ``bench/preforce_read.py``
+  over run directories made in the test (records by ``check_run.record_doc``, through ``test_probe_read.record_bytes``;
+  outputs of a real format-4 capture's probe lines, of the same lines as format 2 prints them, and of F's real outputs
+  and rows from the store) and over the real native captures.
+- ``test_preforce_record_evidence``: census counts change no row-17 decision, a format-4 native fold gives no
+  evidence, and diagnostic captures and actual Rocq errors keep their readers.
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
+import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import capture_diagnostics as cd
+import check_run
 import host_ops
+import preforce_read as fr
+import private_fixtures
+import probe_read as pr
 import publication
 import render_job as rj
+import x4_record as xr
+from test_capture_diagnostics import FUEL_OUTPUT, FakeHost, _capture as _diagnostic_capture
+from test_preforce_probe import PROCESSES
+from test_private_fixtures import _task_hits, _task_words
+from test_probe_read import ProbeLines, _both, _drop, _line, _put, record_bytes, schedule_captures
 from test_publication import COMMIT, Store, files
+from test_x4_record import FORMS, OPERATION, _evidence
 
 OTHER = "2" * 40
 #: One raw file of the capture's folder in the attempt, deliberately partial (not a fabricated census output).
@@ -139,3 +172,1252 @@ def test_preforce_capture_resolution(tmp_path, bucket, store, suite, layout, cas
     assert prefix == (f"results/BET-2428/bench/build-outputs/{COMMIT}" + ("-test-suite" if suite else "")
                       + "-preforce-capture")
     CAPTURE_CASES[case](SimpleNamespace(tmp_path=tmp_path, bucket=bucket, store=store, suite=suite, layout=layout))
+
+
+# --- the census: real native captures ---------------------------------------------------------------------------------
+
+PREFORCE = "probe/preforce-v4/"
+#: The harness's declarations are ``Bet2428PreforceProbe.<case>`` (PROBE.md, "Native census rows").
+CASE = "Bet2428PreforceProbe."
+#: The plan's commit F, and a DIAG-like build commit for the run directories made here.
+F_COMMIT = "66799c56d6f73adcaef876c1328b96e2180c5837"
+DIAG = "4" * 40
+#: The SafeCheck control whose census holds free_same_id visits (PROBE.md, "Native census rows").
+POSITIVE = "control_positive.stderr"
+
+
+@functools.cache
+def _store() -> Path:
+    """The private fixture store: ``private_fixtures.root()``, which checks each of its files, once a session."""
+    return private_fixtures.root()
+
+
+def _path(name: str) -> Path:
+    return _store() / PREFORCE / name
+
+
+def _raw(name: str) -> str:
+    """A file of the store's format-4 captures, as text."""
+    return _path(name).read_text(encoding="utf-8")
+
+
+def _native(process: str) -> dict:
+    return pr.read_native_capture(_raw(f"{process}.stderr"))
+
+
+def _cases(read: dict) -> dict:
+    """A read's declarations by name, the harness's case name without its ``Bet2428PreforceProbe.``."""
+    return {d["name"].removeprefix(CASE): d for d in read["declarations"]}
+
+
+def _events(text: str) -> list[tuple[int, dict]]:
+    """A capture's probe lines and their numbers, by a plain scan, to find a line: the reader's result is what the
+    tests check."""
+    return [(number, json.loads(line[len(pr.PREFIX):])) for number, line in enumerate(text.split("\n"), 1)
+            if line.startswith(pr.PREFIX)]
+
+
+def _number(text: str, ev: str, **match) -> int:
+    """The number of the first probe line of event ``ev`` whose fields have the values ``match`` gives."""
+    return next(number for number, event in _events(text)
+                if event["ev"] == ev and all(event.get(key) == value for key, value in match.items()))
+
+
+def _cut(text: str, last: int) -> str:
+    """A capture's first ``last`` lines: what a run that stopped after them had written."""
+    return "\n".join(text.split("\n")[:last]) + "\n"
+
+
+def _seen(counts: dict) -> tuple:
+    """A counter object as (visits, the cell pairs with a visit, the classes with a visit, faults, overflow)."""
+    return (counts["visits"], {pair: n for pair, n in counts["cell_pairs"].items() if n},
+            {name: n for name, n in counts["classes"].items() if n}, counts["faults"], counts["overflow"])
+
+
+def _one(cls: str | None, pair: str = "susp/susp") -> tuple:
+    """One visit of the cell pair ``pair`` and, for two suspensions, of class ``cls``."""
+    return (1, {pair: 1}, {cls: 1} if cls else {}, 0, False)
+
+
+NOT_CALLED = (0, {}, {}, 0, False)
+FAULT = (1, {}, {}, 1, False)
+
+#: The plan's table (P1 to P12), case by case: the harness process that captures each row and, for each of its cases
+#: (PROBE.md, "Native census rows"), the counts the plan's recorded class gives its declaration. P2's ``susp`` cell
+#: is P5's suspension, so ``susp/susp`` is P5's ``free_same_id``; no other cell pair has a class. P11 compares slots
+#: that are inline, or no slot at all: the observer is not called. ``limits`` is Section 13's limit rule (plan v31,
+#: "Census implementation notes"): lengths 255/256 are invalid, 256/257 and 257/300 at the inspection limit, and a
+#: length error before position 256 stays invalid.
+CLASS_ROWS = {
+    "P1": ("P1", {"P1": NOT_CALLED}),
+    "P2": ("P2", {f"P2.{a}.{b}": _one("free_same_id" if a == b == "susp" else None, f"{a}/{b}")
+                  for a in pr.CELLS for b in pr.CELLS}),
+    "P3": ("P3", {case: _one("shape_mismatch") for case in ("P3.goff", "P3.nvals", "P3.goff-and-code")}),
+    "P4": ("P4", {case: _one("unknown_code") for case in ("P4.entry", "P4.path", "P4.environment-too")}),
+    "P5": ("P5", {"P5": _one("free_same_id")}),
+    "P6": ("P6", {f"P6.{case}": _one("free_same_id") for case in ("1", "8", "256", "shared", "goff")}),
+    "P7": ("P7", {f"P7.{case}": _one("unknown_environment")
+                  for case in ("address", "inline-left", "inline-right", "inline-both")}),
+    "P8": ("P8", {f"P8.{case}": _one("invalid_environment")
+                  for case in ("left-short", "right-short", "nvals-above", "nvals-below", "255-256")}),
+    "P9": ("P9", {"P9.255": _one("free_same_id"), "P9.256": _one("free_same_id"), "P9.257": _one("inspection_limit"),
+                  "P9.256-257": _one("inspection_limit"), "P9.257-300": _one("inspection_limit"),
+                  "P9.100-300": _one("invalid_environment"), "P9.300-nvals-10": _one("invalid_environment"),
+                  "P9.256-nvals-300": _one("invalid_environment")}),
+    "P10": ("P10", {f"P10.{case}": _one("unknown_code")
+                    for case in ("equal-structure", "different-structure", "ill-formed")}),
+    "P11": ("P11", {f"P11.{case}": NOT_CALLED for case in ("inline-inline", "address-inline", "inline-address", "direct")}),
+    "P12-fault": ("P12-fault", {"P12.fault": FAULT}),
+    "P12-critical": ("P12-critical", {"P12.critical": FAULT}),
+    "limits": (("P8", "P9"), {"P8.255-256": _one("invalid_environment"), "P9.256-257": _one("inspection_limit"),
+                              "P9.257-300": _one("inspection_limit"), "P9.100-300": _one("invalid_environment")}),
+}
+
+
+def _check_returned(read: dict, process: str) -> None:
+    """What ``read_native_capture`` returns for a format-4 capture: format 2's fold, ``format`` and the top-level
+    census object with the header's values, and no run identity, verdict or censoring."""
+    assert set(read) == {"format", "declarations", "phases", "open_phases", "gc_lines", "lost_lines", "preforce"}
+    header = _events(_raw(f"{process}.stderr"))[0][1]
+    census = read["preforce"]
+    assert (read["format"], set(census)) == (4, {"schema", "env_limit", "counter_max", "outside"})
+    assert (census["schema"], census["env_limit"], census["counter_max"]) == (1, 256, header["preforce_counter_max"])
+    assert census["counter_max"] > 0 and (read["lost_lines"], read["open_phases"]) == (0, [])
+    assert census["outside"]["line"] == read["phases"][-1]["end_line"]
+    assert census["outside"]["envelope"] is read["phases"][-1]["preforce"]
+    for d in read["declarations"]:
+        assert d["preforce_line"] == d["end_line"] and "censored" not in d and "ended_by" not in d
+
+
+def _summary(*runs: tuple[str, str | None]) -> list[dict]:
+    """``preforce_read.summary`` of native captures, each given by its name and its text (None: absent)."""
+    entries = []
+    for name, text in runs:
+        try:
+            entries.append(fr.Run({"capture": name}, pr.read_native_capture(text), None, None, text))
+        except pr.Refused as refusal:
+            entries.append(fr.Run({"capture": name}, None, None, f"refused: {refusal}", text))
+    return fr.summary(entries)["runs"]
+
+
+def _class_row(row: str) -> None:
+    processes, expected = CLASS_ROWS[row]
+    got, raw = {}, []
+    for process in (processes,) if isinstance(processes, str) else processes:
+        read = _native(process)
+        _check_returned(read, process)
+        lines = _raw(f"{process}.stderr").split("\n")
+        cases = _cases(read)
+        if isinstance(processes, str):
+            assert set(cases) == set(expected)
+        for case, d in cases.items():
+            if case in expected:
+                got[case] = _seen(d["preforce"]["declaration"])
+                if got[case] != expected[case]:
+                    raw.append(lines[d["end_line"] - 1])
+        stdout = _raw(f"{process}.stdout")
+        assert (stdout, _raw(f"{process}.off.stderr")) == (_raw(f"{process}.off.stdout"), "")
+    assert got == expected, "the captured decl-end lines that differ from the plan's class:\n" + "\n".join(raw)
+
+
+def _p1_p11(row: str) -> None:
+    """P1 and P11 are negative controls of the observation scope: F's own path runs and answers, unchanged."""
+    _class_row(row)
+    process = CLASS_ROWS[row][0]
+    assert _raw(f"{process}.stdout") == "".join(f"{case} CbnYes\n" for case in CLASS_ROWS[row][1])
+
+
+def _p12_fault(row: str) -> None:
+    """A noncritical fault is counted and the observer returns; a critical one is counted and comes out of it. Either
+    way the scope is invalid: the census is unknown, never a zero finding."""
+    _class_row(row)
+    process = CLASS_ROWS[row][0]
+    said = {"P12-fault": "the observer returned", "P12-critical": "it came out of the observer"}[process]
+    assert said in _raw(f"{process}.stdout")
+    (entry,) = _summary((process, _raw(f"{process}.stderr")))
+    (unknown,) = entry["unknown"]
+    assert unknown["cause"] == "observer fault: 1 of its 1 visits" and unknown["counts"]["faults"] == 1
+    assert entry["finding"]["kind"] == "unknown"
+
+
+def _p12_overflow(row: str) -> None:
+    """The support module presets the counts to max-2, max-1 and max: one visit more reaches max-1 and max, and the
+    third attempt sets overflow, its counts kept at max. The overflowed scope is listed as invalid, never zero."""
+    read = _native("P12-overflow")
+    _check_returned(read, "P12-overflow")
+    top = read["preforce"]["counter_max"]
+    cases = _cases(read)
+    assert {case: _seen(d["preforce"]["declaration"]) for case, d in cases.items()} == {
+        case: (count, {"susp/susp": count}, {"free_same_id": count}, 0, case == "P12.max+1")
+        for case, count in (("P12.max-1", top - 1), ("P12.max", top), ("P12.max+1", top))}
+    (entry,) = _summary(("P12-overflow", _raw("P12-overflow.stderr")))
+    assert [(u["name"], u["cause"]) for u in entry["unknown"]] == [(CASE + "P12.max+1", "counter overflow")]
+    assert entry["finding"]["kind"] == "positive" and entry["finding"]["complete"] is False
+
+
+def _p12_pending(row: str) -> None:
+    """A gc line made during the observer's update (31 s after the phase start, ``Gc.full_major`` at the observer's
+    first allocation): pending, its scopes null, so unknown; the declaration's end line then holds the visit. A run
+    that stopped after that gc line has unknown counts, never zero."""
+    text = _raw("P12-pending.stderr")
+    read = pr.read_native_capture(text)
+    _check_returned(read, "P12-pending")
+    (d,) = read["declarations"]
+    assert d["last_gc"]["preforce"] == {"declaration": None, "conversion": None, "outside": None,
+                                        "conversion_index": None, "pending": True}
+    assert _seen(d["preforce"]["declaration"]) == _one("free_same_id")
+    (entry,) = _summary(("P12-pending", _cut(text, d["last_gc"]["line"])))
+    (unknown,) = [u for u in entry["unknown"] if u["scope"] == "declaration"]
+    assert (unknown["cause"], unknown["counts"]) == ("pending snapshot: the observer's update was running", None)
+    assert entry["finding"]["kind"] == "unknown" and entry["observed"] is None
+
+
+def _p12_unreadable(row: str) -> None:
+    """An absent, empty or unreadable capture: the census is unknown with its cause, never a zero finding."""
+    text = _raw("P5.stderr")
+    broken = text.split("\n")
+    broken[0] = broken[0][: len(broken[0]) // 2]
+    entries = _summary(("absent", None), ("empty", ""), ("a cut header", "\n".join(broken)))
+    assert [e["finding"] for e in entries] == [
+        {"kind": "unknown", "causes": ["refused: the output is not text"]},
+        {"kind": "unknown", "causes": ["refused: not a probe run"]},
+        {"kind": "unknown", "causes": [entries[2]["finding"]["causes"][0]]}]
+    assert entries[2]["finding"]["causes"][0].startswith("refused: probe line 1 does not parse: not JSON")
+    assert all(e["observed"] is None for e in entries)
+
+
+CLASS_CHECKS = {**{row: _class_row for row in CLASS_ROWS}, "P1": _p1_p11, "P11": _p1_p11, "P12-fault": _p12_fault,
+                "P12-critical": _p12_fault, "P12-overflow": _p12_overflow, "P12-pending": _p12_pending,
+                "P12-unreadable": _p12_unreadable}
+
+
+@pytest.mark.parametrize("row", list(CLASS_CHECKS))
+def test_preforce_class_rows(row):
+    """plan v31, ``test_preforce_class_rows``: each row of the plan's table P1 to P12 replayed from its real native
+    capture through ``read_native_capture``: each case's recorded class (cell pair, class, faults, overflow), the
+    fields the reader returns, and the run with the probe off printing the same stdout and nothing on stderr. The
+    P12 rows add the counter limit (max-1, max, max+1), the noncritical and the critical fault, the pending snapshot,
+    and absent or unreadable captures, each read by ``preforce_read.summary`` as unknown, never a zero finding."""
+    CLASS_CHECKS[row](row)
+
+
+def _stderrs() -> list[Path]:
+    """Every probe-on standard error of the store's format-4 captures: the P rows, the protocol rows and the two
+    SafeCheck controls."""
+    return sorted(path for path in (_store() / PREFORCE).glob("*.stderr")
+                  if not path.name.endswith(".off.stderr"))
+
+
+def _proto_header():
+    """Each capture's census header: schema 1, environment limit 256, and the counter maximum it prints."""
+    assert len(_stderrs()) == sum(map(len, PROCESSES.values())) + 4
+    for path in _stderrs():
+        _check_returned(pr.read_native_capture(path.read_text(encoding="utf-8")), path.name[: -len(".stderr")])
+
+
+def _proto_declaration_end():
+    """A ``decl-end`` envelope holds the declaration's counts alone, and the declaration keeps it."""
+    for path in _stderrs():
+        for d in pr.read_native_capture(path.read_text(encoding="utf-8"))["declarations"]:
+            envelope = d["preforce"]
+            assert envelope["declaration"] is not None and d["preforce_line"] == d["end_line"]
+            assert (envelope["conversion"], envelope["outside"], envelope["conversion_index"], envelope["pending"]) == (
+                None, None, None, False)
+
+
+def _proto_phase_end():
+    """A ``phase`` end envelope holds the outside counts alone, for every phase."""
+    for path in _stderrs():
+        for phase in pr.read_native_capture(path.read_text(encoding="utf-8"))["phases"]:
+            envelope = phase["preforce"]
+            assert envelope["outside"] is not None
+            assert (envelope["declaration"], envelope["conversion"], envelope["conversion_index"], envelope["pending"]) == (
+                None, None, None, False)
+
+
+def _proto_outside_conversion():
+    """A conversion outside any declaration, before the first one: its counts, the outside counts that include them,
+    no declaration counts, and number 1 of the outside conversions."""
+    text = _raw("PROTO-scopes.stderr")
+    number = _number(text, "convert", decl=None)
+    read = pr.read_native_capture(_cut(text, number))
+    snapshot = read["preforce"]["outside"]
+    envelope = snapshot["envelope"]
+    assert (snapshot["line"], read["declarations"]) == (number, [])
+    assert (envelope["declaration"], envelope["conversion_index"], envelope["pending"]) == (None, 1, False)
+    assert 0 < envelope["conversion"]["visits"] <= envelope["outside"]["visits"]
+
+
+def _proto_numbers():
+    """Conversions are numbered from 1 in each declaration, the conversions outside a declaration apart."""
+    text = _raw("PROTO-scopes.stderr")
+    cases = _cases(pr.read_native_capture(text))
+    assert [[c["preforce"]["conversion_index"] for c in cases[case]["conversions"]] for case in ("PROTO.D1", "PROTO.D2")] == [
+        [1, 2], [1]]
+    outside = [number for number, event in _events(text) if event["ev"] == "convert" and event["decl"] is None]
+    assert [pr.read_native_capture(_cut(text, number))["preforce"]["outside"]["envelope"]["conversion_index"]
+            for number in outside] == [1, 2]
+
+
+def _proto_resets():
+    """The conversion counts restart at each conversion, the declaration counts at each declaration, and the outside
+    counts at each ``checking`` phase: the second phase's end holds its one visit only (a shape mismatch)."""
+    read = _native("PROTO-scopes")
+    cases = _cases(read)
+    first, second = (c["preforce"] for c in cases["PROTO.D1"]["conversions"])
+    assert first["declaration"] == first["conversion"]
+    assert second["declaration"]["visits"] == first["conversion"]["visits"] + second["conversion"]["visits"]
+    assert second["conversion"]["visits"] < second["declaration"]["visits"]
+    (only,) = cases["PROTO.D2"]["conversions"]
+    assert cases["PROTO.D2"]["preforce"]["declaration"] == only["preforce"]["declaration"] == only["preforce"]["conversion"]
+    phases = [phase for phase in read["phases"] if phase["phase"] == "checking"]
+    assert len(phases) == 2 and phases[0]["preforce"]["outside"]["visits"] > 0
+    assert _seen(phases[1]["preforce"]["outside"]) == _one("shape_mismatch")
+
+
+def _proto_phase_end_keeps_outside():
+    """The outside counts are not reset at a phase end: the glue's end shows the ``checking`` phase's, and the phases
+    before it show none."""
+    ends = {phase["phase"]: phase["preforce"]["outside"] for phase in _native("control_positive")["phases"]}
+    assert ends["glue-checking"] == ends["checking"]
+    assert ends["quoting"]["visits"] == ends["translation"]["visits"] == 0
+
+
+def _proto_unprinted():
+    """A declaration's counts include the conversions that print no ``convert`` line (each under 1 s)."""
+    d = next(d for d in _native("control_positive")["declarations"] if d["name"].endswith(".bet2428_positive"))
+    assert d["conversions"] == [] and d["conv"]["n"] > 0 and d["preforce"]["declaration"]["visits"] > 0
+
+
+def _proto_gc_outside():
+    """A ``gc`` line outside a declaration: the outside counts alone, no conversion number."""
+    text = _raw("PROTO-gc.stderr")
+    number = _number(text, "gc", decl=None)
+    snapshot = pr.read_native_capture(_cut(text, number))["preforce"]["outside"]
+    envelope = snapshot["envelope"]
+    assert snapshot["line"] == number and envelope["outside"]["visits"] > 0
+    assert (envelope["declaration"], envelope["conversion"], envelope["conversion_index"], envelope["pending"]) == (
+        None, None, None, False)
+
+
+def _proto_gc_conversion():
+    """A ``gc`` line in a running conversion (the oracle runs ``Gc.full_major``): the declaration's and the
+    conversion's counts through it, and the conversion's number, which its ``convert`` line then prints."""
+    (d,) = _native("PROTO-gc")["declarations"]
+    gc, (conversion,) = d["last_gc"], d["conversions"]
+    envelope = gc["preforce"]
+    assert (gc["conv_stage"], envelope["outside"], envelope["pending"]) == ("oracle", None, False)
+    assert envelope["conversion_index"] == conversion["preforce"]["conversion_index"] == 1
+    assert envelope["conversion"] == conversion["preforce"]["conversion"]
+    assert envelope["declaration"] is not None and gc["line"] < conversion["line"]
+
+
+def _proto_pending():
+    """A ``gc`` line during the observer's update: pending, its three scopes null, no conversion number."""
+    (d,) = _native("P12-pending")["declarations"]
+    assert d["last_gc"]["preforce"] == {"declaration": None, "conversion": None, "outside": None,
+                                        "conversion_index": None, "pending": True}
+    assert d["preforce"]["pending"] is False and d["preforce_line"] == d["end_line"]
+
+
+def _proto_no_copy():
+    """The reader keeps each parsed envelope where its line is kept, in one result; two snapshots, or two reads, are
+    never one object."""
+    text = _raw("PROTO-gc.stderr")
+    number = _number(text, "gc", conv_stage="oracle")
+    (d,) = pr.read_native_capture(_cut(text, number))["declarations"]
+    assert d["preforce"] is d["last_gc"]["preforce"] and d["preforce_line"] == d["last_gc"]["line"] == number
+    whole = pr.read_native_capture(text)
+    (d,) = whole["declarations"]
+    assert whole["preforce"]["outside"]["envelope"] is whole["phases"][-1]["preforce"]
+    assert d["last_gc"]["preforce"]["conversion"] is not d["conversions"][0]["preforce"]["conversion"]
+    again = pr.read_native_capture(text)
+    assert again == whole and again["phases"][-1]["preforce"] is not whole["phases"][-1]["preforce"]
+
+
+def _copy_scope(source: str, target: str):
+    def change(doc):
+        doc["preforce"][target] = json.loads(json.dumps(doc["preforce"][source]))
+    return change
+
+
+def _above_max(*path):
+    """An edit that sets a count of a decl-end line one above the capture's counter maximum."""
+    def edit(lines):
+        top = json.loads(lines[0][len(pr.PREFIX):])["preforce_counter_max"]
+        number = next(n for n, event in _events("\n".join(lines)) if event["ev"] == "decl-end")
+        _line(number, _put(*path, value=top + 1))(lines)
+    return edit
+
+
+_HEADER, _END, _CONVERT = ("P5", "probe", {}), ("P5", "decl-end", {}), ("PROTO-gc", "convert", {})
+_GC = ("PROTO-gc", "gc", {"conv_stage": "oracle"})
+_DONE_DONE = ("P2", "decl-end", {"name": CASE + "P2.done.done"})
+_COUNTS = ("preforce", "declaration")
+_NO_CENSUS_HEADER = (_drop("preforce_schema"), _drop("preforce_env_limit"), _drop("preforce_counter_max"))
+#: Each malformed census field: the capture and line it is made in, the change (or an edit of the whole text), the
+#: line refused when it is not that one, and the reason (a function of the counter maximum when it names it).
+MALFORMED = {
+    "a census header of another schema": (_HEADER, _put("preforce_schema", value=2), None,
+                                          "preforce_schema is 2, not 1, the census this reader reads"),
+    "a census header of another environment limit": (_HEADER, _put("preforce_env_limit", value=255), None,
+                                                     "preforce_env_limit is 255, not 256, the census this reader reads"),
+    "a schema that is a bool": (_HEADER, _put("preforce_schema", value=True), None, "preforce_schema is True, not 1"),
+    "a header without its counter maximum": (_HEADER, _drop("preforce_counter_max"), None, "a probe line has the keys"),
+    "a counter maximum of 0": (_HEADER, _put("preforce_counter_max", value=0), None,
+                               "preforce_counter_max is 0, not a positive whole number"),
+    "a format-2 header over format-4 lines": (_HEADER, _both(_put("format", value=2), *_NO_CENSUS_HEADER), _END,
+                                              "a decl-end line has the keys"),
+    "a format-3 header over format-4 lines": (_HEADER, _both(_put("format", value=3), *_NO_CENSUS_HEADER), _END,
+                                              "a decl-end line has the keys"),
+    "a line without its envelope": (_END, _drop("preforce"), None, "a decl-end line has the keys"),
+    "an envelope with another key": (_END, _put("preforce", "scope", value=None), None, "preforce has the keys"),
+    "a counter object without its faults": (_END, _drop(*_COUNTS, "faults"), None, "preforce.declaration has the keys"),
+    "24 cell pairs": (_END, _drop(*_COUNTS, "cell_pairs", "missing/missing"), None,
+                      "preforce.declaration.cell_pairs has the keys"),
+    "an unknown class": (_END, _put(*_COUNTS, "classes", "shared", value=0), None,
+                         "preforce.declaration.classes has the keys"),
+    "a negative count": (_END, _put(*_COUNTS, "faults", value=-1), None,
+                         "preforce.declaration.faults is -1, not a whole number"),
+    "a count that is a bool": (_END, _put(*_COUNTS, "classes", "free_same_id", value=True), None,
+                               "preforce.declaration.classes.free_same_id is True, not a whole number"),
+    "a fractional count": (_END, _put(*_COUNTS, "visits", value=0.5), None,
+                           "preforce.declaration.visits is 0.5, not a whole number"),
+    "a count written as a float": (_END, _put(*_COUNTS, "visits", value=1.0), None,
+                                   "preforce.declaration.visits is 1.0, not a whole number"),
+    "a count as text": (_END, _put(*_COUNTS, "visits", value="1"), None,
+                        "preforce.declaration.visits is '1', not a whole number"),
+    "a count above the counter maximum": (("P5", None, {}), _above_max(*_COUNTS, "cell_pairs", "done/done"), _END,
+                                          lambda top: f"preforce.declaration.cell_pairs.done/done is {top + 1}, above "
+                                                      f"preforce_counter_max {top}"),
+    "a count beyond the float range": (_END, _put(*_COUNTS, "faults", value=10 ** 400), None,
+                                       "preforce.declaration.faults is 1000"),
+    "an overflow that is not a bool": (_END, _put(*_COUNTS, "overflow", value=0), None,
+                                       "preforce.declaration.overflow is 0, not a bool"),
+    "a pending flag that is not a bool": (_END, _put("preforce", "pending", value=0), None,
+                                          "preforce.pending is 0, not a bool"),
+    "a pending snapshot on a declaration's end line": (
+        _END, _put("preforce", "pending", value=True), None,
+        "preforce.pending is true on a decl-end line: only a gc line is made during the observer's update"),
+    "a declaration's end line without its counts": (_END, _put(*_COUNTS, value=None), None,
+                                                    "preforce.declaration is null, not the declaration counts of this "
+                                                    "decl-end line"),
+    "outside counts on a declaration's end line": (_END, _copy_scope("declaration", "outside"), None,
+                                                   "preforce.outside is set on a decl-end line where it does not apply"),
+    "a conversion number on a declaration's end line": (_END, _put("preforce", "conversion_index", value=1), None,
+                                                        "preforce.conversion_index is 1: it is set exactly while a "
+                                                        "conversion runs"),
+    "a conversion line without its number": (_CONVERT, _put("preforce", "conversion_index", value=None), None,
+                                             "preforce.conversion_index is None: it is set exactly while a conversion "
+                                             "runs"),
+    "a conversion number of 0": (_CONVERT, _put("preforce", "conversion_index", value=0), None,
+                                 "preforce.conversion_index is 0, not a whole number from 1"),
+    "a conversion number that is a bool": (_CONVERT, _put("preforce", "conversion_index", value=True), None,
+                                           "preforce.conversion_index is True, not a whole number from 1"),
+    "a conversion line without its counts": (_CONVERT, _put("preforce", "conversion", value=None), None,
+                                             "preforce.conversion is null, not the conversion counts of this convert "
+                                             "line"),
+    "a pending gc line with counts": (_GC, _put("preforce", "pending", value=True), None,
+                                      "preforce.declaration is set on a gc line whose observer update is pending"),
+    "a gc line in a conversion without its counts": (_GC, _put("preforce", "conversion", value=None), None,
+                                                     "preforce.conversion is null, not the conversion counts of this gc "
+                                                     "line"),
+    "visits that are not the sum of the cell pairs": (_END, _put(*_COUNTS, "visits", value=2), None,
+                                                      "preforce.declaration.visits is 2, not the sum 1 of its cell "
+                                                      "pairs, with no fault or overflow"),
+    "classes that do not sum to susp/susp": (_END, _put(*_COUNTS, "classes", "free_same_id", value=0), None,
+                                             "preforce.declaration.classes sum to 0, not its susp/susp 1, with no "
+                                             "fault or overflow"),
+    "a class given to another cell pair": (_DONE_DONE, _put(*_COUNTS, "classes", "free_same_id", value=1), None,
+                                           "preforce.declaration.classes sum to 1, not its susp/susp 0, with no "
+                                           "fault or overflow"),
+}
+
+
+def _malformed(case: str) -> None:
+    """One malformed census field, made in one line of a real capture in memory: the read refuses it, naming the line
+    and the cause, never a zero count. The unchanged capture reads, and its stored bytes stay unchanged."""
+    (process, ev, match), change, at, reason = MALFORMED[case]
+    path = _path(f"{process}.stderr")
+    original = path.read_bytes()
+    text = original.decode("utf-8")
+    pr.read_native_capture(text)
+    lines = text.split("\n")
+    (change if ev is None else _line(_number(text, ev, **match), change))(lines)
+    refused = _number(text, ev, **match) if at is None else _number(text, at[1], **at[2])
+    top = json.loads(lines[0][len(pr.PREFIX):]).get("preforce_counter_max")
+    expected = reason(top) if callable(reason) else reason
+    with pytest.raises(pr.Refused, match="^" + re.escape(f"probe line {refused} does not parse: {expected}")):
+        pr.read_native_capture("\n".join(lines))
+    assert path.read_bytes() == original
+
+
+PROTOCOL_ROWS = {
+    "the census header of every capture": _proto_header,
+    "a declaration's end line: its counts alone": _proto_declaration_end,
+    "a phase's end line: the outside counts alone": _proto_phase_end,
+    "a conversion outside a declaration, before the first": _proto_outside_conversion,
+    "conversion numbers: from 1 in each declaration, outside ones apart": _proto_numbers,
+    "resets: at a conversion's, a declaration's and a checking phase's start": _proto_resets,
+    "no reset at a phase's end": _proto_phase_end_keeps_outside,
+    "a declaration counts its unprinted conversions": _proto_unprinted,
+    "a gc line outside a declaration": _proto_gc_outside,
+    "a gc line in a running conversion": _proto_gc_conversion,
+    "a gc line during the observer's update": _proto_pending,
+    "envelopes kept without copying": _proto_no_copy,
+    **{f"malformed: {case}": (lambda case=case: _malformed(case)) for case in MALFORMED},
+}
+
+
+@pytest.mark.parametrize("row", list(PROTOCOL_ROWS))
+def test_preforce_protocol_rows(row):
+    """plan v31, ``test_preforce_protocol_rows``: every scope, number, reset and null of format 4's envelopes, through
+    the actual events of the real captures (``PROTO-scopes``, ``PROTO-gc``, ``P12-pending`` and the controls), as
+    ``read_native_capture`` keeps them; a capture cut after a line is what a run stopped there had written. Every
+    malformed census field (wrong keys, a bool, a fraction, a negative or oversized count, a scope against the
+    event's table, a pending snapshot where none can be, totals that do not hold) is refused with its line."""
+    PROTOCOL_ROWS[row]()
+
+
+# --- the historical formats and the store -----------------------------------------------------------------------------
+
+#: The historical reads of the store's real format-2 and format-3 inputs by the reader of DIAG
+#: (``fa22a71c679916c8098b535bbdb3e8fbd7486b8f``), which read formats 2 and 3 only: the sha256 of each read's JSON
+#: (sorted keys) and of the first run's ``profile.md``. A reader that also reads format 4 gives the same bytes.
+LEGACY = {
+    "first-run read": "51340d9ec0ba9aad5c13e13e2db08959d871840183b406560cafe49fbfe5496d",
+    "first-run profile": "5fe8dffdcdcd4d1d059463d7dd8bc8f0f0946ab86e4b00996818095db528911f",
+    "schedule-v3 folds": "7082bb7eb110e1f2a36950afddafb2c7e4f1919416a4333294986b5479c22cfb",
+}
+
+
+def _sha(data: bytes | str) -> str:
+    return hashlib.sha256(data.encode("utf-8") if isinstance(data, str) else data).hexdigest()
+
+
+def _first_run() -> tuple[str, dict]:
+    """T2's first real probe run (format 2) and its read."""
+    folder = _store() / pr.REAL_FIXTURE
+    text = (folder / "output.txt").read_text(encoding="utf-8")
+    return text, pr.read_probe(text, (folder / "samples.jsonl").read_text(encoding="utf-8"),
+                               (folder / "record.json").read_bytes())
+
+
+def _no_census(read: dict) -> None:
+    """A read of format 2 or 3 has no census field anywhere: its shape is the historical one."""
+    assert "preforce" not in read and all("preforce" not in phase for phase in read["phases"])
+    for d in read["declarations"]:
+        assert not {"preforce", "preforce_line"} & set(d)
+        assert all("preforce" not in c for c in d["conversions"]) and "preforce" not in (d["last_gc"] or {})
+
+
+def _format2(text: str) -> str:
+    """A format-4 capture's probe lines as format 2 prints them (format 4 is format 2 with the census): the header of
+    format 2 without its census fields, each line without its envelope, every other byte unchanged."""
+    out = []
+    for line in text.split("\n"):
+        if line.startswith(pr.PREFIX + '{"ev":"probe",'):
+            line = re.sub(r',"preforce_schema":[0-9]+,"preforce_env_limit":[0-9]+,"preforce_counter_max":[0-9]+}$', "}",
+                          line.replace('"format":4,', '"format":2,', 1))
+        elif line.startswith(pr.PREFIX) and ',"preforce":{' in line:
+            line = line[: line.index(',"preforce":{')] + "}"
+        out.append(line)
+    return "\n".join(out)
+
+
+def _without_census(read: dict) -> dict:
+    """A format-4 read without its census fields."""
+    def drop(doc, *keys):
+        return None if doc is None else {key: value for key, value in doc.items() if key not in keys}
+    return {**drop(read, "preforce"), "phases": [drop(phase, "preforce") for phase in read["phases"]],
+            "declarations": [{**drop(d, "preforce", "preforce_line"), "last_gc": drop(d["last_gc"], "preforce"),
+                              "conversions": [drop(c, "preforce") for c in d["conversions"]]}
+                             for d in read["declarations"]]}
+
+
+def _legacy_format_2():
+    """T2's first real run, of format 2: its read and its ``profile.md`` are the historical bytes."""
+    _text, read = _first_run()
+    assert (_sha(json.dumps(read, sort_keys=True)), _sha(pr.profile_md([read]))) == (
+        LEGACY["first-run read"], LEGACY["first-run profile"])
+    _no_census(read)
+
+
+def _legacy_format_3():
+    """The real format-3 captures: their native folds are the historical bytes, of the historical keys."""
+    folder = schedule_captures()
+    names = sorted(str(path.relative_to(folder)) for path in folder.glob("*/*.stderr")
+                   if not path.name.endswith(".off.stderr"))
+    reads = {name: pr.read_native_capture((folder / name).read_text(encoding="utf-8")) for name in names}
+    assert (len(reads), _sha(json.dumps(reads, sort_keys=True))) == (54, LEGACY["schedule-v3 folds"])
+    for read in reads.values():
+        assert set(read) == {"format", "declarations", "phases", "open_phases", "gc_lines", "lost_lines"}
+        assert read["format"] == 3
+        _no_census(read)
+
+
+def _legacy_formats():
+    """The formats read are 2, 3 and 4; format 4's stages are format 2's; a header of another format is refused."""
+    assert (pr.FORMATS, pr.STAGES_BY_FORMAT[4]) == ((2, 3, 4), pr.STAGES_BY_FORMAT[2])
+    for fmt in (1, 5):
+        lines = _raw("P5.stderr").split("\n")
+        _line(1, _put("format", value=fmt))(lines)
+        with pytest.raises(pr.Refused, match="^probe line 1 is not the probe line of format 2 or 3 or 4 at seq 0$"):
+            pr.read_native_capture("\n".join(lines))
+
+
+def _legacy_census_header_over_format_2():
+    """A format-4 header over format-2 lines: the first line that format 4 gives an envelope is refused."""
+    text, _read = _first_run()
+    header = _number(text, "probe")
+    lines = text.split("\n")
+    _line(header, _both(_put("format", value=4), _put("preforce_schema", value=1), _put("preforce_env_limit", value=256),
+                        _put("preforce_counter_max", value=2 ** 62 - 1)))(lines)
+    number, event = next((n, e) for n, e in _events(text) if e["ev"] in ("decl-end", "convert", "gc")
+                         or (e["ev"], e.get("edge")) == ("phase", "end"))
+    folder = _store() / pr.REAL_FIXTURE
+    with pytest.raises(pr.Refused, match="^" + re.escape(f"probe line {number} does not parse: a {event['ev']} line has "
+                                                         "the keys")):
+        pr.read_probe("\n".join(lines), "", (folder / "record.json").read_bytes())
+
+
+def _legacy_record_bound():
+    """A record-bound format-4 read is format 2's read of the same lines without the census, plus the census object
+    and envelopes; its ``profile.md`` is format 2's; ``read_or_refusal`` gives the read or its refusal."""
+    stdout = _raw("control_positive.stdout")
+    four, two = _raw(POSITIVE) + stdout, _format2(_raw(POSITIVE)) + stdout
+    record = record_bytes(time_cap=False, exit_status=0, wall=5.0)
+    read4, read2 = pr.read_probe(four, "", record), pr.read_probe(two, "", record)
+    assert set(read4) == set(read2) | {"preforce"}
+    assert _without_census(read4) == {**read2, "output_sha256": read4["output_sha256"]}
+    assert pr.profile_md([read4]) == pr.profile_md([read2])
+    assert pr.read_or_refusal(four, "", record) == read4
+    lines = four.split("\n")
+    number = _number(four, "decl-end")
+    _line(number, _put("preforce", "pending", value=True))(lines)
+    assert pr.read_or_refusal("\n".join(lines), "", record) == {
+        "refused": f"probe line {number} does not parse: preforce.pending is true on a decl-end line: only a gc line "
+                   "is made during the observer's update"}
+
+
+LEGACY_ROWS = {
+    "format 2: T2's first run reads and renders as before": _legacy_format_2,
+    "format 3: the schedule captures fold as before": _legacy_format_3,
+    "the formats read, and headers of others refused": _legacy_formats,
+    "a format-4 header over format-2 lines": _legacy_census_header_over_format_2,
+    "a record-bound format-4 read: format 2's read and the census": _legacy_record_bound,
+}
+
+
+@pytest.mark.parametrize("row", list(LEGACY_ROWS))
+def test_preforce_legacy_reads(row):
+    """plan v31, ``test_preforce_legacy_reads``: ``probe_read`` reads formats 2, 3 and 4 without changing the old
+    meanings. The historical results of the store's real format-2 and format-3 inputs are byte for byte those of the
+    reader before format 4 (``LEGACY``; the t4/t4d profile inputs are compared outside the tests, bench/README.md,
+    "Rebuilding profile inputs from local raw runs"), no census field enters them, and a record-bound format-4 read is
+    format 2's read plus the census."""
+    LEGACY_ROWS[row]()
+
+
+#: The store's members before the format-4 captures (store d60ad15c0dd235b8ecf5c7c4cec9c830e732b49e1732fd2f8a7a3fc08c9efa64):
+#: each member's or folder's listing digest (the sha256 of its ``<sha256>  <path>`` lines in path order) and its file
+#: count. Appending the captures changes none of them.
+HISTORICAL_MEMBERS = {
+    "SOURCES.md": ("9fbc49693d0b29b21ed9404ec533e2dccd6ece127d0085546c9989ba12d59e64", 1),
+    "f_rows.json": ("e298a84c10354f3596e2d0eb06736134a0f82bd5be54a700bc613785b5e8af8e", 1),
+    "f-runs": ("37ce0a01e4c1e573eb1c3c245a303170b3d9567a309b610215f1c287f69c0dd0", 300),
+    "f-jobs": ("effdbbd6e5a680a0aedb4685f6d2114df914a92fbea209106bb65f0c567c1e64", 60),
+    "forged": ("fc5665cbeaa7c00880f3cb28709e9f4448ead30cac515e417b64663b098de9a6", 223),
+    "probe/first-run": ("47fd5f73a905e8bba4efc02c1330f2a9ffa262acf151b7ffd8e69823ec025611", 4),
+    "probe/schedule-v3": ("37aa119980b14fe386ed2a06e776cc3579f9344995e5ac626056bfc2baf3faf5", 296),
+}
+#: The processes of one capture run besides the P rows' (``test_preforce_probe.PROCESSES``), and its six files each.
+OTHER_PROCESSES = ("PROTO-scopes", "PROTO-gc", "control_positive", "control_blind")
+PARTS = (".stdout", ".stderr", ".exit", ".off.stdout", ".off.stderr", ".off.exit")
+
+
+def _listing(member: str) -> tuple[str, int]:
+    base = _store() / member
+    paths = [base] if base.is_file() else sorted(path for path in base.rglob("*") if path.is_file())
+    return _sha("".join(f"{_sha(path.read_bytes())}  {path.relative_to(_store())}\n" for path in paths)), len(paths)
+
+
+def test_preforce_fixture_inventory():
+    """plan v31, ``test_preforce_fixture_inventory``: the private store keeps every older member's bytes and appends
+    the real format-4 captures under ``probe/preforce-v4/``, whose ``SOURCES.md`` names the capture command and gives
+    each file of the folder its sha256 (``<sha256>  <name>`` lines, as ``sha256sum`` prints them): no file unlisted,
+    none listed and absent. Each process of the capture has its six raw files, the run exited 0, the target's own
+    ``raw-sha256.txt`` holds for every file it lists, and no file holds r188 task data."""
+    assert {member: _listing(member) for member in HISTORICAL_MEMBERS} == HISTORICAL_MEMBERS
+    folder = _store() / PREFORCE
+    sources = (folder / "SOURCES.md").read_text(encoding="utf-8")
+    assert "BET2428_PROBE=1 make -C bench/preforce_probe capture" in sources
+    listed = {name: digest for digest, name in re.findall(r"^([0-9a-f]{64})  (\S+)$", sources, flags=re.M)}
+    assert set(listed) == {path.name for path in folder.iterdir()} - {"SOURCES.md"}
+    assert {name: _sha((folder / name).read_bytes()) for name in listed} == listed
+    processes = [process for row in PROCESSES.values() for process in row] + list(OTHER_PROCESSES)
+    assert {f"{process}{part}" for process in processes for part in PARTS} <= set(listed)
+    assert (folder / "capture.exit").read_text(encoding="utf-8") == "0\n"
+    raw = {Path(path).name: digest for digest, path in
+           (line.split("  ", 1) for line in (folder / "raw-sha256.txt").read_text(encoding="utf-8").splitlines())}
+    assert raw and {name: listed[name] for name in raw} == raw
+    words = _task_words()
+    assert {name: _task_hits((folder / name).read_bytes(), words) for name in listed
+            if _task_hits((folder / name).read_bytes(), words)} == {}
+
+
+# --- preforce_read: the control (V1 to V4) ----------------------------------------------------------------------------
+
+
+def _rows() -> dict:
+    return check_run.read_f_rows((_store() / "f_rows.json").read_bytes())
+
+
+def _object(verdict: str) -> tuple[str, dict]:
+    """The first object whose F row has ``verdict``, and that row: read from the store, never named here."""
+    return next((name, row) for name, row in _rows().items() if row["verdict"]["verdict"] == verdict)
+
+
+def _f_dir(row: dict) -> Path:
+    """F's run directory of a row (the store's ``f-runs/``): BET-1402's pod folder."""
+    return _store() / "f-runs" / row["run_id"] / row["pod"]
+
+
+def _run_entry(tmp_path: Path, name: str, record: bytes, output: str | bytes) -> dict:
+    """A run directory ``name`` of ``record`` and ``output``, and its index entry."""
+    folder = tmp_path / name
+    folder.mkdir()
+    data = output.encode("utf-8") if isinstance(output, str) else output
+    (folder / "record.json").write_bytes(record)
+    (folder / "output.txt").write_bytes(data)
+    doc = json.loads(record)
+    return {"run_id": doc["run_id"], "sample": doc["sample"], "dir": name,
+            "files": {"record.json": _sha(record), "output.txt": _sha(data)}}
+
+
+def _f_entry(row: dict) -> dict:
+    return {"f_run": row["run_id"], "dir": str(_f_dir(row)),
+            "files": {"output.txt": _sha((_f_dir(row) / "output.txt").read_bytes())}}
+
+
+def _write_index(tmp_path: Path, runs: list, name: str = "index.json") -> Path:
+    rows = _store() / "f_rows.json"
+    path = tmp_path / name
+    path.write_text(json.dumps({"format": 1, "f_rows": {"path": str(rows), "sha256": _sha(rows.read_bytes())},
+                                "runs": runs}), encoding="utf-8")
+    return path
+
+
+def _controls(tmp_path: Path, *, verdict: str = "accepted", diag_probe: str | None = None, f_probe: str | None = None,
+              wall: float = 1.05, exit_status: int = 0, extra: str = "") -> list:
+    """The DIAG run, F's probe run and F's plain run of the first object of F's rows with ``verdict``, read through an
+    index. The DIAG run prints ``diag_probe`` (the real format-4 lines of control_positive) and then F's real output of
+    the object (and ``extra``), its wall ``wall`` times F's row's; F's probe run prints ``f_probe`` (the same lines as
+    format 2 prints them) and the same output, at F's wall."""
+    name, row = _object(verdict)
+    rocq = (_f_dir(row) / "output.txt").read_text(encoding="utf-8")
+    diag = _run_entry(tmp_path, "diag", record_bytes(name, commit=DIAG, time_cap=False, exit_status=exit_status,
+                                                     wall=row["wall_seconds"] * wall),
+                      (_raw(POSITIVE) if diag_probe is None else diag_probe) + rocq + extra)
+    f = _run_entry(tmp_path, "f-probe", record_bytes(name, commit=F_COMMIT, time_cap=False, exit_status=0,
+                                                     wall=row["wall_seconds"]),
+                   (_format2(_raw(POSITIVE)) if f_probe is None else f_probe) + rocq)
+    runs, _digest = fr.read_index(_write_index(tmp_path, [diag, f, _f_entry(row)]))
+    assert [run.cause for run in runs] == [None, None, None]
+    return runs
+
+
+def _plus(*path):
+    def change(doc):
+        for key in path[:-1]:
+            doc = doc[key]
+        doc[path[-1]] = (doc[path[-1]] or 0) + 1
+    return change
+
+
+#: V2: a change of each logical counter of V1 in F's copy of one declaration's end line.
+V2_CHANGES = {
+    "n": _plus("conv", "n"),
+    "decided": _plus("conv", "decided", "oracle", "n"),
+    "refused": _plus("conv", "refused"),
+    "refused_fuel": _plus("conv", "refused_fuel"),
+    "answers": _plus("conv", "machine", "answers", "CbnNoRule"),
+    "why": _put("conv", "machine", "why", "CbnWSteps", value=1),
+    "steps_sum": _plus("conv", "machine", "steps_sum"),
+    "steps_max": _plus("conv", "machine", "steps_max"),
+    "steps_unknown": _plus("conv", "machine", "steps_unknown"),
+    "stuck": lambda doc: doc["stuck"].append({"name": "Diag.example.ax", "by": "machine", "n": 1}),
+}
+LAST = "control_positive.bet2428_positive"
+
+
+def _v1(ctx):
+    """V1: every declaration complete in both runs has the same logical counters: a valid control."""
+    diag, f, plain = _controls(ctx.tmp_path)
+    result = fr.compare_control(diag, f, plain)
+    complete = [d for d in diag.read["declarations"] if d["end_line"] is not None]
+    assert complete and result["V1"] == {"compared": len(complete), "equal": len(complete)}
+    assert (result["V2"]["status"], result["V2"]["differences"], result["V3"]["coverage"]) == ("valid control", [], [])
+    assert (result["diag"]["object"], result["f_probe"]["object"]) == (diag.read["object"], f.read["object"])
+
+
+def _v2(ctx):
+    """V2: any logical counter that differs makes the control invalid, naming the declaration, the counter, both
+    values and both raw runs."""
+    text = _format2(_raw(POSITIVE))
+    number = _number(text, "decl-end", name=LAST)
+    for field, change in V2_CHANGES.items():
+        lines = text.split("\n")
+        _line(number, change)(lines)
+        (folder := ctx.tmp_path / field).mkdir()
+        diag, f, plain = _controls(folder, f_probe="\n".join(lines))
+        result = fr.compare_control(diag, f, plain)
+        (difference,) = result["V2"]["differences"]
+        assert (result["V2"]["status"], difference["name"], difference["field"]) == ("invalid control", LAST, field)
+        assert difference["f"] != difference["diag"] and result["V1"]["equal"] == result["V1"]["compared"] - 1
+        runs = result["V2"]["runs"]
+        assert [(runs[side]["run_id"], runs[side]["output_sha256"], runs[side]["dir"]) for side in ("f", "diag")] == [
+            (run.read["run_id"], run.read["output_sha256"], run.identity["dir"]) for run in (f, diag)]
+
+
+def _v3(ctx):
+    """V3: a declaration complete in one run only, open in either, or absent from one gets no equality claim: it is
+    listed with its state in each run, beside each run's captured prefix."""
+    text = _format2(_raw(POSITIVE))
+    gone = "Corelib.Init.Nat.sub"
+    dropped = {_number(text, "decl-start", name=gone), _number(text, "decl-end", name=gone)}
+    cut = _number(text, "decl-end", name=LAST)
+    f_probe = "\n".join(line for n, line in enumerate(text.split("\n"), 1) if n not in dropped and n < cut) + "\n"
+    diag, f, plain = _controls(ctx.tmp_path, f_probe=f_probe)
+    result = fr.compare_control(diag, f, plain)
+    pos = {d["name"]: d["pos"] for d in diag.read["declarations"]}
+    assert result["V3"]["coverage"] == [
+        {"name": LAST, "pos": pos[LAST], "occurrence": 1, "f": "open", "diag": "complete"},
+        {"name": gone, "pos": pos[gone], "occurrence": 1, "f": "absent", "diag": "complete"}]
+    prefix = result["V3"]["prefix"]
+    assert (prefix["f"]["completed"], prefix["diag"]["completed"]) == (len(pos) - 2, len(pos))
+    assert (prefix["f"]["open"]["name"], prefix["f"]["open"]["timing_basis"], prefix["diag"]["open"]) == (
+        LAST, "no usable timing observation", None)
+    assert result["V1"]["compared"] == result["V1"]["equal"] == len(pos) - 2
+    four = _raw(POSITIVE)
+    (folder := ctx.tmp_path / "diag-open").mkdir()
+    diag, f, plain = _controls(folder, diag_probe=_cut(four, _number(four, "decl-end", name=LAST) - 1))
+    assert fr.compare_control(diag, f, plain)["V3"]["coverage"] == [
+        {"name": LAST, "pos": pos[LAST], "occurrence": 1, "f": "complete", "diag": "open"}]
+
+
+def _v4(ctx):
+    """V4, for a fast accepted object: the output without the probe lines byte for byte F's, F's verdict, and the wall
+    within 10% of F's row (T2's check). An object F's row does not accept takes no V4."""
+    cases = {"the same output, verdict and wall (5%)": ({}, []), "a wall 9% above": ({"wall": 1.09}, []),
+             "a wall 11% above": ({"wall": 1.11}, ["wall_seconds"]),
+             "a wall 11% below": ({"wall": 0.89}, ["wall_seconds"]),
+             "one Rocq line more": ({"extra": "Warning: one line more\n"}, ["output"]),
+             "another verdict": ({"exit_status": 1}, ["verdict"])}
+    for number, (case, (changes, failed)) in enumerate(cases.items()):
+        (folder := ctx.tmp_path / str(number)).mkdir()
+        diag, f, plain = _controls(folder, **changes)
+        v4 = fr.compare_control(diag, f, plain)["V4"]
+        assert (v4["applies"], v4["failed"], v4["status"]) == (True, failed, "fail" if failed else "pass"), case
+        assert v4["output"]["identical"] == ("output" not in failed)
+    (folder := ctx.tmp_path / "capped").mkdir()
+    diag, f, plain = _controls(folder, verdict="no verdict: time")
+    assert fr.compare_control(diag, f, plain)["V4"] == {
+        "applies": False, "status": None, "reason": "F's row is 'no verdict: time', not accepted"}
+
+
+def _v_overhead(ctx):
+    """Wall, CPU and memory are kept as diagnostic overhead: a slower DIAG run is still a valid control."""
+    diag, f, plain = _controls(ctx.tmp_path, wall=1.5)
+    result = fr.compare_control(diag, f, plain)
+    assert result["V2"]["status"] == "valid control" and result["V4"]["failed"] == ["wall_seconds"]
+    overhead = result["overhead"]
+    assert overhead["wall_seconds"] == {"f": f.read["wall_seconds"], "diag": diag.read["wall_seconds"]}
+    assert set(overhead) == {"note", "wall_seconds", "cpu_seconds", "memory_peak_bytes", "common_declaration_wall_s"}
+
+
+def _v_refusals(ctx):
+    """compare_control refuses a DIAG read of format 2, a native capture (no run, no object), F runs of another
+    object, and an F run of format 3's stages."""
+    (folder := ctx.tmp_path / "one").mkdir()
+    diag, f, plain = _controls(folder)
+    with pytest.raises(fr.Refused, match="^the DIAG read is not a format-4 run's"):
+        fr.compare_control(f, diag)
+    native = fr.Run({"capture": POSITIVE}, _native("control_positive"), None, None, _raw(POSITIVE))
+    with pytest.raises(fr.Refused, match="^the DIAG read is not a format-4 run's"):
+        fr.compare_control(native, f)
+    (folder := ctx.tmp_path / "other").mkdir()
+    _other_diag, other_f, other_plain = _controls(folder, verdict="no verdict: time")
+    with pytest.raises(fr.Refused, match="^F's probe run is of "):
+        fr.compare_control(diag, other_f)
+    with pytest.raises(fr.Refused, match="^F's plain run is of "):
+        fr.compare_control(diag, None, other_plain)
+    s4 = (schedule_captures() / "rows-request25" / "S4-Conv.stderr").read_text(encoding="utf-8")
+    three = pr.read_probe(s4, "", record_bytes(diag.read["object"], commit=F_COMMIT, time_cap=False, exit_status=0,
+                                               wall=1.0))
+    with pytest.raises(fr.Refused, match="^F's run's declaration .* has the stages"):
+        fr.compare_control(diag, fr.Run({}, three, None, None, s4))
+
+
+def _v_index(ctx):
+    """The index is the denominator: each run listed with its files' sha256, a missing run kept with its cause, and
+    nothing read that it does not list; an index of another form, a file of another sha256, a run listed twice or a
+    record of another run is refused."""
+    name, row = _object("accepted")
+    record = record_bytes(name, commit=DIAG, time_cap=False, exit_status=0, wall=1.0)
+    good = _run_entry(ctx.tmp_path, "good", record, _raw(POSITIVE))
+    _run_entry(ctx.tmp_path, "unlisted", record_bytes(name, commit=DIAG, sample=2, time_cap=False, exit_status=0,
+                                                      wall=1.0), _raw(POSITIVE))
+    broken = _run_entry(ctx.tmp_path, "broken", record_bytes(name, commit=DIAG, sample=3, time_cap=False, exit_status=0,
+                                                             wall=1.0), _raw(POSITIVE).encode("utf-8") + b"\xff\n")
+    missing = {"run_id": f"{good['run_id']}-sample4", "sample": 4, "missing": "its Job was lost"}
+    runs, digest = fr.read_index(path := _write_index(ctx.tmp_path, [good, broken, missing, _f_entry(row)]))
+    assert digest == _sha(path.read_bytes())
+    assert [(run.identity.get("run_id"), run.cause) for run in runs] == [
+        (good["run_id"], None), (broken["run_id"], "refused: output.txt is not UTF-8"),
+        (missing["run_id"], "missing: its Job was lost"), (None, None)]
+    assert [entry["identity"].get("sample") for entry in fr.summary(runs)["runs"]] == [1, 3, 4, None]
+    refusals = {
+        "another sha256": ([{**good, "files": {**good["files"], "output.txt": "0" * 64}}], "output.txt: sha256 "),
+        "listed twice": ([good, good], "the index lists this run twice"),
+        "a record of another run": ([{**good, "run_id": f"{good['run_id']}-sample2", "sample": 2}],
+                                    "its record is of run "),
+        "a run of other keys": ([{"dir": "good"}], "keys ['dir'] are not a run's"),
+        "a missing run that says nothing": ([{**missing, "missing": " "}], "missing does not say why"),
+    }
+    for case, (entries, reason) in refusals.items():
+        with pytest.raises(fr.Refused, match=re.escape(reason)):
+            fr.read_index(_write_index(ctx.tmp_path, entries, f"{case}.json"))
+    for doc in ({"format": 2, "f_rows": None, "runs": []}, {"format": 1, "runs": []}):
+        (path := ctx.tmp_path / "form.json").write_text(json.dumps(doc), encoding="utf-8")
+        with pytest.raises(fr.Refused, match="not an index"):
+            fr.read_index(path)
+
+
+def _v_command(ctx):
+    """The command writes summary.json and comparison.json into a new directory, naming both indexes and their
+    sha256; it refuses an existing directory and a refused index (exit 2, the reason on standard error)."""
+    name, row = _object("accepted")
+    diag = _run_entry(ctx.tmp_path, "diag", record_bytes(name, commit=DIAG, time_cap=False, exit_status=0,
+                                                         wall=row["wall_seconds"]),
+                      _raw(POSITIVE) + (_f_dir(row) / "output.txt").read_text(encoding="utf-8"))
+    f = _run_entry(ctx.tmp_path, "f", record_bytes(name, commit=F_COMMIT, time_cap=False, exit_status=0,
+                                                   wall=row["wall_seconds"]),
+                   _format2(_raw(POSITIVE)) + (_f_dir(row) / "output.txt").read_text(encoding="utf-8"))
+    lost = {"run_id": f"{diag['run_id']}-sample2", "sample": 2, "missing": "its Job was lost"}
+    inputs = _write_index(ctx.tmp_path, [diag, lost], "input.json")
+    baseline = _write_index(ctx.tmp_path, [f, _f_entry(row), {"f_run": "f-run-lost", "missing": "not copied"}],
+                            "baseline.json")
+    out = ctx.tmp_path / "evidence"
+    argv = ["--input", str(inputs), "--baseline", str(baseline), "--out", str(out)]
+    assert fr.main(argv) == 0
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    comparison = json.loads((out / "comparison.json").read_text(encoding="utf-8"))
+    for doc in (summary, comparison):
+        assert (doc["input_index"]["sha256"], doc["baseline_index"]["sha256"]) == (
+            _sha(inputs.read_bytes()), _sha(baseline.read_bytes()))
+    assert [entry["finding"]["kind"] for entry in summary["runs"]] == ["positive", "unknown"]
+    first, second = comparison["comparisons"]
+    assert (first["V2"]["status"], first["V4"]["status"]) == ("valid control", "pass")
+    assert second == {"diag": {"run_id": lost["run_id"], "sample": 2}, "coverage": "missing: its Job was lost"}
+    assert comparison["baseline_unread"] == [{"identity": {"f_run": "f-run-lost"}, "cause": "missing: not copied"}]
+    ctx.capsys.readouterr()
+    assert fr.main(argv) == 2
+    assert ctx.capsys.readouterr().err == f"preforce_read.py: {out} exists: give a new directory\n"
+    assert fr.main(["--input", str(ctx.tmp_path / "absent.json"), "--baseline", str(baseline),
+                    "--out", str(ctx.tmp_path / "other")]) == 2
+    assert ctx.capsys.readouterr().err.startswith("preforce_read.py: ") and not (ctx.tmp_path / "other").exists()
+
+
+CONTROL_ROWS = {
+    "V1: the same declarations complete in both runs": _v1,
+    "V2: any logical counter differs": _v2,
+    "V3: complete in one run only, open, or absent": _v3,
+    "V4: a fast accepted object's output, verdict and wall": _v4,
+    "V4: wall, CPU and memory kept as overhead": _v_overhead,
+    "refused comparisons": _v_refusals,
+    "the run index": _v_index,
+    "the command": _v_command,
+}
+
+
+@pytest.mark.parametrize("row", list(CONTROL_ROWS))
+def test_preforce_control_rows(row, tmp_path, capsys):
+    """plan v31, rows V1 to V4 of ``preforce_read.compare_control``, and the command's run index: run directories
+    made here, whose records are ``check_run.record_doc``'s and whose outputs are a real format-4 capture's probe lines
+    (control_positive's), the same lines as format 2 prints them, and F's real output of an object from the store;
+    F's plain run is the store's, with its row of ``f_rows.json``."""
+    CONTROL_ROWS[row](SimpleNamespace(tmp_path=tmp_path, capsys=capsys))
+
+
+# --- preforce_read: the summary (V5 to V10) ---------------------------------------------------------------------------
+
+
+def _s_v5(ctx):
+    """V5: a complete, valid census with no positive visit is zero for the narrow class in the observed scope only,
+    never a general lost-sharing rejection; a positive census names its declarations."""
+    blind, positive = _summary(("control_blind", _raw("control_blind.stderr")), ("control_positive", _raw(POSITIVE)))
+    assert blind["finding"] == {"kind": "zero", "free_same_id": 0, "scope": fr.ZERO_SCOPE}
+    assert fr.ZERO_SCOPE.startswith("zero only for the narrow class free_same_id in the observed scope")
+    assert fr.ZERO_SCOPE.endswith("no general lost-sharing rejection follows")
+    assert (positive["finding"]["kind"], positive["finding"]["complete"]) == ("positive", True)
+    (named,) = positive["positives"]["declarations"]
+    assert (named["name"], named["free_same_id"]) == (LAST, positive["finding"]["free_same_id"])
+
+
+def _s_v6(ctx):
+    """V6: positive visits in a printed (expensive or refused) conversion or the open one at the last gc line: their
+    co-location and counts, with no saved ticks, time or speedup."""
+    text = _raw("PROTO-gc.stderr")
+    (entry,) = _summary(("PROTO-gc", text))
+    (printed,) = entry["positives"]["conversions"]
+    assert (printed["open"], printed["stage"], printed["result"], printed["conversion_index"]) == (
+        False, "oracle", "refused", 1)
+    assert printed["free_same_id"] > 0 and set(printed) == {
+        "declaration", "pos", "line", "open", "conversion_index", "s", "stage", "result", "machine_answer",
+        "machine_why", "steps", "free_same_id", "visits"}
+    number = _number(text, "gc", conv_stage="oracle")
+    (stopped,) = _summary(("PROTO-gc stopped at its gc line", _cut(text, number)))
+    (running,) = stopped["positives"]["conversions"]
+    assert (running["open"], running["line"], running["conv_stage"], running["cause"]) == (True, number, "oracle", None)
+    assert running["free_same_id"] == printed["free_same_id"]
+    assert not re.search(r"saved|speedup|ticks", json.dumps([entry, stopped]))
+
+
+def _s_v7(ctx):
+    """V7: an open declaration and conversion at the last gc line or the cap: counts through the last captured
+    snapshot only, with its line and timing basis; a record-bound run stopped at the cap reads the same."""
+    text = _raw("PROTO-gc.stderr")
+    number = _number(text, "gc", conv_stage="oracle")
+    cut = _cut(text, number)
+    (d,) = pr.read_native_capture(cut)["declarations"]
+    (entry,) = _summary(("PROTO-gc stopped at its gc line", cut))
+    (opened,) = entry["open"]
+    assert (opened["snapshot_line"], opened["timing_line"], opened["timing_basis"], opened["cause"]) == (
+        number, number, "through last captured event", None)
+    assert opened["counts"] == d["last_gc"]["preforce"]["declaration"]
+    assert opened["conversion"]["counts"] == d["last_gc"]["preforce"]["conversion"]
+    assert entry["finding"]["kind"] == "positive" and entry["finding"]["complete"] is False
+    assert {"phases open at the end: checking", "declarations open at the end: 1"} <= set(entry["finding"]["causes"])
+    name, _row = _object("accepted")
+    capped = _run_entry(ctx.tmp_path, "capped", record_bytes(name, commit=DIAG, time_cap=True, wall=19780.0), cut)
+    runs, _digest = fr.read_index(_write_index(ctx.tmp_path, [capped]))
+    (run_entry,) = fr.summary(runs)["runs"]
+    assert runs[0].read["declarations"][0]["censored"] is True
+    assert run_entry["open"] == entry["open"] and run_entry["finding"] == entry["finding"]
+
+
+def _s_v8(ctx):
+    """V8: an absent, empty, unreadable or refused capture, an unknown format or key, a malformed count, an invalid
+    total, a missing snapshot or a sequence gap: each is unknown with its cause, never a zero."""
+    p5, blind = _raw("P5.stderr"), _raw("control_blind.stderr")
+
+    def edited(text, number, change):
+        lines = text.split("\n")
+        _line(number, change)(lines)
+        return "\n".join(lines)
+
+    end = _number(p5, "decl-end")
+    dropped = {_number(blind, "decl-start", name="Corelib.Init.Logic.eq"),
+               _number(blind, "decl-end", name="Corelib.Init.Logic.eq")}
+    gap = "\n".join(line for n, line in enumerate(blind.split("\n"), 1) if n not in dropped)
+    entries = _summary(
+        ("empty", ""), ("unknown format", edited(p5, 1, _put("format", value=5))),
+        ("unknown key", edited(p5, end, _put("preforce", "scope", value=None))),
+        ("negative count", edited(p5, end, _put(*_COUNTS, "faults", value=-1))),
+        ("invalid total", edited(p5, end, _put(*_COUNTS, "visits", value=2))),
+        ("missing snapshot", _cut(p5, _number(p5, "decl-start"))), ("sequence gap", gap),
+        ("format 2", _format2(blind)))
+    entries += fr.summary([fr.Run({"run_id": "lost"}, None, None, "missing: its Job was lost", None)])["runs"]
+    causes = [entry["finding"]["causes"] for entry in entries]
+    assert [entry["finding"]["kind"] for entry in entries] == ["unknown"] * 9
+    assert causes[0] == ["refused: not a probe run"]
+    assert causes[1] == ["refused: probe line 1 is not the probe line of format 2 or 3 or 4 at seq 0"]
+    for refused in causes[2:5]:
+        assert len(refused) == 1 and refused[0].startswith(f"refused: probe line {end} does not parse: preforce")
+    assert "no census snapshot" in causes[5][-1] and "declarations open at the end: 1" in causes[5]
+    assert causes[6] == ["sequence gap: 2 probe lines lost"] and entries[6]["observed"]["classes"]["free_same_id"] == 0
+    assert causes[7:] == [["no census: a probe format without the pre-force census"], ["missing: its Job was lost"]]
+    assert [entry["observed"] for entry in entries[:6] + entries[7:]] == [None] * 8
+
+
+def _s_v9(ctx):
+    """V9: the environment cap, invalid and unknown environments, abnormal cell pairs, faults and overflows are listed
+    apart, as counted; nothing is extrapolated to missed visits."""
+    p9, p8, p7, p2, fault, overflow = _summary(*((process, _raw(f"{process}.stderr")) for process in (
+        "P9", "P8", "P7", "P2", "P12-fault", "P12-overflow")))
+    expected = {process: {name: sum(1 for case in CLASS_ROWS[process][1].values() if name in case[2])
+                          for name in fr.UNKNOWN_CLASSES} for process in ("P9", "P8", "P7")}
+    assert [entry["unknown_coverage"] for entry in (p9, p8, p7)] == [expected["P9"], expected["P8"], expected["P7"]]
+    assert p2["abnormal_cell_pairs"] == {f"{a}/{b}": 1 for a in pr.CELLS for b in pr.CELLS
+                                         if {a, b} & set(fr.ABNORMAL_CELLS)}
+    assert [(u["cause"], u["counts"]["faults"], u["counts"]["overflow"]) for u in fault["unknown"]] == [
+        ("observer fault: 1 of its 1 visits", 1, False)]
+    assert [(u["cause"], u["counts"]["overflow"]) for u in overflow["unknown"]] == [("counter overflow", True)]
+    for entry in (p9, p8, p7, p2, fault, overflow):
+        assert set(entry) == {"identity", "observed", "unknown", "unknown_coverage", "abnormal_cell_pairs",
+                              "positives", "open", "finding"}
+
+
+def _s_v10(ctx):
+    """V10: runs, samples and conversions keep their own identities: two samples of one run are two entries, the
+    summary has no total across runs, and conversions of one number in two declarations are two entries."""
+    name, _row = _object("accepted")
+    text = _raw(POSITIVE) + _raw("control_positive.stdout")
+    samples = [_run_entry(ctx.tmp_path, f"sample{sample}", record_bytes(name, commit=DIAG, time_cap=False, exit_status=0,
+                                                                        wall=5.0, sample=sample), text)
+               for sample in (1, 2)]
+    runs, _digest = fr.read_index(_write_index(ctx.tmp_path, samples))
+    result = fr.summary(runs)
+    assert set(result) == {"runs"}
+    assert [(entry["identity"]["run_id"], entry["identity"]["sample"]) for entry in result["runs"]] == [
+        (entry["run_id"], entry["sample"]) for entry in samples]
+    assert result["runs"][0]["finding"] == result["runs"][1]["finding"]
+    read = _native("PROTO-scopes")
+    (entry,) = _summary(("PROTO-scopes", _raw("PROTO-scopes.stderr")))
+    expected = [(d["name"], c["preforce"]["conversion_index"], c["line"]) for d in read["declarations"]
+                for c in d["conversions"] if c["preforce"]["conversion"]["classes"]["free_same_id"]]
+    assert [(p["declaration"], p["conversion_index"], p["line"]) for p in entry["positives"]["conversions"]] == expected
+    assert len({(name, index) for name, index, _line_number in expected}) == len(expected)
+
+
+SUMMARY_ROWS = {
+    "V5: zero only for the narrow class in the observed scope": _s_v5,
+    "V6: positives in printed and open conversions": _s_v6,
+    "V7: open declarations and conversions through the last snapshot": _s_v7,
+    "V8: refused, missing and malformed inputs are unknown": _s_v8,
+    "V9: unknown and invalid coverage listed apart": _s_v9,
+    "V10: identities kept apart": _s_v10,
+}
+
+
+@pytest.mark.parametrize("row", list(SUMMARY_ROWS))
+def test_preforce_summary_rows(row, tmp_path):
+    """plan v31, rows V5 to V10 of ``preforce_read.summary``, over the real native captures (read by
+    ``read_native_capture``, cut where a stopped run would end, or one line changed in memory) and over run
+    directories made here with ``check_run.record_doc``'s records."""
+    SUMMARY_ROWS[row](SimpleNamespace(tmp_path=tmp_path))
+
+
+# --- consumers: row 17 and the diagnostic captures --------------------------------------------------------------------
+
+
+def _counts(free: int = 0) -> dict:
+    """A valid counter object of ``free`` free_same_id visits, each of two suspensions."""
+    counts = {"visits": free, "cell_pairs": dict.fromkeys(pr.CELL_PAIRS, 0), "classes": dict.fromkeys(pr.CLASSES, 0),
+              "faults": 0, "overflow": False}
+    counts["cell_pairs"]["susp/susp"] = counts["classes"]["free_same_id"] = free
+    return counts
+
+
+class ProbeLines4(ProbeLines):
+    """Format 4 in the exact form of the writer: :class:`ProbeLines`'s format-2 lines, with the header's census fields
+    and each line's envelope, whose every scope that applies holds ``free`` free_same_id visits."""
+
+    def __init__(self, free: int = 0):
+        super().__init__()
+        self.free = free
+
+    def add(self, ev, fields, **kwargs):
+        if ev == "probe":
+            fields = {**fields, "format": 4, "preforce_schema": 1, "preforce_env_limit": 256,
+                      "preforce_counter_max": 2 ** 62 - 1}
+        elif ev in ("decl-end", "convert", "gc") or (ev, fields.get("edge")) == ("phase", "end"):
+            opened = ev == "decl-end" or (ev != "phase" and fields["decl"] is not None)
+            running = ev == "convert" or (ev == "gc" and fields["conv_stage"] is not None)
+            fields = {**fields, "preforce": {
+                "declaration": _counts(self.free) if opened else None, "conversion": _counts(self.free) if running else None,
+                "outside": None if opened else _counts(), "conversion_index": 1 if running else None, "pending": False}}
+        super().add(ev, fields, **kwargs)
+
+
+STOPPED = "Diag.example.decl_stopped"
+
+
+def _stopped_output(free: int, stuck=(OPERATION,)) -> str:
+    """A format-4 run capped in a declaration whose last gc line holds its stuck constants and ``free`` visits."""
+    w = ProbeLines4(free)
+    w.probe()
+    w.phase_start("checking", cpu=1.0)
+    w.decl_start("Diag.example.done", 0, cpu=1.0)
+    w.decl_end("Diag.example.done", 0, wall_s=2.0)
+    w.decl_start(STOPPED, 1, cpu=3.0)
+    w.gc("checking", STOPPED, 1, stuck=[{"name": name, "by": "reducer-prim-no-denotation", "n": 7} for name in stuck])
+    return w.text()
+
+
+def _r_counts(ctx):
+    """Census counts change no row-17 decision: two capped format-4 runs that differ only in their counts give the
+    same evidence but for the output's hash and the quoted line, and the same refusal without the operation."""
+    form = sorted(FORMS)[0]
+    record = record_bytes(form, time_cap=True)
+    for stuck, reason in (((OPERATION,), None), (("Corelib.Init.Nat.add",), "stops for another cause")):
+        decisions = []
+        for free in (0, 5):
+            read = pr.read_or_refusal(_stopped_output(free, stuck), "", record)
+            assert read["declarations"][1]["preforce"]["declaration"]["classes"]["free_same_id"] == free
+            result = _evidence(read=read)
+            stop = None if result.evidence is None else {
+                key: value for key, value in result.evidence["operation_stop"].items() if key not in ("sha256", "quoted")}
+            decisions.append((result.reason, stop))
+        assert decisions[0] == decisions[1] and decisions[0][0] == reason
+    assert decisions[0][1] is None
+
+
+def _r_native(ctx):
+    """A format-4 native fold names no run, sample, directory or verdict: row 17 takes it for no evidence, even with
+    the object added."""
+    for process in ("control_positive", "PROTO-gc", "P5"):
+        fold = _native(process)
+        assert fold["format"] == 4 and not {"run_id", "sample", "run_dir", "ended"} & set(fold)
+        assert _evidence(read=fold) == xr.Row17(None, "no evidence")
+        assert _evidence(read={**fold, "object": sorted(FORMS)[0]}) == xr.Row17(None, "no evidence")
+
+
+def _r_diagnostic(ctx):
+    """A diagnostic capture stays one: ``read_probe`` refuses its record before any format-4 check, and a record-bound
+    format-4 read is no diagnostic capture."""
+    _code, doc, _output, _logged = _diagnostic_capture(ctx.tmp_path, "fuel", FakeHost(printed=FUEL_OUTPUT,
+                                                                                       stack=16 << 20))
+    text = _raw(POSITIVE)
+    for output in (text, text.replace('"preforce_schema":1', '"preforce_schema":2', 1)):
+        with pytest.raises(pr.Refused, match="^diagnostic capture$"):
+            pr.read_probe(output, "", json.dumps(doc).encode())
+    read = pr.read_probe(text + _raw("control_positive.stdout"), "", record_bytes(time_cap=False, exit_status=0,
+                                                                                   wall=5.0))
+    assert cd.is_diagnostic_capture(doc) and not cd.is_diagnostic_capture(read)
+
+
+def _r_errors(ctx):
+    """An actual Rocq error ends an open format-4 declaration with the verdict and that error's message, read from
+    the Rocq lines alone (``capture_diagnostics.error_messages``), never from a probe line."""
+    message = 'The term "x" has type "nat" while it is expected to have type "bool".'
+    rocq = ['File "./bet1402_check.v", line 2, characters 0-10:', f"Error: {message}"]
+    w = ProbeLines4(3)
+    w.probe()
+    w.phase_start("checking")
+    w.decl_start("Diag.example.error", 0)
+    w.gc("checking", "Diag.example.error", 0)
+    read = pr.read_probe(w.text(rocq), "", record_bytes(time_cap=False, exit_status=1, wall=40.0))
+    stopped = read["stopped_in"]
+    assert cd.error_messages("\n".join(rocq)) == [message]
+    assert (stopped["ended_by"], stopped["censored"]) == (f"{read['ended']['verdict']}: {message}", False)
+    (d,) = read["declarations"]
+    assert d["preforce"] is d["last_gc"]["preforce"]
+
+
+RECORD_ROWS = {
+    "census counts change no row-17 decision": _r_counts,
+    "a format-4 native fold gives no evidence": _r_native,
+    "diagnostic captures stay distinct": _r_diagnostic,
+    "actual Rocq errors are kept": _r_errors,
+}
+
+
+@pytest.mark.parametrize("row", list(RECORD_ROWS))
+def test_preforce_record_evidence(row, tmp_path):
+    """plan v31, ``test_preforce_record_evidence``: ``x4_record.row17_evidence`` and its callers consume the
+    normalized refusal and primitive evidence unchanged, and ``capture_diagnostics.is_diagnostic_capture`` and
+    ``error_messages`` keep their meaning, for reads of format 4 (constructed in the writer's exact form, or the real
+    native captures)."""
+    RECORD_ROWS[row](SimpleNamespace(tmp_path=tmp_path))

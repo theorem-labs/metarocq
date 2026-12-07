@@ -1,14 +1,19 @@
-"""The reading of a probe run (plan.md v20, 5.4, R1, k1; format 3: plan.md v27): :func:`read_probe` over a run's
-``output.txt``, its samples and its ``record.json``; :func:`read_native_capture` over the probe lines of a native
-capture, which has no record; :func:`profile_md`, the ``profile.md`` table of T4 from a list of reads.
+"""The reading of a probe run (plan.md v20, 5.4, R1, k1; format 3: plan.md v27; format 4: plan v31, G1 census):
+:func:`read_probe` over a run's ``output.txt``, its samples and its ``record.json``; :func:`read_native_capture` over
+the probe lines of a native capture, which has no record; :func:`profile_md`, the ``profile.md`` table of T4 from a
+list of reads.
 
 The probe lines are ``bench/PROBE.md``'s: ``BET2428-PROBE `` and one JSON object. A run's first probe line declares
-its probe format, 2 (the historical runs) or 3 (the conversion schedule's ordered attempts); :func:`_fold` binds that
-format, and every probe line is read against it alone. The reader refuses every line the format does not describe: an
-event of another name, a key absent or extra (so a line of the other format), a value of another type, out of its
-list or beyond the float range, ``null`` where the table allows none, and in format 3 an attempt path, total, fuel
-flag, result or step count that the line's own attempts contradict. Format 2's events, values and reads are
-unchanged, and no budget is invented for its single machine. The probe format is not the format of ``check_run``'s
+its probe format, 2 (the historical runs), 3 (the conversion schedule's ordered attempts) or 4 (format 2 with the
+pre-force census); :func:`_fold` binds that format, and every probe line is read against it alone. The reader refuses
+every line the format does not describe: an event of another name, a key absent or extra (so a line of another
+format), a value of another type, out of its list or beyond the float range, ``null`` where the table allows none, in
+format 3 an attempt path, total, fuel flag, result or step count that the line's own attempts contradict, and in
+format 4 a census header of another schema or environment limit, a count that is a bool, a fraction, negative or
+above the header's counter maximum, a counter object or envelope of other keys, a scope set or null against the
+event's table, a pending snapshot on a line other than ``gc``, and totals that do not hold in a scope with no fault
+or overflow. Format 2's events, values and reads are unchanged, and format 4 keeps them, its stages and meanings: no
+budget is invented for its single machine. The probe format is not the format of ``check_run``'s
 record, a separate number. Lines of Rocq (any line that does not start with the prefix) are the base's output: the
 verdict is BET-1402's T1 (``outcome.run_verdict``) over them and the record. The samples are ``check_run``'s
 sampler's (``samples.jsonl``, or the parts ``samples-<n>.jsonl`` joined in order); the record is ``check_run``'s
@@ -19,7 +24,9 @@ Both readers share the fold of the probe lines (:func:`_fold`), which needs no r
 takes its counters from its last ``gc`` line), the phases, the ``gc`` lines and the lost probe lines (gaps of
 ``seq``). Open declaration times cover only the last captured observation, not the process's unobserved tail; absent
 observations remain unknown. :func:`read_native_capture` gives the fold alone: no run id, sample, verdict, run
-directory or censoring, so ``x4_record.row17_evidence`` takes it for no evidence.
+directory or censoring, so ``x4_record.row17_evidence`` takes it for no evidence. In format 4 both readers also give
+the top-level ``preforce`` census object and keep each validated envelope beside its line (:func:`_fold`); a read of
+format 2 or 3 has neither, so its shape is unchanged. ``bench/preforce_read.py`` reads the counts.
 
 A read of :func:`read_probe` (plain data, the shape ``x4_record.row17_evidence`` takes) adds the run (id, sample
 index, pod, Job, run directory, object, kind, build commit, how it ended), each declaration's censoring (censored when
@@ -43,14 +50,17 @@ import capture_diagnostics
 import check_run
 
 PREFIX = check_run.PROBE_PREFIX
-#: The probe formats read: 2, the historical runs' (their bytes and meanings unchanged), and 3, the conversion
-#: schedule's (PROBE.md). The first probe line declares one, and the run is read against it alone.
-FORMATS = (2, 3)
+#: The probe formats read: 2, the historical runs' (their bytes and meanings unchanged), 3, the conversion
+#: schedule's, and 4, format 2 with the pre-force census (PROBE.md). The first probe line declares one, and the run is
+#: read against it alone.
+FORMATS = (2, 3, 4)
 PHASES = ("quoting", "glue-checking", "translation", "checking")
 #: Each format's stages, in the order a conversion runs them: the keys of a conversion aggregate's ``decided`` and
 #: ``stage_s``, a ``convert`` line's ``stage``, a ``gc`` line's ``conv_stage``. Format 2 has one machine, whose budget
-#: no line records; format 3 has a short and a full machine pass, each with the starting budget it printed.
-STAGES_BY_FORMAT = {2: ("syntactic", "machine", "oracle"), 3: ("syntactic", "short-machine", "oracle", "full-machine")}
+#: no line records; format 3 has a short and a full machine pass, each with the starting budget it printed; format 4
+#: keeps format 2's stages and their meanings.
+STAGES_BY_FORMAT = {2: ("syntactic", "machine", "oracle"), 3: ("syntactic", "short-machine", "oracle", "full-machine"),
+                    4: ("syntactic", "machine", "oracle")}
 MACHINE_STAGES = ("short-machine", "full-machine")
 STEPS = ("check_fresh", "make_abstract_env_ext", "check_wf_decl", "check_prim_op_decl")
 ANSWERS = ("CbnYes", "CbnNoRule", "CbnFail")
@@ -69,6 +79,18 @@ STUCK_BY = ("machine", "reducer-axiom", "reducer-prim-partial", "reducer-prim-no
 HEAD_KINDS = ("tConst", "tInd", "tConstruct", "tRel", "tVar", "tEvar", "tSort", "tProd", "tLambda", "tLetIn", "tCase",
               "tProj", "tFix", "tCoFix", "tPrim")
 SAMPLE_KEYS = frozenset(("at", "seconds", "memory_current", "procs", "gaps"))
+#: Format 4's pre-force census (PROBE.md, "The pre-force census"): the header's census fields, the one schema and
+#: environment limit this reader knows, a counter object's keys, cell kinds and classes, and an envelope's keys.
+PREFORCE_HEADER = ("preforce_schema", "preforce_env_limit", "preforce_counter_max")
+PREFORCE_SCHEMA = 1
+PREFORCE_ENV_LIMIT = 256
+CELLS = ("susp", "done", "busy", "fwd", "missing")
+CELL_PAIRS = tuple(f"{first}/{second}" for first in CELLS for second in CELLS)
+CLASSES = ("shape_mismatch", "unknown_code", "free_same_id", "unknown_environment", "invalid_environment",
+           "inspection_limit")
+COUNTER_KEYS = ("visits", "cell_pairs", "classes", "faults", "overflow")
+SCOPES = ("declaration", "conversion", "outside")
+ENVELOPE_KEYS = (*SCOPES, "conversion_index", "pending")
 #: The private fixture store's member that holds T2's first real probe run (plan 6.2), once the implementer adds it.
 REAL_FIXTURE = "probe/first-run/"
 _COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -395,6 +417,80 @@ def _gc_conversion(doc: dict) -> None:
                        f"machine's {live}")
 
 
+def _count(value: object, what: str, counter_max: int) -> None:
+    """Format 4's census count: a JSON integer, never a bool or a fraction, from 0 to the header's
+    ``preforce_counter_max``."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise _Bad(f"{what} is {value!r}, not a whole number")
+    if value > counter_max:
+        raise _Bad(f"{what} is {value}, above preforce_counter_max {counter_max}")
+
+
+def _counter(value: object, what: str, counter_max: int) -> None:
+    """Format 4's counter object (PROBE.md, "The counter object"): exactly its five keys, its 25 cell pairs and its
+    six classes, each count :func:`_count`'s, and ``overflow`` a bool. Without a fault or an overflow its totals hold:
+    ``visits`` is the sum of the cell pairs, and the classes sum to ``susp/susp``. With a fault or an overflow the
+    scope's counts are invalid evidence, and no total is required of them."""
+    counts = _keys(value, COUNTER_KEYS, what)
+    _count(counts["visits"], f"{what}.visits", counter_max)
+    for group, names in (("cell_pairs", CELL_PAIRS), ("classes", CLASSES)):
+        for name, count in _keys(counts[group], names, f"{what}.{group}").items():
+            _count(count, f"{what}.{group}.{name}", counter_max)
+    _count(counts["faults"], f"{what}.faults", counter_max)
+    if not isinstance(counts["overflow"], bool):
+        raise _Bad(f"{what}.overflow is {counts['overflow']!r}, not a bool")
+    if counts["faults"] == 0 and not counts["overflow"]:
+        pairs = sum(counts["cell_pairs"].values())
+        if counts["visits"] != pairs:
+            raise _Bad(f"{what}.visits is {counts['visits']}, not the sum {pairs} of its cell pairs, with no fault or "
+                       "overflow")
+        classes = sum(counts["classes"].values())
+        if classes != counts["cell_pairs"]["susp/susp"]:
+            raise _Bad(f"{what}.classes sum to {classes}, not its susp/susp {counts['cell_pairs']['susp/susp']}, with "
+                       "no fault or overflow")
+
+
+def _preforce_header(doc: dict) -> None:
+    """Format 4's census fields of the ``probe`` line: the one schema and environment limit this reader knows, and a
+    counter maximum that is a positive whole number."""
+    for key, known in (("preforce_schema", PREFORCE_SCHEMA), ("preforce_env_limit", PREFORCE_ENV_LIMIT)):
+        if type(doc[key]) is not int or doc[key] != known:
+            raise _Bad(f"{key} is {doc[key]!r}, not {known}, the census this reader reads")
+    if type(doc["preforce_counter_max"]) is not int or doc["preforce_counter_max"] < 1:
+        raise _Bad(f"preforce_counter_max is {doc['preforce_counter_max']!r}, not a positive whole number")
+
+
+def _envelope(doc: dict, key: str, counter_max: int) -> None:
+    """Format 4's ``preforce`` envelope of a ``decl-end``, ``phase`` end, ``convert`` or ``gc`` line (PROBE.md, "The
+    preforce envelope"): exactly its five keys. Each scope is a counter object (:func:`_counter`) where the event's
+    table gives one and null elsewhere; all three are null while the observer's update is pending, which only a ``gc``
+    line can show. ``conversion_index`` is a whole number from 1 exactly while a conversion runs: on a ``convert``
+    line, and on a ``gc`` line whose ``conv_stage`` is set."""
+    envelope = _keys(doc["preforce"], ENVELOPE_KEYS, "preforce")
+    pending = envelope["pending"]
+    if not isinstance(pending, bool):
+        raise _Bad(f"preforce.pending is {pending!r}, not a bool")
+    if pending and key != "gc":
+        raise _Bad(f"preforce.pending is true on a {doc['ev']} line: only a gc line is made during the observer's "
+                   "update")
+    opened = key == "decl-end" or (key in ("convert", "gc") and doc["decl"] is not None)
+    running = key == "convert" or (key == "gc" and doc["conv_stage"] is not None)
+    for scope, applies in (("declaration", opened), ("conversion", running), ("outside", not opened)):
+        value = envelope[scope]
+        if value is None and applies and not pending:
+            raise _Bad(f"preforce.{scope} is null, not the {scope} counts of this {doc['ev']} line")
+        if value is not None and not (applies and not pending):
+            raise _Bad(f"preforce.{scope} is set on a {doc['ev']} line "
+                       + ("whose observer update is pending" if pending else "where it does not apply"))
+        if value is not None:
+            _counter(value, f"preforce.{scope}", counter_max)
+    index = envelope["conversion_index"]
+    if index is not None and (isinstance(index, bool) or not isinstance(index, int) or index < 1):
+        raise _Bad(f"preforce.conversion_index is {index!r}, not a whole number from 1")
+    if (index is not None) != running:
+        raise _Bad(f"preforce.conversion_index is {index!r}: it is set exactly while a conversion runs")
+
+
 _COMMON = ("ev", "seq", "t")
 _WORDS = ("minor_words", "major_words", "minor_collections", "major_collections", "heap_words", "top_heap_words")
 _PROC = ("vm_rss_kb", "vm_hwm_kb", "vm_stk_kb", "proc_error")
@@ -421,6 +517,11 @@ EVENT_KEYS = {
                "conv_stage_s", "conv_steps", "attempts", "active_attempt", "conv_lhs_head", "conv_rhs_head", *_WORDS,
                *_PROC)},
 }
+#: Format 4 is format 2 with the census: the header's census fields, and a ``preforce`` envelope as the last field of
+#: the four events that carry counts.
+_PREFORCE_EVENTS = ("phase-end", "decl-end", "convert", "gc")
+EVENT_KEYS[4] = {key: (*keys, *(PREFORCE_HEADER if key == "probe" else ("preforce",) if key in _PREFORCE_EVENTS else ()))
+                 for key, keys in EVENT_KEYS[2].items()}
 
 
 def _decode_line(text: str) -> dict:
@@ -435,8 +536,9 @@ def _decode_line(text: str) -> dict:
     return doc
 
 
-def _parse_event(doc: dict, fmt: int) -> dict:
-    """Check every event field against the tables for ``fmt`` in ``bench/PROBE.md``."""
+def _parse_event(doc: dict, fmt: int, counter_max: int | None = None) -> dict:
+    """Check every event field against the tables for ``fmt`` in ``bench/PROBE.md``; ``counter_max``: a format-4
+    run's ``preforce_counter_max``, from its header."""
     ev = doc["ev"]
     key = f"phase-{doc.get('edge')}" if ev == "phase" else ev
     events = EVENT_KEYS[fmt]
@@ -453,6 +555,8 @@ def _parse_event(doc: dict, fmt: int) -> dict:
             raise _Bad(f"format {doc['format']} in a run of format {fmt}")
         _int(doc["pid"])
         _str(doc["ocaml"])
+        if fmt == 4:
+            _preforce_header(doc)
     elif ev == "phase":
         _str(doc["phase"], among=PHASES)
         _num(doc["cpu"])
@@ -536,6 +640,8 @@ def _parse_event(doc: dict, fmt: int) -> dict:
         _proc(doc)
         if fmt == 3:
             _gc_conversion(doc)
+    if fmt == 4 and key in _PREFORCE_EVENTS:
+        _envelope(doc, key, counter_max)
     return doc
 
 
@@ -628,7 +734,8 @@ def _declaration(start: dict, line: int) -> dict:
 
 class _Fold(NamedTuple):
     """The fold of a run's probe lines (the module docstring). ``open_decl`` is the declaration that has a start line
-    and no end line (it is also in ``declarations``), or None."""
+    and no end line (it is also in ``declarations``), or None. ``preforce``: format 4's top-level census object, None
+    for formats 2 and 3."""
 
     format: int
     declarations: list
@@ -637,6 +744,7 @@ class _Fold(NamedTuple):
     open_phases: list
     gc_lines: int
     lost_lines: int
+    preforce: dict | None
 
 
 def _probe_lines(output_text: object) -> tuple[list[str], list[tuple[int, str]]]:
@@ -660,9 +768,19 @@ def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
     that format (5.4 row 4, naming its line number), a ``seq`` that does not rise, an elapsed time that is not
     :func:`_num`'s finite number (naming its line and the start line), a second probe line, an end line with no start
     line or a second start line while one is open (row 5, naming both lines), a conversion line before any
-    declaration's start line (row 9) or of another declaration, and a ``gc`` line of another declaration."""
+    declaration's start line (row 9; in format 4, a conversion of no declaration may come first, since its census
+    counts the time outside a declaration from the ``checking`` phase's start: PROBE.md, "Scopes, numbers and resets")
+    or of another declaration, and a ``gc`` line of another declaration.
+
+    Format 4 keeps each validated ``preforce`` envelope where its line is kept, without copying it: a declaration's
+    ``preforce`` is the envelope of its latest line that holds the declaration's counts (its end line, else its last
+    ``convert`` or ``gc`` line), with that line as ``preforce_line`` (both None before any); a conversion and a
+    ``last_gc`` keep their line's; a phase keeps its end line's. The top-level census object holds the header's
+    ``schema``, ``env_limit`` and ``counter_max``, and ``outside``: the last line made while no declaration was open
+    (a ``phase`` end, ``convert`` or ``gc`` line), as ``{"line", "envelope"}``, or None without one."""
     first_number = probe_lines[0][0]
     events = []
+    counter_max = None
     for number, line in probe_lines:
         try:
             doc = _decode_line(line)
@@ -671,13 +789,16 @@ def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
                 if doc["ev"] != "probe" or type(fmt) is not int or fmt not in FORMATS or doc.get("seq") != 0:
                     raise Refused(f"probe line {number} is not the probe line of format "
                                   f"{' or '.join(map(str, FORMATS))} at seq 0")
-            events.append((number, _parse_event(doc, fmt)))
+            events.append((number, _parse_event(doc, fmt, counter_max)))
+            if number == first_number and fmt == 4:
+                counter_max = doc["preforce_counter_max"]
         except _Bad as error:
             raise Refused(f"probe line {number} does not parse: {error}") from None
     keys = EVENT_KEYS[fmt]
     declarations, phases, gc_lines, lost = [], [], 0, 0
     open_decl: dict | None = None
     open_phases: dict[str, tuple[int, dict]] = {}
+    outside = None
     seen_start = False
     previous_seq = -1
     for number, event in events:
@@ -695,6 +816,12 @@ def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
             if elapsed >= 0:
                 open_decl.update(wall_s=elapsed, timing_basis="through last captured event",
                                  timing_line=number, timing_t=event["t"])
+        if "preforce" in event:
+            if ev == "decl-end" or (ev in ("convert", "gc") and event["decl"] is not None):
+                if open_decl is not None:
+                    open_decl.update(preforce=event["preforce"], preforce_line=number)
+            else:
+                outside = {"line": number, "envelope": event["preforce"]}
         if ev == "probe":
             if number != first_number:
                 raise Refused(f"probe line {number}: a second probe line (the first at line {first_number})")
@@ -702,6 +829,8 @@ def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
             if open_decl is not None:
                 raise Refused(f"probe lines {open_decl['start_line']} and {number}: two start lines open")
             open_decl = _declaration(event, number)
+            if fmt == 4:
+                open_decl.update(preforce=None, preforce_line=None)
             declarations.append(open_decl)
             seen_start = True
         elif ev == "decl-end":
@@ -716,7 +845,7 @@ def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
             )
             open_decl = None
         elif ev == "convert":
-            if not seen_start:
+            if not seen_start and fmt != 4:
                 raise Refused(f"probe line {number}: a conversion line before any declaration's start line")
             if event["decl"] is None:
                 if open_decl is not None:
@@ -744,11 +873,18 @@ def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
                 started = open_phases.pop(event["phase"])[0]
                 phases.append({"phase": event["phase"], "start_line": started, "end_line": number,
                                "wall_s": event["wall_s"], "cpu_s": event["cpu_s"], "exn": event["exn"]})
+                if fmt == 4:
+                    phases[-1]["preforce"] = event["preforce"]
     if open_decl is not None and open_decl["last_gc"] is not None:
         gc = open_decl["last_gc"]
         open_decl.update(words={w: gc[w] for w in _WORDS}, proc={p: gc[p] for p in _PROC}, stuck=gc["decl_stuck"],
                          conv=gc["decl_conv"])
-    return _Fold(fmt, declarations, open_decl, phases, sorted(open_phases), gc_lines, lost)
+    preforce = None
+    if fmt == 4:
+        header = events[0][1]
+        preforce = {"schema": header["preforce_schema"], "env_limit": header["preforce_env_limit"],
+                    "counter_max": header["preforce_counter_max"], "outside": outside}
+    return _Fold(fmt, declarations, open_decl, phases, sorted(open_phases), gc_lines, lost, preforce)
 
 
 def read_probe(output_text: object, samples_text: object, record: object) -> dict:
@@ -756,7 +892,7 @@ def read_probe(output_text: object, samples_text: object, record: object) -> dic
     diagnostic capture (5.10) and ``no record`` (row 10); output that is not text, ``not a probe run`` (row 3) and probe
     lines in a run whose record says it is no probe build; then :func:`_fold`'s refusals, the probe header first; then a
     slowest declaration's share of the run's wall that is not :func:`_num`'s finite number, naming its timing line; then
-    :func:`read_samples`'s refusals."""
+    :func:`read_samples`'s refusals. A format-4 read adds the top-level ``preforce`` census object (:func:`_fold`)."""
     doc = _record(record)
     lines, probe_lines = _probe_lines(output_text)
     if doc["probe"] is not True:
@@ -811,20 +947,24 @@ def read_probe(output_text: object, samples_text: object, record: object) -> dic
         },
         "phases": fold.phases, "open_phases": fold.open_phases, "gc_lines": fold.gc_lines, "lost_lines": fold.lost_lines,
         "samples": read_samples(samples_text),
+        **({} if fold.preforce is None else {"preforce": fold.preforce}),
     }
 
 
 def read_native_capture(output_text: object) -> dict:
-    """The fold of a native capture's probe lines (``bench/schedule_probe``'s standard error; PROBE.md, "H1 capture
-    surface" and "GC capture"), which has no record: ``format`` (the probe format), ``declarations`` (with their
-    conversions and last ``gc`` line), ``phases``, ``open_phases``, ``gc_lines`` and ``lost_lines``. It names no run
-    id, sample, verdict, run directory or censoring, and no declaration is ``censored`` or ``ended by``: the capture's
-    stdout and exit status are separate facts that its caller keeps, and ``x4_record.row17_evidence`` gives it no
-    evidence. :class:`Refused` for output that is not text, ``not a probe run``, and :func:`_fold`'s refusals."""
+    """The fold of a native capture's probe lines (the standard error of ``bench/schedule_probe`` or
+    ``bench/preforce_probe``; PROBE.md, "H1 capture surface", "GC capture" and "Native census rows"), which has no
+    record: ``format`` (the probe format), ``declarations`` (with their conversions and last ``gc`` line), ``phases``,
+    ``open_phases``, ``gc_lines`` and ``lost_lines``, and for format 4 the top-level ``preforce`` census object. It
+    names no run id, sample, verdict, run directory or censoring, and no declaration is ``censored`` or ``ended by``:
+    the capture's stdout and exit status are separate facts that its caller keeps, and ``x4_record.row17_evidence``
+    gives it no evidence. :class:`Refused` for output that is not text, ``not a probe run``, and :func:`_fold`'s
+    refusals."""
     _lines, probe_lines = _probe_lines(output_text)
     fold = _fold(probe_lines)
     return {"format": fold.format, "declarations": fold.declarations, "phases": fold.phases,
-            "open_phases": fold.open_phases, "gc_lines": fold.gc_lines, "lost_lines": fold.lost_lines}
+            "open_phases": fold.open_phases, "gc_lines": fold.gc_lines, "lost_lines": fold.lost_lines,
+            **({} if fold.preforce is None else {"preforce": fold.preforce})}
 
 
 def _quoted(lines: list[str], declaration: Mapping) -> str:
@@ -861,8 +1001,8 @@ def _percent(share: float, what: str) -> str:
 
 def _stages(conv: Mapping) -> tuple:
     """The stages of a conversion aggregate in its format's order (:data:`STAGES_BY_FORMAT`). The reader checked the
-    aggregate against its run's format, so its ``stage_s`` keys are exactly format 3's or format 2's. The order never
-    comes from the mapping, whose keys a JSON round trip with ``sort_keys`` reorders."""
+    aggregate against its run's format, so its ``stage_s`` keys are exactly format 3's or format 2's, which format 4
+    keeps. The order never comes from the mapping, whose keys a JSON round trip with ``sort_keys`` reorders."""
     keys = set(conv["stage_s"])
     for stages in STAGES_BY_FORMAT.values():
         if keys == set(stages):
@@ -931,9 +1071,10 @@ def profile_md(reads: Sequence[Mapping], *, top: int = 10) -> str:
     stage that spent the most of the slowest declaration's conversions, the machine's failure reasons, its GC
     counters, the peak and the stack, its stuck constants), then per run, under a title that names its run id and
     sample, its ``top`` slowest declarations. Two samples of one run are two rows and two sections, never one. A cause
-    with no counters measured is marked ``hypothesis``. Reads of probe formats 2 and 3 mix: each declaration's stages
-    are its own format's, in that format's order, so format 3's short pass is never format 2's single machine, and
-    format 3's machine reasons and steps are marked ``(both machine passes)``."""
+    with no counters measured is marked ``hypothesis``. Reads of probe formats 2, 3 and 4 mix: each declaration's
+    stages are its own format's, in that format's order, so format 3's short pass is never format 2's single machine,
+    and format 3's machine reasons and steps are marked ``(both machine passes)``. A format-4 read gives format 2's
+    cells: its census counts are ``bench/preforce_read.py``'s, not the profile's."""
     out = ["# Profile of the probe runs (plan.md v20, T4, R1)", "",
            "| Object | Sample | Run directory | Job | Ended | Wall s | Declarations | Slowest measured | Seconds | Observed share | Censored "
            "in progress | Stage | Machine reasons | GC (minor/major words, collections, top heap words) | Peak B | "

@@ -470,12 +470,12 @@ def test_check_inputs_test_cap_with_its_label(world):
         assert world.host.children[-1].time_cap == seconds
 
 
-def _probe_run(world, names, *, sample=1, pod="probe-pod", obj=FAST, build=None):
+def _probe_run(world, names, *, sample=1, pod="probe-pod", obj=FAST, build=None, output=None):
     """A finished probe run of ``obj`` (FAST) at ``build`` (F's) of ``sample``, written by check_run itself, whose
-    output names ``names``; its run id."""
+    output names ``names``, or is ``output`` (probe lines of a real capture); its run id."""
     world.probe = True
     lines = [f"{cr.PROBE_PREFIX}{json.dumps({'ev': 'decl-start', 'name': name, 'pos': i})}" for i, name in enumerate(names)]
-    world.host.output_text = "\n".join([*lines, "Environment is well-formed"]) + "\n"
+    world.host.output_text = output or "\n".join([*lines, "Environment is well-formed"]) + "\n"
     config = world.config(world.runs(objects=(obj,), sample=sample, build=build), build=build)
     assert world.job(config, pod=pod).run_one(config["runs"][0]).kind == "recorded"
     world.probe, world.host.output_text = False, "Environment is well-formed\n"
@@ -1442,9 +1442,15 @@ def test_sample_identity_table(world, row, capsys, fakes, store, tmp_path):
     SAMPLE_IDENTITY_ROWS[row](world, SimpleNamespace(capsys=capsys, fakes=fakes, store=store, tmp_path=tmp_path))
 
 
+#: The real format-4 captures (plan v31, G1 census) whose probe lines a format-4 probe run's output holds, and the
+#: declaration that the first names in a decl-start line and the second never names.
+PREFORCE_CAPTURES = ("probe/preforce-v4/control_positive.stderr", "probe/preforce-v4/control_blind.stderr")
+PREFORCE_DECL = "control_positive.bet2428_positive"
+
 SAMPLE_PROBE_ROWS = (
     "I14: declarations of samples 2 and 3 on the full-object probe of sample 1",
     "I14: a declaration of sample 1 on a full-object probe of sample 2",
+    "I14: a declaration of sample 2 on a format-4 probe of the same build and object",
     "I15: a probe of another build",
     "I15: a probe of another build whose commit shares the build's first 12 hex",
     "I15: a probe of another object",
@@ -1453,7 +1459,14 @@ SAMPLE_PROBE_ROWS = (
     "I15: a probe record whose wall seconds no float holds (numeric_overflow)",
     "I15: a declaration the probe did not reach",
     "I15: the probe's directory holds another sample's record",
+    "I15: a format-4 probe of another build",
+    "I15: a declaration the format-4 probe did not reach",
 )
+
+
+def _preforce_output(capture: str) -> str:
+    """A format-4 probe run's output: the probe lines of a real capture (``capture``), then Rocq's success line."""
+    return (STORE / capture).read_text(encoding="utf-8") + "Environment is well-formed\n"
 
 
 @pytest.mark.parametrize("row", SAMPLE_PROBE_ROWS)
@@ -1462,7 +1475,31 @@ def test_sample_probe_admission(world, row):
     declaration run of any sample is admitted on a finished full-object probe of the same build and object, of any
     sample, that names the declaration in a ``decl-start`` line; it is refused (``declaration``, no ``rocq``) for a
     probe of another build or object, a probe that does not read, a declaration the probe did not reach, or a probe
-    directory whose record is another run's. Probes and records are check_run's own, configs ``render_job``'s."""
+    directory whose record is another run's. Probes and records are check_run's own, configs ``render_job``'s. Plan
+    v31 (G1 census): the same holds for a probe of format 4, whose output holds the probe lines of a real format-4
+    capture: admitted at the same build and object, refused at another build or for a declaration it never reached."""
+    if row.startswith("I14: a declaration of sample 2 on a format-4 probe"):
+        probe = _probe_run(world, names=(), output=_preforce_output(PREFORCE_CAPTURES[0]))
+        config, run = _sampled(world, 2, kind="declaration", declaration=PREFORCE_DECL)
+        job, pod = FRESH[2]
+        assert world.job(config, pod=pod, job=job).run_one(run) == cr.Outcome("recorded")
+        record = world.record(run["run_id"], pod=pod)
+        assert (record["input_refused"], record["sample"], record["declaration_probe_run"]) == (None, 2, probe)
+        assert probe == HISTORICAL_RUN_ID and len(_ran(world)) == 1
+        return
+    if "format-4" in row:
+        config, run = _sampled(world, 2, kind="declaration", declaration=PREFORCE_DECL)
+        if row == "I15: a format-4 probe of another build":
+            _probe_run(world, names=(), output=_preforce_output(PREFORCE_CAPTURES[0]))
+            other = world.other_build("0123456789abcdef" * 2 + "01234567")
+            run["probe_run"] = _probe_run(world, names=(), pod="other-probe-pod", build=other,
+                                          output=_preforce_output(PREFORCE_CAPTURES[0]))
+        else:
+            _probe_run(world, names=(), output=_preforce_output(PREFORCE_CAPTURES[1]))
+        assert world.job(config).run_one(run) == cr.Outcome("recorded")
+        record = world.record(run["run_id"])
+        assert (record["input_refused"], record["sample"], _ran(world)) == ("declaration", 2, [])
+        return
     if row.startswith("I14: declarations"):
         probe = _probe_run(world, names=(DECL,))
         for sample in (2, 3):
