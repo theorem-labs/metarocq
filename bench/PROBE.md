@@ -12,8 +12,11 @@ the probe lines, are the base's. `safechecker-plugin/probe_patch.py` writes them
 
 Only when the variable `BET2428_PROBE` is exactly `1` in the environment of the Rocq process when the plugin is
 loaded (`Bet2428_probe.on`, read once). Unset, empty or any other value: the probe prints nothing, and each hook
-costs a boolean test. `BET2428_PROBE_ALL=1`, with the probe on, removes the conversion-output filter only in the
-schedule capture harness. Ordinary probes retain the >=1 s/refusal filter. Neither variable selects a solver.
+costs a boolean test. `BET2428_PROBE_ALL=1`, with the probe on, removes the conversion-output filter: every
+conversion prints a `convert` line. The plugin reads this variable in any process that loads it; nothing in the
+plugin limits it to the harness. Only the commands that run the capture targets of `bench/schedule_probe/`,
+`capture` and `capture-gc` (below), set it. Ordinary probes leave it unset and keep the >=1 s/refusal filter.
+Neither variable selects a solver.
 
 ## The form of a line
 
@@ -256,9 +259,10 @@ censored run is its evidence for R1.
 
 `safechecker-plugin/clean_extraction.sh` runs `python3 probe_patch.py src` after the extraction and on each later
 build. Each rewrite must occur exactly once, or already be present exactly once; missing or ambiguous anchors and
-partly patched files refuse before writing. The machine rewrites pin all ten `cbn_why` constructors. Patch tests
-use the frozen real F extraction for unchanged entry points and the candidate's real extraction for new entry
-points; an absent candidate artifact is not extraction validation.
+partly patched files refuse before writing. The machine rewrites pin all ten `cbn_why` constructors. The patch tests
+require two real extractions and fail, never skip, without either. The patch and cleanup checks run the production
+`probe_patch.py` and `clean_extraction.sh` over the candidate's extraction. F's frozen extraction lacks the new entry
+points: the patch must refuse it and write no file.
 
 The pinned candidate extraction in the patch tests is workbench `45880eb9ea16`, request 2, based on F. Its source
 tarball sha256 is `2f15817d81e24743f73ac13cab12f23e7bfcc5723a93f36ea82ddc00b991d7c9`; the output archive is
@@ -284,10 +288,10 @@ Each hook is a statement of type `unit` placed before the expression it precedes
 argument (`phase`, `fresh_done`). The value that each function returns is the value that F's extraction returns.
 
 `bench/test_probe_patch.py` also scans OCaml brackets outside nested comments, strings and character literals.
-Each rewrite must preserve its original bracket balance and lowest depth. F's complete files and their patched
-copies must have balanced brackets and every top-level phrase at depth zero. Dropping one `)` from a rewrite must
-fail these checks; the test includes the missing `)` in the declaration rewrite that made the `cd5d0867` build fail.
-These are lexical checks, not an OCaml parser or typechecker.
+Each rewrite must preserve its original bracket balance and lowest depth. The candidate's complete files and their
+patched copies must have balanced brackets and every top-level phrase at depth zero. Dropping one `)` from a rewrite
+must fail these checks; the test includes the missing `)` in the declaration rewrite that made the `cd5d0867` build
+fail. These are lexical checks, not an OCaml parser or typechecker.
 
 ## H1 capture surface
 
@@ -313,14 +317,19 @@ typing witness and no `convert` example.
 A second run without either probe variable must print the same verdict and no stderr. No event sequence is
 manufactured.
 
-The target also runs a tiny synthetic `MetaRocq SafeCheck`, without PROBE_ALL. Raw stdout/stderr, exits, commands,
-source hashes and raw-output hashes go to `/scratch/out/schedule-probe/`. Build.sh retains `capture.log` and
-`capture.exit` even when the target fails; a missing target or any capture failure gives deterministic build exit
-38. `publication.py` includes the raw `schedule-probe/` files in one immutable build attempt, before its `build.json`
+Before the S rows, the target runs a tiny synthetic `MetaRocq SafeCheck`, without PROBE_ALL. Raw stdout/stderr,
+exits, commands, source hashes and raw-output hashes go to `/scratch/out/schedule-probe/`. Each line of
+`commands.txt` is the command value that the target executes next. `source-sha256.txt` is written before the tiny
+run. When the tiny run fails, the target stops before the S rows: it keeps the tiny run's exit, stdout and stderr,
+writes `raw-sha256.txt` over the files that exist, and fails. Build.sh retains `capture.log` and `capture.exit`
+even when the target fails; a missing target or any capture failure gives deterministic build exit 38.
+`publication.py` includes the raw `schedule-probe/` files in one immutable build attempt, before its `build.json`
 and the final `complete.json` reference. Capture or publication failure retains partial outputs under the build
-prefix's `failed/<pod>/schedule-probe/`, without a success marker. Readers resolve that one complete attempt;
-`host_ops` recognizes `<commit>-schedule-capture` and `<commit>-test-suite-schedule-capture` and binds their commit
-for immutable and historical direct layouts.
+prefix's `failed/<pod>/schedule-probe/`, without a success marker. A failed upload of the attempt, or of the
+retained `schedule-probe/` files, ends the pod with exit 4. Exit 4 is retryable: with `backoffLimit` 3, the Job can
+start up to three more pods, each a cold build, within its `activeDeadlineSeconds`. Readers resolve that one
+complete attempt; `host_ops` recognizes `<commit>-schedule-capture` and `<commit>-test-suite-schedule-capture` and
+binds their commit for immutable and historical direct layouts.
 
 Run no compiler or capture in an issue pod. The implementer must run H1 compilation/linking and capture, then
 preserve the real outputs with their command/build provenance and sha256 in the private fixture store. Only then

@@ -224,9 +224,11 @@ BUILD_RESOURCES = ("16", "64Gi", "64Gi")
 BUILD_SCRATCH = "48Gi"
 
 
-def _build_env(commit: str, *, with_test_suite: bool, source_sha256: str, added_tests: tuple[str, ...] = ()) -> list:
+def _build_env(commit: str, *, with_test_suite: bool, schedule_capture: bool, source_sha256: str,
+               added_tests: tuple[str, ...] = ()) -> list:
     """The build's variables before the pod reports' (H1-F.yaml's, with ``WITH_TEST_SUITE``, ``IN`` and ``DEST``, and
-    with the test-suite ``ADDED_TESTS``, the added targets space-separated, empty for none)."""
+    with the test-suite ``ADDED_TESTS``, the added targets space-separated, empty for none). A schedule capture adds
+    ``SCHEDULE_CAPTURE=1`` and has its own ``DEST``."""
     return [
         _value("BASH_ENV", ""),
         _value("HOST", HOST),
@@ -239,8 +241,9 @@ def _build_env(commit: str, *, with_test_suite: bool, source_sha256: str, added_
         _field("NODE_NAME", "spec.nodeName"),
         _value("WITH_TEST_SUITE", "1" if with_test_suite else "0"),
         _value("IN", host_ops.gs(host_ops.BUILD_INPUTS.rstrip("/"))),
-        _value("DEST", host_ops.gs(host_ops.build_output(commit, with_test_suite))),
+        _value("DEST", host_ops.gs(host_ops.build_output(commit, with_test_suite, schedule_capture=schedule_capture))),
         *([_value("ADDED_TESTS", " ".join(added_tests))] if with_test_suite else []),
+        *([_value("SCHEDULE_CAPTURE", "1")] if schedule_capture else []),
     ]
 
 
@@ -262,16 +265,12 @@ def build_manifest(
     if schedule_capture and planted is not None:
         raise Refused("schedule capture takes no planted mode")
     env = [
-        *_build_env(commit, with_test_suite=with_test_suite, source_sha256=source_sha256, added_tests=added_tests),
+        *_build_env(commit, with_test_suite=with_test_suite, schedule_capture=schedule_capture,
+                    source_sha256=source_sha256, added_tests=added_tests),
         *_reports_env(podreport_sha256, planted),
         *host_ops.helper_env("publication.py", "PUBLICATION"),
         *(host_ops.helper_env("k3_inventory.py", "K3_INVENTORY") if with_test_suite else []),
     ]
-    if schedule_capture:
-        env.append(_value("SCHEDULE_CAPTURE", "1"))
-        for entry in env:
-            if entry["name"] == "DEST":
-                entry["value"] = host_ops.gs(host_ops.build_output(commit, with_test_suite, schedule_capture=True))
     return _job(
         BUILD,
         generate_name=f"{NAME_PREFIX}build-{commit[:12]}-",
@@ -289,7 +288,7 @@ def workbench_manifest(commit: str, *, source_sha256: str, podreport_sha256: str
     """The workbench Job of ``commit``, before its intent stamp: the build Job's shape without the build's patch,
     test-suite and outputs (``BUILD_ONLY_ENV``), with the workbench's folders (``WB_IN``, ``WB_OUT``), its loop's stop
     and poll (``WB_SECONDS``, ``WB_POLL``), its own name and deadline, no retry, and the disruption rule alone."""
-    shared = _build_env(commit, with_test_suite=False, source_sha256=source_sha256)
+    shared = _build_env(commit, with_test_suite=False, schedule_capture=False, source_sha256=source_sha256)
     env = [
         *(entry for entry in shared if entry["name"] not in BUILD_ONLY_ENV),
         _value("WB_IN", host_ops.gs(workbench.IN_PREFIX.rstrip("/"))),

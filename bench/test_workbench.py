@@ -6,8 +6,8 @@ written out and run with ``python3`` on temporary trees, as the Job runs it; eac
 jj, gcloud and kubectl are fakes that answer in the shapes those tools print: jj 0.46's ``diff --name-only`` and
 ``--summary`` (measured on a scratch repository, 2026-12-06), gcloud 594's wording for an absent object and a failed
 precondition, and the builds-bet pod list of ``fixtures/nodes/pods-builds-bet.json``. A wait test that needs exact
-seconds gives wait a fake clock. A wait test that reads the log again gives wait a sleep that records each pause, or
-sets no pause: no test sleeps. workbench.sh's ``request`` and ``loop`` run in bash with a local folder as the bucket
+seconds gives wait a fake clock. A wait test that reads the log again gives wait a sleep that records each pause: no
+test sleeps. workbench.sh's ``request`` and ``loop`` run in bash with a local folder as the bucket
 (a stand-in for gcs.py with its command line and exit codes) and stand-ins for ``timeout``, ``sleep`` and ``date``: no
 test reaches gs:// or a cluster, makes a process group or sends a signal.
 """
@@ -862,18 +862,15 @@ def read_seconds(tmp_path: Path, popen: Popen) -> list:
     return [float(argv[2]) for argv, _ in popen.calls]
 
 
-def test_wait_reads_the_log_again_when_kubectl_ends_with_0_before_the_line(tmp_path, helper, monkeypatch):
+def test_wait_reads_the_log_again_when_kubectl_ends_with_0_before_the_line(tmp_path, helper):
     """No refusal and no local log at the read that ended with exit 0: the second read finds the end line, and wait
     ends as for any completed request."""
-    # This test gives wait no sleep and sets no pause, so that it does not sleep: it runs against the module before
-    # the fix as well (8bb102f3), whose main takes no sleep and which has no pause (raising=False).
-    monkeypatch.setattr(wb, "PAUSE_SECONDS", 0, raising=False)
     log = b"native capture done\n"
     fakes = Fakes(kubectl=answer(out=PODS), **{f"cat {OUT}12/exit.json": answer(out=exit_json(helper, tmp_path, 12, 2, 33)),
                                                f"cat {OUT}12/log.txt": answer(out=log)})
     first, second = Stream(PARTIAL, 0), Stream(LOG, 141)
     popen = Popen(first, second)
-    code, lines = wait_main(tmp_path, fakes, popen)
+    code, lines = wait_main(tmp_path, fakes, popen, sleep=[].append)
     assert code == 2, lines
     path = tmp_path / "bet2428-impl" / "wb-logs" / f"{INTENT}-12.log"
     assert path.read_bytes() == log

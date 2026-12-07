@@ -186,17 +186,22 @@ It refuses guard, workbench, report-TERM-test and planted modes. The renderer ad
 this mode and uses a separate destination, `<commit>[-test-suite]-schedule-capture/`; ordinary builds and the
 frozen format-2 F tarball are unchanged. After plugin install, build.sh runs
 `BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture`, with those variables on this command
-only. Missing target, harness link failure or a failed capture gives deterministic exit 38.
+only. Missing target, harness link failure or a failed capture gives deterministic exit 38. The plugin reads
+`BET2428_PROBE_ALL` in any process that loads it; only the commands that run `capture` and `capture-gc` set it.
 
 The harness calls actual extracted `convert` on schedule_rows' synthetic inputs, for S1–S7 and Conv/Cumul, and
 checks the saved ordinary/nested-fuel diagnostic and full-machine rescue. It uses real phase/declaration hooks,
-compares verdict output with the probe off, and also captures a tiny synthetic SafeCheck. Raw output, exits,
-commands and hashes are included as `schedule-probe/` files in the selected immutable build attempt. They upload
-before that attempt's `build.json` and the final `complete.json` reference. A capture or publication failure retains
-partial raw files under `<output>/failed/<pod>/schedule-probe/`, without publishing a success marker. Shared
-`host_ops` build-path resolution recognizes both capture suffixes and checks their encoded commit, including
-legacy direct layouts. No compiler runs in the issue pod. The implementer runs H1 capture and preserves its raw
-files and provenance privately before any format-3 parser/valid-fixture work; no successful traces are fabricated.
+compares verdict output with the probe off, and first captures a tiny synthetic SafeCheck. Raw output, exits,
+the commands as executed, and hashes are included as `schedule-probe/` files in the selected immutable build
+attempt. A failed tiny run stops the target before the S rows and keeps its exit, stdout, stderr,
+`source-sha256.txt` and `raw-sha256.txt`. The files upload before that attempt's `build.json` and the final
+`complete.json` reference. A capture or publication failure retains partial raw files under
+`<output>/failed/<pod>/schedule-probe/`, without publishing a success marker. A failed upload of the attempt, or of
+the retained `schedule-probe/` files, ends the pod with exit 4, which is retryable: with `backoffLimit` 3, the Job
+can start up to three more pods, each a cold build, within its deadline. Shared `host_ops` build-path resolution
+recognizes both capture suffixes and checks their encoded commit, including legacy direct layouts. No compiler runs
+in the issue pod. The implementer runs H1 capture and preserves its raw files and provenance privately before any
+format-3 parser/valid-fixture work; no successful traces are fabricated.
 
 The S-row processes end before the writer's first 30-s `gc` line, so their captures hold no `gc` line. A separate
 target, `BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-gc GC_CAPTURE_DIR=<dir>`, run by
@@ -660,15 +665,23 @@ without the store fails (it is never skipped).
 
 ## The probe build: `PROBE.md`, `../safechecker-plugin/probe_patch.py`
 
-Plan.md v20, T2 and C1. The probe build is the base (F, or a later head merged with this branch) with hooks that
-only print, and only when `BET2428_PROBE=1` reaches the `rocq` process (`render_job.py --probe` sets it). The hooks
-are written into the extracted OCaml after extraction by `safechecker-plugin/probe_patch.py`, which
-`safechecker-plugin/clean_extraction.sh` runs: each text it rewrites must be found exactly once, else the build stops.
-No Rocq source and no proof changes. The module the hooks call is `safechecker-plugin/src/bet2428_probe.ml`;
-`PROBE.md` is the format of every line it prints, written before its writer and its reader (`probe_read.py`, plan
-5.4). `test_probe_patch.py` runs the patch over F's real extracted files, read from `BET2428_EXTRACTED_SRC` (the
-`src/` of `extracted-src.tar.gz` of F's build, `results/BET-2428/bench/build-outputs/66799c56d6f73adcaef876c1328b96e2180c5837/`),
-each pinned by its sha256; with the variable unset the test fails, it never skips.
+Plan.md v20, T2 and C1; plan.md v27, G1. The current probe build is this branch's head: F with the candidate
+conversion schedule (`3d91392c`, merged at `925fb26e`), plus hooks that only print, and only when `BET2428_PROBE=1`
+reaches the `rocq` process (`render_job.py --probe` sets it). `safechecker-plugin/probe_patch.py` writes the hooks
+into the extracted OCaml after extraction, and `safechecker-plugin/clean_extraction.sh` runs it: each text it
+rewrites must be found exactly once, else the build stops. The patch needs the candidate's new entry points, so it
+refuses F's extraction; F's frozen format-2 probe tarball is never rebuilt. The hooks change no Rocq source and no
+proof. The module the hooks call is `safechecker-plugin/src/bet2428_probe.ml`; `PROBE.md` is the format of every
+line it prints, written before its writer and its reader (`probe_read.py`, plan 5.4).
+
+`test_probe_patch.py` requires two real extractions, each file pinned by its sha256. With either variable unset, the
+test fails; it never skips.
+
+- F's extraction, from `BET2428_EXTRACTED_SRC` (the `src/` of `extracted-src.tar.gz` of F's build,
+  `results/BET-2428/bench/build-outputs/66799c56d6f73adcaef876c1328b96e2180c5837/`): the patch must refuse it and
+  write no file.
+- The unpatched candidate extraction, from `BET2428_CANDIDATE_EXTRACTED_SRC` (`PROBE.md`, "Where the hooks are"):
+  the patch and cleanup checks run the production `probe_patch.py` and `clean_extraction.sh` over it.
 
 ## The probe's reading: `probe_read.py`
 

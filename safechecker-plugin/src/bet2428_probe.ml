@@ -5,8 +5,10 @@ let on = match Sys.getenv_opt "BET2428_PROBE" with Some "1" -> true | _ -> false
 let all = on && Sys.getenv_opt "BET2428_PROBE_ALL" = Some "1"
 
 (* Probe errors stay inside the observer. Critical runtime/control exceptions, as defined
-   by [CErrors.noncritical], propagate with their backtrace. [observing] keeps the GC alarm
-   from writing a line inside a hook. *)
+   by [CErrors.noncritical], propagate with their backtrace. [observing] is true while a hook
+   or a line runs. The GC alarm writes nothing then, so that its line can neither take a
+   [seq] out of order nor be written inside another line; it tries again at the end of the
+   next major cycle. *)
 let observing = ref false
 let observe f =
   let previous = !observing in
@@ -30,11 +32,6 @@ let cpu () = Sys.time ()
 
 (* The [seq] of the next line. *)
 let seq = ref 0
-
-(* [true] while a line is being made.  The GC alarm prints nothing then, so that its line can
-   neither take a [seq] out of order nor be written inside another line; it tries again at the
-   end of the next major cycle. *)
-let writing = ref false
 
 let add_json_string b s =
   Buffer.add_char b '"';
@@ -72,12 +69,10 @@ let f_null w k = key w k; Buffer.add_string w.b "null"
 let f_obj w k f = key w k; obj w f
 
 (* One line: the prefix, then [{"ev", "seq", "t", <fields>}], written in one [output_string] and
-   flushed.  A write that fails with [Sys_error] loses the line and keeps its [seq], so the
-   reader sees a gap. *)
+   flushed.  Any noncritical exception while the line is made or written, from [fields] or from
+   the write, loses the line after it took its [seq], so the reader sees a gap. *)
 let line ~t ev fields =
   observe (fun () ->
-  writing := true;
-  Fun.protect ~finally:(fun () -> writing := false) @@ fun () ->
   let current_seq = !seq in
   incr seq;
   let w = { b = Buffer.create 512; first = true } in
@@ -352,7 +347,15 @@ let m_ran = ref false
 
 let is_machine stage = stage = 1 || stage = 3
 
-let attempt_obj w stage ~active ~now =
+(* The one reader of [machine_ticks]: the steps so far of the open attempt [stage] while it is a
+   machine attempt whose entry has not answered; -1 otherwise. After the answer, its steps are
+   in [attempts] and in the accumulators, so they are never counted twice. *)
+let live_ticks stage = if is_machine stage && not !m_ran then !machine_ticks else -1
+
+(* One attempt's six fields, with the [seconds] and [steps] (negative: null) that the caller
+   gives: a completed attempt's own, or the open attempt's so far ([active]: no answer and no
+   why yet). *)
+let attempt_obj w stage ~active ~seconds ~steps =
   let a = attempts.(stage) in
   obj w (fun () ->
       f_str w "stage" stage_names.(stage);
@@ -362,15 +365,16 @@ let attempt_obj w stage ~active ~now =
         f_str w "answer" a.answer;
         if a.reason = "" then f_null w "why" else f_str w "why" a.reason
       end;
-      f_secs w "seconds" (if active then elapsed now attempt_started.(0) else a.seconds);
-      let steps = if active && is_machine stage && not !m_ran then !machine_ticks else a.steps in
+      f_secs w "seconds" seconds;
       if steps < 0 then f_null w "steps" else f_int w "steps" steps)
 
-let add_attempts w count now =
+(* The first [count] attempts, all completed. *)
+let add_attempts w count =
   key w "attempts";
   Buffer.add_char w.b '['; w.first <- true;
   for stage = 0 to count - 1 do
-    sep w; attempt_obj w stage ~active:false ~now
+    let a = attempts.(stage) in
+    sep w; attempt_obj w stage ~active:false ~seconds:a.seconds ~steps:a.steps
   done;
   Buffer.add_char w.b ']'; w.first <- false
 
@@ -395,35 +399,33 @@ let conv_rhs = ref no_term
 
 let gc_line now =
   line ~t:now "gc" @@ fun w ->
+  let st = !conv_stage in
+  let live = live_ticks st in
   (match !phases with p :: _ -> f_str w "phase" p | [] -> f_null w "phase");
   add_decl_ref w;
   (match !cur_decl with
    | Some d ->
      f_secs w "decl_s" (now -. d.t0);
      add_conv w "decl_conv" decl_acc;
-     (* Completed machine answers are already in the declaration accumulator. *)
-     f_int w "decl_steps"
-       (decl_acc.steps_sum + (if is_machine !conv_stage && not !m_ran then !machine_ticks else 0));
+     (* Answered machine steps are already in the declaration accumulator. *)
+     f_int w "decl_steps" (decl_acc.steps_sum + max 0 live);
      add_stuck w "decl_stuck" decl_acc
    | None ->
      f_null w "decl_s"; f_null w "decl_conv"; f_null w "decl_steps"; f_null w "decl_stuck");
-  let st = !conv_stage in
   if st >= 0 then begin
+    let seconds = elapsed now attempt_started.(0)
+    and steps = if live >= 0 then live else attempts.(st).steps in
     f_str w "conv_stage" stage_names.(st);
-    f_secs w "conv_s" (conversion_seconds st +. elapsed now attempt_started.(0));
-    f_secs w "conv_stage_s" (elapsed now attempt_started.(0));
-    f_int w "conv_steps"
-      (conversion_steps st +
-       (if is_machine st then
-          if !m_ran then max 0 attempts.(st).steps else !machine_ticks
-        else 0));
-    add_attempts w st now;
-    key w "active_attempt"; attempt_obj w st ~active:true ~now;
+    f_secs w "conv_s" (conversion_seconds st +. seconds);
+    f_secs w "conv_stage_s" seconds;
+    f_int w "conv_steps" (conversion_steps st + max 0 steps);
+    add_attempts w st;
+    key w "active_attempt"; attempt_obj w st ~active:true ~seconds ~steps;
     head_obj w "conv_lhs_head" !conv_lhs;
     head_obj w "conv_rhs_head" !conv_rhs
   end else begin
     f_null w "conv_stage"; f_null w "conv_s"; f_null w "conv_stage_s"; f_null w "conv_steps";
-    add_attempts w 0 now; f_null w "active_attempt";
+    add_attempts w 0; f_null w "active_attempt";
     f_null w "conv_lhs_head"; f_null w "conv_rhs_head"
   end;
   let g = Gc.quick_stat () in
@@ -435,10 +437,11 @@ let gc_line now =
   f_int w "top_heap_words" g.Gc.top_heap_words;
   add_proc w
 
-(* Called at the end of each major cycle, outside a line or a hook. Probe errors stay here;
-   a critical exception comes out at this allocation as it would without the probe. *)
+(* Called at the end of each major cycle. It writes nothing while a hook or a line runs
+   ([observing]). Probe errors stay here; a critical exception comes out at this allocation as
+   it would without the probe. *)
 let on_alarm () =
-  if not !writing && not !observing then
+  if not !observing then
     observe (fun () ->
       let now = wall () in
       if now -. last_gc.(0) >= 30.0 then begin last_gc.(0) <- now; gc_line now end)
@@ -599,7 +602,7 @@ let conv_end ~refused ~fuel heads =
           f_str w "stage" stage_names.(stage);
           f_str w "result" (if refused then "refused" else "ok");
           f_bool w "fuel" fuel; f_secs w "s" s;
-          add_attempts w (stage + 1) now;
+          add_attempts w (stage + 1);
           f_secs w "syntactic_s" attempts.(0).seconds;
           if stage >= 1 then
             f_secs w "machine_s" (attempts.(1).seconds +. attempts.(3).seconds)

@@ -1,13 +1,16 @@
 """Probe patch checks over real extracted OCaml; no generated candidate or successful trace fixtures.
 
-BET2428_EXTRACTED_SRC names F's frozen src/ (build bet2428-bench-build-66799c56d6f7-d55f4,
-gs://theorem-build-io/results/BET-2428/bench/build-outputs/66799c56d6f73adcaef876c1328b96e2180c5837/
-extracted-src.tar.gz). F_SHA256 is unchanged. Without a candidate, tests exercise common hooks on F and assert
-that the production patch/clean_extraction refuse F's old schedule without writing.
+Both real extractions are required. With either variable unset, or naming no directory, the module fails; it never
+skips.
 
-Set BET2428_CANDIDATE_EXTRACTED_SRC to a real, unpatched candidate src/ to run every patch and cleanup check
-through the production command line. This must be the implementer's actual extraction artifact, not a synthesized
-scheduler. OCaml syntax/type/link checks and raw captures run on H1, never in this pod.
+- BET2428_EXTRACTED_SRC names F's frozen src/ (build bet2428-bench-build-66799c56d6f7-d55f4,
+  gs://theorem-build-io/results/BET-2428/bench/build-outputs/66799c56d6f73adcaef876c1328b96e2180c5837/
+  extracted-src.tar.gz), each file pinned in F_SHA256. The patch refuses F's old schedule and writes nothing.
+- BET2428_CANDIDATE_EXTRACTED_SRC names the real, unpatched candidate src/, each file pinned in CANDIDATE_SHA256
+  (two differ from F's). It must be the implementer's actual extraction artifact, not a synthesized scheduler. The
+  patch and cleanup checks run the production command lines, probe_patch.py and clean_extraction.sh, over it.
+
+OCaml syntax/type/link checks and raw captures run on H1, never in this pod.
 """
 
 from __future__ import annotations
@@ -41,8 +44,7 @@ def _load_patch_module():
 
 
 pp = _load_patch_module()
-HAS_CANDIDATE = CANDIDATE_ENV in os.environ
-REWRITES = pp.REWRITES if HAS_CANDIDATE else pp.COMMON_REWRITES
+REWRITES = pp.REWRITES
 FILES = sorted({rw.file for rw in REWRITES})
 
 #: sha256 of each extracted file of F that the patch reads (from F's extracted-src.tar.gz).
@@ -75,7 +77,7 @@ def _extracted_dir(name: str) -> Path:
 
 
 F_SRC = _extracted_dir(ENV)
-SRC = _extracted_dir(CANDIDATE_ENV) if HAS_CANDIDATE else F_SRC
+CANDIDATE_SRC = _extracted_dir(CANDIDATE_ENV)
 
 
 def _sha256(data: bytes) -> str:
@@ -86,7 +88,7 @@ def _copy_inputs(dst: Path) -> dict[str, bytes]:
     dst.mkdir(parents=True, exist_ok=True)
     out = {}
     for name in FILES:
-        data = (SRC / name).read_bytes()
+        data = (CANDIDATE_SRC / name).read_bytes()
         (dst / name).write_bytes(data)
         out[name] = data
     return out
@@ -97,22 +99,8 @@ def _snapshot(directory: Path) -> dict[str, bytes]:
 
 
 def _run_patch(directory: Path) -> subprocess.CompletedProcess:
-    if HAS_CANDIDATE:
-        command = [sys.executable, str(PATCH), str(directory)]
-    else:
-        # Exercise the unchanged entry points on F without adding a baseline mode to
-        # the production patcher. F's frozen probe tarball is never rebuilt.
-        program = (
-            "import runpy, sys\nfrom pathlib import Path\n"
-            "p = runpy.run_path(sys.argv[1])\n"
-            "try:\n"
-            "    lines = p['apply'](Path(sys.argv[2]), p['COMMON_REWRITES'])\n"
-            "except p['Refused'] as error:\n"
-            "    print(f'probe_patch: refused: {error}', file=sys.stderr)\n"
-            "    sys.exit(1)\n"
-            "print('\\n'.join(lines))\n"
-        )
-        command = [sys.executable, "-c", program, str(PATCH), str(directory)]
+    """``probe_patch.py <directory>``: the production command line."""
+    command = [sys.executable, str(PATCH), str(directory)]
     return subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
 
 
@@ -261,10 +249,9 @@ def test_the_inputs_are_fs_extraction():
 
 
 def test_the_schedule_rewrites_need_the_pinned_candidate_extraction(tmp_path):
-    """With the candidate set, its files are the pinned real extraction; F's frozen files, without the new entry
-    points, refuse the whole patch before anything is written."""
-    if HAS_CANDIDATE:
-        assert {name: _sha256((SRC / name).read_bytes()) for name in CANDIDATE_SHA256} == CANDIDATE_SHA256
+    """The candidate's files are the pinned real extraction; F's frozen files, without the new entry points, refuse
+    the whole patch before anything is written."""
+    assert {name: _sha256((CANDIDATE_SRC / name).read_bytes()) for name in CANDIDATE_SHA256} == CANDIDATE_SHA256
     with pytest.raises(pp.Refused) as refusal:
         pp.plan(F_SRC)
     assert str(refusal.value) == (
@@ -286,7 +273,7 @@ def test_the_patch_makes_each_rewrite_in_its_function(tmp_path):
         text = patched[name].decode()
         expected = originals[name].decode()
         for rw in [rw for rw in REWRITES if rw.file == name]:
-            # Each text is found once in F's file; the patch replaces it, and only it.
+            # Each text is found once in the extracted file; the patch replaces it, and only it.
             assert expected.count(rw.before) == 1, (name, rw.name)
             expected = expected.replace(rw.before, rw.after)
             assert text.count(rw.after) == 1, (name, rw.name)
@@ -333,8 +320,8 @@ def test_each_rewrite_keeps_the_bracket_balance(rw):
 
 
 def test_the_patched_files_keep_every_top_level_phrase_at_depth_zero(tmp_path):
-    """Over F's real files, as the build patches them: every bracket closed, and each top-level phrase (``let``,
-    ``and``, ``type``, ``(** val``, ...) at depth 0 and as many of them as in F's file."""
+    """Over the candidate's real files, as the build patches them: every bracket closed, and each top-level phrase
+    (``let``, ``and``, ``type``, ``(** val``, ...) at depth 0 and as many of them as in the extracted file."""
     originals = _copy_inputs(tmp_path)
     assert _run_patch(tmp_path).returncode == 0
     for name in FILES:
@@ -463,9 +450,9 @@ def test_a_partly_patched_file_refuses(tmp_path):
     assert _snapshot(tmp_path) == before
 
 
-def _plugin_tree(tmp_path: Path) -> Path:
-    """A copy of the plugin directory as the extraction leaves it: ``clean_extraction.sh``, ``probe_patch.py`` and
-    ``src/`` with the extracted files under their capitalized names, beside ``template-rocq/_PluginProject.in``."""
+def _plugin_tree(tmp_path: Path, src: Path) -> Path:
+    """A copy of the plugin directory as the extraction ``src`` leaves it: ``clean_extraction.sh``, ``probe_patch.py``
+    and ``src/`` with the extracted files under their capitalized names, beside ``template-rocq/_PluginProject.in``."""
     plugin = tmp_path / "safechecker-plugin"
     (plugin / "src").mkdir(parents=True)
     (tmp_path / "template-rocq").mkdir()
@@ -474,7 +461,7 @@ def _plugin_tree(tmp_path: Path) -> Path:
     shutil.copy2(PATCH, plugin / "probe_patch.py")
     for name in sorted(F_SHA256):
         extracted = name[0].upper() + name[1:]
-        shutil.copy2(SRC / name, plugin / "src" / extracted)
+        shutil.copy2(src / name, plugin / "src" / extracted)
     return plugin
 
 
@@ -485,20 +472,23 @@ def _clean_extraction(plugin: Path) -> subprocess.CompletedProcess:
     )
 
 
-def test_clean_extraction_refuses_the_old_schedule_or_patches_the_real_candidate(tmp_path):
-    plugin = _plugin_tree(tmp_path)
+def test_clean_extraction_refuses_the_old_schedule_and_writes_nothing(tmp_path):
+    plugin = _plugin_tree(tmp_path, F_SRC)
     result = _clean_extraction(plugin)
-    if not HAS_CANDIDATE:
-        assert result.returncode == 1
-        assert result.stderr == (
-            "probe_patch: refused: pCUICCallByNeedEta.ml: rewrite 'budgeted machine answer, reason and steps' in cbn_run_budget: "
-            "the text to rewrite is found 0 times and its result 0 times (an extraction has 1 and 0; "
-            "a patched file has the result once and the text only inside it)\n"
-        )
-        assert {name: (plugin / "src" / name).read_bytes() for name in F_SHA256} == {
-            name: (F_SRC / name).read_bytes() for name in F_SHA256
-        }
-        return
+    assert result.returncode == 1
+    assert result.stderr == (
+        "probe_patch: refused: pCUICCallByNeedEta.ml: rewrite 'budgeted machine answer, reason and steps' in cbn_run_budget: "
+        "the text to rewrite is found 0 times and its result 0 times (an extraction has 1 and 0; "
+        "a patched file has the result once and the text only inside it)\n"
+    )
+    assert {name: (plugin / "src" / name).read_bytes() for name in F_SHA256} == {
+        name: (F_SRC / name).read_bytes() for name in F_SHA256
+    }
+
+
+def test_clean_extraction_patches_the_real_candidate(tmp_path):
+    plugin = _plugin_tree(tmp_path, CANDIDATE_SRC)
+    result = _clean_extraction(plugin)
     assert result.returncode == 0, result.stdout + result.stderr
     for rw in REWRITES:
         assert (plugin / "src" / rw.file).read_text().count(rw.after) == 1, (rw.file, rw.name)
@@ -508,7 +498,7 @@ def test_clean_extraction_refuses_the_old_schedule_or_patches_the_real_candidate
 
 
 def test_clean_extraction_fails_when_a_text_is_missing(tmp_path):
-    plugin = _plugin_tree(tmp_path)
+    plugin = _plugin_tree(tmp_path, CANDIDATE_SRC)
     rw = REWRITES[0]
     extracted = plugin / "src" / (rw.file[0].upper() + rw.file[1:])
     extracted.write_bytes(extracted.read_bytes().replace(rw.before.encode(), b""))

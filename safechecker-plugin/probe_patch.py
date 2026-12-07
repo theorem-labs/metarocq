@@ -21,7 +21,7 @@ build never runs without a hook. Exit 0 prints one line per rewrite, ``made`` or
 replaced through a temporary file in the same directory.
 
 Common anchors come from F's extraction (66799c56d6f7). The schedule anchors require the real candidate
-extraction; ``bench/test_probe_patch.py`` uses BET2428_CANDIDATE_EXTRACTED_SRC when that artifact is available.
+extraction, which ``bench/test_probe_patch.py`` reads from BET2428_CANDIDATE_EXTRACTED_SRC.
 """
 
 from __future__ import annotations
@@ -353,13 +353,9 @@ _REDUCER_AXIOM = Rewrite(
 """,
 )
 
-COMMON_REWRITES: tuple[Rewrite, ...] = (
+REWRITES: tuple[Rewrite, ...] = (
     _PHASES, _DECLS, _MACHINE, _TICK, _DELTA_MEMO, _DELTA_LOOKUP,
     _REDUCER_NO_DENOTATION, _REDUCER_NOT_LITERAL, _REDUCER_PARTIAL, _REDUCER_AXIOM,
-)
-
-REWRITES: tuple[Rewrite, ...] = (
-    *COMMON_REWRITES,
     _CONVERT, _CONVERT_SHORT, _CONVERT_ORACLE, _CONVERT_FULL, _CONVERT_END,
     _MACHINE_BUDGET,
 )
