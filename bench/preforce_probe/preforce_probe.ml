@@ -32,11 +32,18 @@ let app f x = Coq_tApp (f, x)
 
 let rec nat n = if n <= 0 then O else S (nat (n - 1))
 
-(* [n] >= 1 as a [BinNums.positive]: heap addresses and code keys. *)
+(* [n] >= 1 as a [BinNums.positive], the type of heap addresses ([cbn_haddr]). *)
 let rec pos n =
   if n <= 1 then BinNums.Coq_xH
   else if n land 1 = 0 then BinNums.Coq_xO (pos (n lsr 1))
   else BinNums.Coq_xI (pos (n lsr 1))
+
+(* [n] >= 1 as a [String2pos.positive], the type of code keys ([cbn_code]'s [cbn_c_entry] and
+   [cbn_c_path], the keys of [cbn_memo_add_entry]).  It is another type than [BinNums.positive]. *)
+let rec key n =
+  if n <= 1 then Metarocq_safechecker_plugin.String2pos.Coq_xH
+  else if n land 1 = 0 then Metarocq_safechecker_plugin.String2pos.Coq_xO (key (n lsr 1))
+  else Metarocq_safechecker_plugin.String2pos.Coq_xI (key (n lsr 1))
 
 (* ------------------------------------------------------------ the checker's environment *)
 
@@ -108,6 +115,7 @@ let converted ?(oracle = error_only) gamma t u =
   | Refused_c (NotCumulSmaller _) -> "NotCumulSmaller"
   | Refused_c (NotEnoughFuel _) -> "NotEnoughFuel"
   | Refused_c _ -> "Refused"
+  | TypeError_c _ -> "TypeError"
 
 (* Two refused conversions in [gamma_f].  [t1]/[u1]: f (id Prop) and f (id (Prop -> Prop)); the
    machine compares two suspensions of different codes, forces them and answers CbnNoRule.
@@ -119,7 +127,7 @@ let t2 = app (app a2 h) prop and u2 = app (app a2 (app id h)) pp
 
 (* ------------------------------------------------------------ machine states for the observer *)
 
-let code ?(path = 1) entry term = { cbn_c_entry = pos entry; cbn_c_path = pos path; cbn_c_term = term }
+let code ?(path = 1) entry term = { cbn_c_entry = key entry; cbn_c_path = key path; cbn_c_term = term }
 let susp ?(goff = 0) ~nvals vals c = CbnCSusp (vals, nat nvals, nat goff, c)
 
 (* [n] address slots, 1000 + i at position i, as one new list. *)
