@@ -13,9 +13,10 @@ From MetaRocq.SafeChecker Require Import PCUICWfEnvEta PCUICCallByNeedEta.
   BET-298) before [isconv_term]; a [true] answer is accepted with the proof
   [PCUICCallByNeedSoundHookProof.convert_cbn_sound], which needs base [welltyped] premises.
   [PCUICTypeCheckerEta.convert] keeps the same branch (over [PCUICCallByNeedEta.cbn_conv], the η
-  environment's copy of the same machine), but it holds only [welltypedE] premises, which do not give
-  [welltyped] (E typing accepts strictly more).  So the branch needs the statement [cbn_conv_soundE]
-  below, a [Prop] class (erased by extraction): the E statement of
+  environment's copy of base's machine plus the same-suspension guard [cbn_susp_same]; see the
+  ETA-COPY header of [PCUICCallByNeedEta]), but it holds only [welltypedE] premises, which do not
+  give [welltyped] (E typing accepts strictly more).  So the branch needs the statement
+  [cbn_conv_soundE] below, a [Prop] class (erased by extraction): the E statement of
   [PCUICCallByNeedSoundHookProof.convert_cbn_sound] over [welltypedE] and [PCUICCallByNeedEta].
 
   [frac/eta] has no call-by-need fast path (it branched before the machine existed); the ship tree
@@ -52,8 +53,10 @@ Proof. red. exact (@PCUICCallByNeedEtaSoundHookProof.convert_cbn_sound cf). Qed.
 (** ** The base instance
 
   The statement of [cbn_conv_soundE] at base [welltyped], over a base environment and base
-  [cbn_conv] (the same machine), proved from [PCUICCallByNeedSoundHookProof.convert_cbn_sound] and
-  the inclusion [ws_cumul_pb_incl_E] (plan I0).  It shows that the statement's shape is consistent
+  [cbn_conv] (the machine that [PCUICCallByNeedEta] copies, without its same-suspension guard
+  [cbn_susp_same]: see the ETA-COPY header of [PCUICCallByNeedEta]), proved from
+  [PCUICCallByNeedSoundHookProof.convert_cbn_sound] and the inclusion [ws_cumul_pb_incl_E] (plan
+  I0).  It shows that the statement's shape is consistent
   with base's: the machine's [true] is a conversion, hence an E conversion.  It is not an instance
   of [CbnConvSoundE] itself (base environment, base [cbn_conv]); that is [cbn_conv_soundE_proved]
   above. *)

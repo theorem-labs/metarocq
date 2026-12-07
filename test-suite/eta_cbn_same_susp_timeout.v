@@ -6,10 +6,10 @@
    compares (same_susp_h, 0) with (same_susp_h, 1 - 1), so the syntactic test fails and the
    machine runs. Each side has its own cells for [same_susp_h]; forcing each one evaluates the
    constant's one code, so the machine compares suspensions of [S]'s argument with the same code
-   ID and the same empty environment. At F it forces both and compares their values; with the
-   rule it answers at that pair without forcing either.
+   ID and the same empty environment. Without the rule the machine forces both and compares their
+   values; with the rule it answers at that pair without forcing either.
 
-   The limit L = 30 s: F must take at least 3L = 90 s, and the head must end by L/3 = 10 s. *)
+   The limit L = 30 s: without the rule over 90 s (3L); with it under 10 s (L/3). *)
 From MetaRocq.SafeCheckerPlugin Require Import Loader.
 
 Fixpoint same_susp_e (n : nat) : nat :=

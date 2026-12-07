@@ -58,7 +58,8 @@ theories/PCUICSafeCheckerEta.v
 # PCUICTypingEtaHypsProved.v @ 29c23129, which the ship branch deletes: its K7 rows are in PCUICTypingEtaHyps.v,
 # its typed-facts rows here, and its field proofs in PCUICTypingEtaDischarge.v)
 theories/PCUICEtaTypedFactsProved.v
-# The call-by-need fast path over the eta environment (the copy of integ-all8 1a92b56c's machine), the eta copies
+# The call-by-need fast path over the eta environment (the copy of integ-all8 1a92b56c's machine plus the
+# same-suspension guard cbn_susp_same, see the ETA-COPY header of PCUICCallByNeedEta.v), the eta copies
 # of its soundness proof (EtaCbnEPort: premises threaded as wfE / ClosedBodies / typingE, conclusion ws_cumul_pbE),
 # and the statement CbnConvSoundE with its proved instance cbn_conv_soundE_proved
 theories/PCUICCallByNeedEta.v

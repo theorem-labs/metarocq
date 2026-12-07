@@ -59,13 +59,9 @@ Set Default Goal Selector "1".
   lemma its [ClosedBodies] twin ([red_on_free_vars_cb]), with [ClosedBodies Σ] from
   [wfE_ClosedBodies].
 
-  The η machine has one rule that base's does not: in the unequal-address arm of [cbn_conv_slot],
-  the same-suspension guard [PCUICCallByNeedEta.cbn_susp_same] answers [true], without forcing,
-  for two suspension cells with equal code IDs, equal [nvals] and [goff], and environments that
-  hold the same addresses position by position. [cbn_conv_slot_eq] states the arm with the
-  guard, and [cbn_conv_slot_sound_g] proves its case by [cbn_susp_same_sound]: under [cbn_minv]
-  each cell stands for a reduct of its address's ghost term, the guard makes the two reducts one
-  term, so the ghost terms are convertible. *)
+  The η machine has one rule that base's does not, the same-suspension guard
+  [PCUICCallByNeedEta.cbn_susp_same]: [cbn_conv_slot_eq] states the arm with it, and
+  [cbn_conv_slot_sound_g] proves its case by [cbn_susp_same_sound]. *)
 
 (** ** Soundness of the machine's syntactic tests
 
@@ -3215,7 +3211,7 @@ Section ConvGhost.
 
   (** ** [cbn_conv_slot] *)
 
-  (** L3: the same-suspension guard ([PCUICCallByNeedEta.cbn_susp_same]) is sound. In a state with
+  (** The same-suspension guard ([PCUICCallByNeedEta.cbn_susp_same]) is sound. In a state with
     [cbn_MI], each of the two suspension cells stands for a reduct of its address's ghost term
     ([cbn_gk_cells]); their codes have one term ([cbn_same_id_sound_table]), their environment of
     addresses has one reading ([cbn_g_slots_addr_only_eq], from [cbn_susp_same_true]), and their
@@ -3226,10 +3222,11 @@ Section ConvGhost.
     cbn_lift_conv L Q pb t1 t2.
   Proof.
     intros hm h1 h2 hg. pose proof hm as [hL hLQ hok _].
-    destruct hok as [_ _ hcells _ _ _ _].
     destruct (cbn_susp_same_true a1 a2 s hg) as (vs & n & o & c1 & c2 & e1 & e2 & hid & hvs).
-    destruct (hcells a1 _ e1) as [t1' [ht1 [hb1|[u1 [hu1 hr1]]]]]; [discriminate hb1|].
-    destruct (hcells a2 _ e2) as [t2' [ht2 [hb2|[u2 [hu2 hr2]]]]]; [discriminate hb2|].
+    destruct (cbn_gk_cells _ _ _ _ _ _ _ _ _ _ hok a1 _ e1)
+      as [t1' [ht1 [hb1|[u1 [hu1 hr1]]]]]; [discriminate hb1|].
+    destruct (cbn_gk_cells _ _ _ _ _ _ _ _ _ _ hok a2 _ e2)
+      as [t2' [ht2 [hb2|[u2 [hu2 hr2]]]]]; [discriminate hb2|].
     rewrite h1 in ht1. injection ht1 as <-. rewrite h2 in ht2. injection ht2 as <-.
     pose proof hu1 as [ce1 [hg1 hi1]]%cbn_g_cell_susp_cok.
     pose proof hu2 as [ce2 [hg2 hi2]]%cbn_g_cell_susp_cok.
@@ -3280,7 +3277,7 @@ Section ConvGhost.
         apply cbn_haddr_eqb_eq in Ea. subst a2.
         apply cbn_g_slot_addr_inv in hx1. apply cbn_g_slot_addr_inv in hx2.
         rewrite hx1 in hx2. injection hx2 as <-. exact (cbn_lift_conv_refl _ _ _ _ hL).
-      + (* L4: the same-suspension guard *)
+      + (* The same-suspension guard: [cbn_susp_same_sound]. *)
         destruct (cbn_susp_same a1 a2 s) eqn:Eg;
           [|exact (hE L Q lo G pb _ _ t1 t2 rs s b rs' s' hm hr hx1 hx2 he)].
         injection he as <- <- <-. split; [exact (cbn_post_refl _ _ _ _ _ _ hm hr)|]. intros _.

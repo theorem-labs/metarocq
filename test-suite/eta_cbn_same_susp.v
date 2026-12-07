@@ -1,11 +1,6 @@
 (* Rows S1-S18 of BET-2428's same-suspension rule (plan v38, G1, "Current G1 action: a proved
-   same-suspension rule"), on the Eta machine [PCUICCallByNeedEta].
-
-   The rule: in the unequal-address arm of [cbn_conv_slot], the guard [cbn_susp_same a1 a2 s]
-   answers [true] when both cells are suspensions with equal [nvals] and [goff], the same code ID
-   ([cbn_same_id]) and environments that hold the same addresses position by position; the arm
-   then answers [CbnCOk (true, rs, s)] without forcing either cell. Otherwise the arm makes F's
-   tail call [cbn_conv_eval d lvl le x1 x2 rs s].
+   same-suspension rule"), on the Eta machine [PCUICCallByNeedEta]: the unequal-address arm of
+   [cbn_conv_slot] with its guard [cbn_susp_same], whose comment states the rule.
 
    Every row runs the machine's own functions by [vm_compute], for every abstract environment [X]
    (the rows never look it up), in the context [ss_Γ] of two assumptions. States are built only by
@@ -13,23 +8,19 @@
    collector's room of such a state, nothing else. The fuel is [cbn_depth] unless a row sets
    another.
 
-   - A fallback row states, as one equation, that the arm's whole result (answer, roots, state) is
-     [cbn_conv_eval]'s on the same inputs, and names [cbn_conv_eval]'s outcome ([ss_outcome]).
+   - A fallback row ([ss_falls_back]) states, as one equation, that the arm's whole result (answer,
+     roots, state) is [cbn_conv_eval]'s on the same inputs, and names [cbn_conv_eval]'s outcome.
      The two cells of a fallback row whose outcome is [SsFalse] evaluate to two different neutral
      variables, so an answer [true] there would claim two different variables convertible.
-   - A true row states the exact result [CbnCOk (true, ss_rs, s)]: the input roots and state.
-
-   The file has two parts. Part A holds at F as well: it names no symbol of the rule. Part B starts
-   at the first use of [cbn_susp_same] (the definition [ss_guard]), so at F this file stops there
-   and nowhere earlier. *)
+   - A true row ([ss_answers_true]) states the exact result [CbnCOk (true, ss_rs, s)]: the input
+     roots and state. On each true row's input [cbn_conv_eval] fails or forces the first cell
+     ([ss_true_rows_need_guard]), so only the guard gives that result. *)
 
 From Stdlib Require Import BinPos BinNat.
 From MetaRocq.Utils Require Import utils.
 From MetaRocq.Common Require Import config.
 From MetaRocq.PCUIC Require Import PCUICAst.
 From MetaRocq.SafeChecker Require Import PCUICWfEnvEta PCUICCallByNeedEta.
-
-(** * Part A: inputs, outcomes and the mutants' text; rows that hold at F too *)
 
 (** The outcome of a comparison: [true], [false] ("this rule does not apply"), or a failure word. *)
 Inductive ss_outcome := SsTrue | SsFalse | SsFail (w : cbn_why).
@@ -214,8 +205,8 @@ Definition s11_miss1 : cbn_haddr := CbnHAddr s11_s.(cbn_st_next).
 Definition s11_miss2 : cbn_haddr := CbnHAddr (Pos.succ s11_s.(cbn_st_next)).
 Definition s11 (a1 a2 : cbn_haddr) : ss_in := (a1, a2, s11_s).
 
-(** S13, S14 and S15: a pair on which the guard is true, environment [[ss_x0]]. S13 sets the steps
-  left, S14 the collector's room. *)
+(** S13, S14, S15 and S16: a pair on which the guard is true, environment [[ss_x0]]. S13 sets the
+  steps left, S14 the collector's room; S16 renames the pair. *)
 Definition s13_base : ss_in :=
   ss_pair (CbnCSusp [CbnSAddr ss_x0] 1 0 (ss_code 0)) (CbnCSusp [CbnSAddr ss_x0] 1 0 (ss_code 0)).
 Definition s13 (n : N) : ss_in :=
@@ -225,9 +216,6 @@ Definition s15 : ss_in :=
   ss_pair (CbnCSusp [CbnSAddr ss_x0; CbnSAddr ss_x1] 2 0 (ss_code 0))
     (CbnCSusp [CbnSAddr ss_x0; CbnSAddr ss_x1] 2 0 (ss_code 0)).
 
-(** S16: the S13 pair before [cbn_collect] renames it. *)
-Definition s16_pre : ss_in := s13_base.
-
 (** S17: a guard-true pair on the S11 state (so its busy cells are there), and two missing
   addresses after it. *)
 Definition s17 : ss_in :=
@@ -236,135 +224,62 @@ Definition s17 : ss_in :=
 Definition s17_miss1 : cbn_haddr := CbnHAddr (ss_st s17).(cbn_st_next).
 Definition s17_miss2 : cbn_haddr := CbnHAddr (Pos.succ (ss_st s17).(cbn_st_next)).
 
-(** ** S18: the guard's text, copied, and seven mutants of the copy
+(** ** S18: the guard's text, once, with each of its tests as a parameter
 
-  [ss_walk] and [ss_copy] are the text of [cbn_slots_same_addrs] and [cbn_susp_same];
-  [s18_copy_is_guard] (Part B) proves [ss_copy] equal to [cbn_susp_same]. Each mutant drops one
-  test. The guard has no length test apart from its walk, so there is no separate length mutant:
-  the walk's end (M3) is that test. *)
-Fixpoint ss_walk (l1 l2 : list cbn_slot) : bool :=
-  match l1, l2 with
-  | [], [] => true
-  | CbnSAddr a1 :: l1, CbnSAddr a2 :: l2 => cbn_haddr_eqb a1 a2 && ss_walk l1 l2
-  | _, _ => false
-  end.
+  [ss_text] is the text of [cbn_susp_same], with its list test [forallb2 cbn_slot_same] written out
+  ([slot] and [walk]). Each parameter is one test:
+  - [cell1], [cell2]: the answer when the cell at [a1], at [a2], is not a suspension;
+  - [nvals], [goff], [same_id]: the tests of the two suspensions' fields;
+  - [addr]: the test of two address slots; [inline]: the answer for two slots that are not both
+    addresses;
+  - [ends]: the answer for two lists of different lengths.
+  [ss_copy] passes the guard's own tests, and [s18_copy_is_guard] proves it equal to
+  [cbn_susp_same] on every input. Each mutant passes them too but for one, which it drops: a test
+  becomes [ss_any] (always [true]), an answer becomes [true]. The guard has no length test apart
+  from its walk, so there is no separate length mutant: the walk's end (M3) is that test. *)
+Definition ss_any {A} (_ _ : A) : bool := true.
 
-Definition ss_copy (a1 a2 : cbn_haddr) (s : cbn_state) : bool :=
+Definition ss_text (cell1 cell2 : bool) (nvals goff : nat -> nat -> bool)
+    (same_id : cbn_code -> cbn_code -> bool) (addr : cbn_haddr -> cbn_haddr -> bool)
+    (inline ends : bool) (a1 a2 : cbn_haddr) (s : cbn_state) : bool :=
+  let slot (x1 x2 : cbn_slot) : bool :=
+    match x1, x2 with
+    | CbnSAddr a1, CbnSAddr a2 => addr a1 a2
+    | _, _ => inline
+    end in
+  let fix walk (l1 l2 : list cbn_slot) : bool :=
+    match l1, l2 with
+    | x1 :: l1, x2 :: l2 => slot x1 x2 && walk l1 l2
+    | [], [] => true
+    | _, _ => ends
+    end in
   match cbn_heap_get a1 s with
   | Some (CbnCSusp vs1 n1 o1 c1) =>
     match cbn_heap_get a2 s with
-    | Some (CbnCSusp vs2 n2 o2 c2) =>
-      Nat.eqb n1 n2 && Nat.eqb o1 o2 && cbn_same_id c1 c2 && ss_walk vs1 vs2
-    | _ => false
+    | Some (CbnCSusp vs2 n2 o2 c2) => nvals n1 n2 && goff o1 o2 && same_id c1 c2 && walk vs1 vs2
+    | _ => cell2
     end
-  | _ => false
+  | _ => cell1
   end.
+
+Definition ss_copy := ss_text false false Nat.eqb Nat.eqb cbn_same_id cbn_haddr_eqb false false.
 
 (** M1: address equality dropped. *)
-Fixpoint ss_m1_walk (l1 l2 : list cbn_slot) : bool :=
-  match l1, l2 with
-  | [], [] => true
-  | CbnSAddr _ :: l1, CbnSAddr _ :: l2 => ss_m1_walk l1 l2
-  | _, _ => false
-  end.
-
-Definition ss_m1 (a1 a2 : cbn_haddr) (s : cbn_state) : bool :=
-  match cbn_heap_get a1 s with
-  | Some (CbnCSusp vs1 n1 o1 c1) =>
-    match cbn_heap_get a2 s with
-    | Some (CbnCSusp vs2 n2 o2 c2) =>
-      Nat.eqb n1 n2 && Nat.eqb o1 o2 && cbn_same_id c1 c2 && ss_m1_walk vs1 vs2
-    | _ => false
-    end
-  | _ => false
-  end.
-
-(** M2: inline-slot rejection dropped (any other pair of slots is skipped). *)
-Fixpoint ss_m2_walk (l1 l2 : list cbn_slot) : bool :=
-  match l1, l2 with
-  | [], [] => true
-  | CbnSAddr a1 :: l1, CbnSAddr a2 :: l2 => cbn_haddr_eqb a1 a2 && ss_m2_walk l1 l2
-  | _ :: l1, _ :: l2 => ss_m2_walk l1 l2
-  | _, _ => false
-  end.
-
-Definition ss_m2 (a1 a2 : cbn_haddr) (s : cbn_state) : bool :=
-  match cbn_heap_get a1 s with
-  | Some (CbnCSusp vs1 n1 o1 c1) =>
-    match cbn_heap_get a2 s with
-    | Some (CbnCSusp vs2 n2 o2 c2) =>
-      Nat.eqb n1 n2 && Nat.eqb o1 o2 && cbn_same_id c1 c2 && ss_m2_walk vs1 vs2
-    | _ => false
-    end
-  | _ => false
-  end.
-
+Definition ss_m1 := ss_text false false Nat.eqb Nat.eqb cbn_same_id ss_any false false.
+(** M2: inline-slot rejection dropped. *)
+Definition ss_m2 := ss_text false false Nat.eqb Nat.eqb cbn_same_id cbn_haddr_eqb true false.
 (** M3: the walk's end dropped (a prefix is accepted). *)
-Fixpoint ss_m3_walk (l1 l2 : list cbn_slot) : bool :=
-  match l1, l2 with
-  | [], _ | _, [] => true
-  | CbnSAddr a1 :: l1, CbnSAddr a2 :: l2 => cbn_haddr_eqb a1 a2 && ss_m3_walk l1 l2
-  | _, _ => false
-  end.
-
-Definition ss_m3 (a1 a2 : cbn_haddr) (s : cbn_state) : bool :=
-  match cbn_heap_get a1 s with
-  | Some (CbnCSusp vs1 n1 o1 c1) =>
-    match cbn_heap_get a2 s with
-    | Some (CbnCSusp vs2 n2 o2 c2) =>
-      Nat.eqb n1 n2 && Nat.eqb o1 o2 && cbn_same_id c1 c2 && ss_m3_walk vs1 vs2
-    | _ => false
-    end
-  | _ => false
-  end.
-
+Definition ss_m3 := ss_text false false Nat.eqb Nat.eqb cbn_same_id cbn_haddr_eqb false true.
 (** M4: [nvals] dropped. *)
-Definition ss_m4 (a1 a2 : cbn_haddr) (s : cbn_state) : bool :=
-  match cbn_heap_get a1 s with
-  | Some (CbnCSusp vs1 _ o1 c1) =>
-    match cbn_heap_get a2 s with
-    | Some (CbnCSusp vs2 _ o2 c2) =>
-      Nat.eqb o1 o2 && cbn_same_id c1 c2 && ss_walk vs1 vs2
-    | _ => false
-    end
-  | _ => false
-  end.
-
+Definition ss_m4 := ss_text false false ss_any Nat.eqb cbn_same_id cbn_haddr_eqb false false.
 (** M5: [goff] dropped. *)
-Definition ss_m5 (a1 a2 : cbn_haddr) (s : cbn_state) : bool :=
-  match cbn_heap_get a1 s with
-  | Some (CbnCSusp vs1 n1 _ c1) =>
-    match cbn_heap_get a2 s with
-    | Some (CbnCSusp vs2 n2 _ c2) =>
-      Nat.eqb n1 n2 && cbn_same_id c1 c2 && ss_walk vs1 vs2
-    | _ => false
-    end
-  | _ => false
-  end.
-
+Definition ss_m5 := ss_text false false Nat.eqb ss_any cbn_same_id cbn_haddr_eqb false false.
 (** M6: same ID dropped. *)
-Definition ss_m6 (a1 a2 : cbn_haddr) (s : cbn_state) : bool :=
-  match cbn_heap_get a1 s with
-  | Some (CbnCSusp vs1 n1 o1 _) =>
-    match cbn_heap_get a2 s with
-    | Some (CbnCSusp vs2 n2 o2 _) =>
-      Nat.eqb n1 n2 && Nat.eqb o1 o2 && ss_walk vs1 vs2
-    | _ => false
-    end
-  | _ => false
-  end.
-
-(** M7: both suspensions dropped (true when the second cell is not a suspension). *)
-Definition ss_m7 (a1 a2 : cbn_haddr) (s : cbn_state) : bool :=
-  match cbn_heap_get a1 s with
-  | Some (CbnCSusp vs1 n1 o1 c1) =>
-    match cbn_heap_get a2 s with
-    | Some (CbnCSusp vs2 n2 o2 c2) =>
-      Nat.eqb n1 n2 && Nat.eqb o1 o2 && cbn_same_id c1 c2 && ss_walk vs1 vs2
-    | _ => true
-    end
-  | _ => false
-  end.
+Definition ss_m6 := ss_text false false Nat.eqb Nat.eqb ss_any cbn_haddr_eqb false false.
+(** M7: the second cell's suspension test dropped. *)
+Definition ss_m7 := ss_text false true Nat.eqb Nat.eqb cbn_same_id cbn_haddr_eqb false false.
+(** M8: the first cell's suspension test dropped. *)
+Definition ss_m8 := ss_text true false Nat.eqb Nat.eqb cbn_same_id cbn_haddr_eqb false false.
 
 Definition ss_on (g : cbn_haddr -> cbn_haddr -> cbn_state -> bool) (p : ss_in) : bool :=
   g (ss_a1 p) (ss_a2 p) (ss_st p).
@@ -383,7 +298,7 @@ Definition ss_not_kept (r : cbn_res (bool * list cbn_root * cbn_state)) (a : cbn
 Section SameSusp.
   Context {cf : checker_flags} (X_type : abstract_env_impl) (X : X_type.π2.π1).
 
-  (** The arm, and the call F's arm makes, on an input. *)
+  (** The arm, and the call [cbn_conv_eval] that it makes when the guard is false, on an input. *)
   Definition ss_slot (le : conv_pb) (p : ss_in) : cbn_res (bool * list cbn_root * cbn_state) :=
     cbn_conv_slot X_type X ss_Γ ss_nctx cbn_depth ss_lvl le (CbnSAddr (ss_a1 p))
       (CbnSAddr (ss_a2 p)) ss_rs (ss_st p).
@@ -392,359 +307,39 @@ Section SameSusp.
     cbn_conv_eval X_type X ss_Γ ss_nctx cbn_depth ss_lvl le (CbnSAddr (ss_a1 p))
       (CbnSAddr (ss_a2 p)) ss_rs (ss_st p).
 
-  (** ** S1: [a1 = a2]: F's alias answer. The alias arm comes before the guard: on a busy cell
-    and on a missing address, evaluating would fail, and the arm still answers [true]. *)
+  (** A fallback row: the arm's whole result (answer, roots, state) is [cbn_conv_eval]'s on the
+    same input, and [cbn_conv_eval]'s outcome is [o]. *)
+  Definition ss_falls_back (le : conv_pb) (p : ss_in) (o : ss_outcome) : Prop :=
+    ss_slot le p = ss_eval le p /\ ss_outcome_of (ss_eval le p) = o.
 
-  (* S1 *)
-  Lemma s1_alias_susp :
-    ss_slot Conv (s11 s11_susp s11_susp) = CbnCOk (true, ss_rs, s11_s).
+  (** A true row: the arm answers [true] and returns the input roots and state. *)
+  Definition ss_answers_true (le : conv_pb) (p : ss_in) : Prop :=
+    ss_slot le p = CbnCOk (true, ss_rs, ss_st p).
+
+  (** ** S1: [a1 = a2]: the base machine's alias answer [CbnCOk (true, rs, s)]; the guard is not
+    read. The alias arm comes before the guard: on a busy cell and on a missing address,
+    [cbn_conv_eval] fails, and the arm still answers [true]. *)
+
+  Lemma s1_alias_susp : ss_answers_true Conv (s11 s11_susp s11_susp).
   Proof. vm_compute. reflexivity. Qed.
 
-  (* S1 *)
   Lemma s1_alias_busy :
-    ss_slot Conv (s11 s11_busy1 s11_busy1) = CbnCOk (true, ss_rs, s11_s)
+    ss_answers_true Conv (s11 s11_busy1 s11_busy1)
     /\ ss_outcome_of (ss_eval Conv (s11 s11_busy1 s11_busy1)) = SsFail CbnWBusy.
   Proof. vm_compute. split; reflexivity. Qed.
 
-  (* S1 *)
   Lemma s1_alias_missing :
-    ss_slot Conv (s11 s11_miss1 s11_miss1) = CbnCOk (true, ss_rs, s11_s)
+    ss_answers_true Conv (s11 s11_miss1 s11_miss1)
     /\ ss_outcome_of (ss_eval Conv (s11 s11_miss1 s11_miss1)) = SsFail CbnWDangling.
   Proof. vm_compute. split; reflexivity. Qed.
 
-  (** ** S5: an address differs: fallback *)
+  (** ** S2: two suspensions, same ID, [goff] and [nvals], both environments empty:
+    [CbnCOk (true, rs, s)]; state, roots and steps unchanged; both cells stay suspensions *)
 
-  (* S5 *)
-  Lemma s5_first_differs :
-    ss_slot Conv s5_first = ss_eval Conv s5_first
-    /\ ss_outcome_of (ss_eval Conv s5_first) = SsFalse.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S5 *)
-  Lemma s5_last_differs :
-    ss_slot Conv s5_last = ss_eval Conv s5_last /\ ss_outcome_of (ss_eval Conv s5_last) = SsFalse.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S5 *)
-  Lemma s5_last_of_300_differs :
-    ss_slot Conv s5_last_300 = ss_eval Conv s5_last_300
-    /\ ss_outcome_of (ss_eval Conv s5_last_300) = SsFalse.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (** ** S6: an inline slot: fallback *)
-
-  (* S6 *)
-  Lemma s6_inline_left :
-    ss_slot Conv s6_inl_left = ss_eval Conv s6_inl_left
-    /\ ss_outcome_of (ss_eval Conv s6_inl_left) = SsFalse.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S6 *)
-  Lemma s6_inline_right :
-    ss_slot Conv s6_inl_right = ss_eval Conv s6_inl_right
-    /\ ss_outcome_of (ss_eval Conv s6_inl_right) = SsFalse.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S6 *)
-  Lemma s6_inline_both :
-    ss_slot Conv s6_inl_both = ss_eval Conv s6_inl_both
-    /\ ss_outcome_of (ss_eval Conv s6_inl_both) = SsFalse.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S6: identical inline slots: the guard rejects them too; F's comparison answers true. *)
-  Lemma s6_inline_identical :
-    ss_slot Conv s6_inl_identical = ss_eval Conv s6_inl_identical
-    /\ ss_outcome_of (ss_eval Conv s6_inl_identical) = SsTrue.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (** ** S7: lengths differ: fallback *)
-
-  (* S7 *)
-  Lemma s7_left_shorter_falls_back :
-    ss_slot Conv s7_left_shorter = ss_eval Conv s7_left_shorter
-    /\ ss_outcome_of (ss_eval Conv s7_left_shorter) = SsFalse.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S7 *)
-  Lemma s7_right_shorter_falls_back :
-    ss_slot Conv s7_right_shorter = ss_eval Conv s7_right_shorter
-    /\ ss_outcome_of (ss_eval Conv s7_right_shorter) = SsFalse.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S7 *)
-  Lemma s7_left_empty_falls_back :
-    ss_slot Conv s7_left_empty = ss_eval Conv s7_left_empty
-    /\ ss_outcome_of (ss_eval Conv s7_left_empty) = SsFalse.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S7 *)
-  Lemma s7_right_empty_falls_back :
-    ss_slot Conv s7_right_empty = ss_eval Conv s7_right_empty
-    /\ ss_outcome_of (ss_eval Conv s7_right_empty) = SsFalse.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (** ** S8: [goff] or [nvals] differs: fallback *)
-
-  (* S8 *)
-  Lemma s8_goff_falls_back :
-    ss_slot Conv s8_goff = ss_eval Conv s8_goff /\ ss_outcome_of (ss_eval Conv s8_goff) = SsFalse.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S8 *)
-  Lemma s8_nvals_falls_back :
-    ss_slot Conv s8_nvals = ss_eval Conv s8_nvals
-    /\ ss_outcome_of (ss_eval Conv s8_nvals) = SsFalse.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (** ** S9: different code IDs: fallback. With equal terms F's comparison answers true; the
-    arm's result is still [cbn_conv_eval]'s (forced cells), so the guard compared no terms. *)
-
-  (* S9 *)
-  Lemma s9_entry_falls_back :
-    ss_slot Conv s9_entry = ss_eval Conv s9_entry
-    /\ ss_outcome_of (ss_eval Conv s9_entry) = SsFalse.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S9 *)
-  Lemma s9_path_falls_back :
-    ss_slot Conv s9_path = ss_eval Conv s9_path /\ ss_outcome_of (ss_eval Conv s9_path) = SsFalse.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S9 *)
-  Lemma s9_entry_equal_terms_falls_back :
-    ss_slot Conv s9_entry_equal_terms = ss_eval Conv s9_entry_equal_terms
-    /\ ss_outcome_of (ss_eval Conv s9_entry_equal_terms) = SsTrue.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S9 *)
-  Lemma s9_path_equal_terms_falls_back :
-    ss_slot Conv s9_path_equal_terms = ss_eval Conv s9_path_equal_terms
-    /\ ss_outcome_of (ss_eval Conv s9_path_equal_terms) = SsTrue.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (** ** S11: the 24 ordered cell-kind pairs other than suspension/suspension: F's result *)
-
-  (* S11 *)
-  Lemma s11_susp_done :
-    ss_slot Conv (s11 s11_susp ss_x1) = ss_eval Conv (s11 s11_susp ss_x1)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_susp ss_x1)) = SsFalse.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_susp_busy :
-    ss_slot Conv (s11 s11_susp s11_busy1) = ss_eval Conv (s11 s11_susp s11_busy1)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_susp s11_busy1)) = SsFail CbnWBusy.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_susp_fwd :
-    ss_slot Conv (s11 s11_susp s11_fwd1) = ss_eval Conv (s11 s11_susp s11_fwd1)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_susp s11_fwd1)) = SsFail CbnWDangling.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_susp_missing :
-    ss_slot Conv (s11 s11_susp s11_miss1) = ss_eval Conv (s11 s11_susp s11_miss1)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_susp s11_miss1)) = SsFail CbnWDangling.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_done_susp :
-    ss_slot Conv (s11 ss_x1 s11_susp) = ss_eval Conv (s11 ss_x1 s11_susp)
-    /\ ss_outcome_of (ss_eval Conv (s11 ss_x1 s11_susp)) = SsFalse.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11: done/done, different values. *)
-  Lemma s11_done_done :
-    ss_slot Conv (s11 ss_x1 ss_y) = ss_eval Conv (s11 ss_x1 ss_y)
-    /\ ss_outcome_of (ss_eval Conv (s11 ss_x1 ss_y)) = SsFalse.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11: done/done, equal values in two cells. *)
-  Lemma s11_done_done_equal_values :
-    ss_slot Conv (s11 ss_x1 s11_done) = ss_eval Conv (s11 ss_x1 s11_done)
-    /\ ss_outcome_of (ss_eval Conv (s11 ss_x1 s11_done)) = SsTrue.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_done_busy :
-    ss_slot Conv (s11 ss_x1 s11_busy1) = ss_eval Conv (s11 ss_x1 s11_busy1)
-    /\ ss_outcome_of (ss_eval Conv (s11 ss_x1 s11_busy1)) = SsFail CbnWBusy.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_done_fwd :
-    ss_slot Conv (s11 ss_x1 s11_fwd1) = ss_eval Conv (s11 ss_x1 s11_fwd1)
-    /\ ss_outcome_of (ss_eval Conv (s11 ss_x1 s11_fwd1)) = SsFail CbnWDangling.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_done_missing :
-    ss_slot Conv (s11 ss_x1 s11_miss1) = ss_eval Conv (s11 ss_x1 s11_miss1)
-    /\ ss_outcome_of (ss_eval Conv (s11 ss_x1 s11_miss1)) = SsFail CbnWDangling.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_busy_susp :
-    ss_slot Conv (s11 s11_busy1 s11_susp) = ss_eval Conv (s11 s11_busy1 s11_susp)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_busy1 s11_susp)) = SsFail CbnWBusy.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_busy_done :
-    ss_slot Conv (s11 s11_busy1 ss_x1) = ss_eval Conv (s11 s11_busy1 ss_x1)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_busy1 ss_x1)) = SsFail CbnWBusy.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_busy_busy :
-    ss_slot Conv (s11 s11_busy1 s11_busy2) = ss_eval Conv (s11 s11_busy1 s11_busy2)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_busy1 s11_busy2)) = SsFail CbnWBusy.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_busy_fwd :
-    ss_slot Conv (s11 s11_busy1 s11_fwd1) = ss_eval Conv (s11 s11_busy1 s11_fwd1)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_busy1 s11_fwd1)) = SsFail CbnWBusy.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_busy_missing :
-    ss_slot Conv (s11 s11_busy1 s11_miss1) = ss_eval Conv (s11 s11_busy1 s11_miss1)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_busy1 s11_miss1)) = SsFail CbnWBusy.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_fwd_susp :
-    ss_slot Conv (s11 s11_fwd1 s11_susp) = ss_eval Conv (s11 s11_fwd1 s11_susp)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_fwd1 s11_susp)) = SsFail CbnWDangling.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_fwd_done :
-    ss_slot Conv (s11 s11_fwd1 ss_x1) = ss_eval Conv (s11 s11_fwd1 ss_x1)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_fwd1 ss_x1)) = SsFail CbnWDangling.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_fwd_busy :
-    ss_slot Conv (s11 s11_fwd1 s11_busy1) = ss_eval Conv (s11 s11_fwd1 s11_busy1)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_fwd1 s11_busy1)) = SsFail CbnWDangling.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_fwd_fwd :
-    ss_slot Conv (s11 s11_fwd1 s11_fwd2) = ss_eval Conv (s11 s11_fwd1 s11_fwd2)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_fwd1 s11_fwd2)) = SsFail CbnWDangling.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_fwd_missing :
-    ss_slot Conv (s11 s11_fwd1 s11_miss1) = ss_eval Conv (s11 s11_fwd1 s11_miss1)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_fwd1 s11_miss1)) = SsFail CbnWDangling.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_missing_susp :
-    ss_slot Conv (s11 s11_miss1 s11_susp) = ss_eval Conv (s11 s11_miss1 s11_susp)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_miss1 s11_susp)) = SsFail CbnWDangling.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_missing_done :
-    ss_slot Conv (s11 s11_miss1 ss_x1) = ss_eval Conv (s11 s11_miss1 ss_x1)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_miss1 ss_x1)) = SsFail CbnWDangling.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_missing_busy :
-    ss_slot Conv (s11 s11_miss1 s11_busy1) = ss_eval Conv (s11 s11_miss1 s11_busy1)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_miss1 s11_busy1)) = SsFail CbnWDangling.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_missing_fwd :
-    ss_slot Conv (s11 s11_miss1 s11_fwd1) = ss_eval Conv (s11 s11_miss1 s11_fwd1)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_miss1 s11_fwd1)) = SsFail CbnWDangling.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (* S11 *)
-  Lemma s11_missing_missing :
-    ss_slot Conv (s11 s11_miss1 s11_miss2) = ss_eval Conv (s11 s11_miss1 s11_miss2)
-    /\ ss_outcome_of (ss_eval Conv (s11 s11_miss1 s11_miss2)) = SsFail CbnWDangling.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (** ** S12: no depth fuel: [CbnWDepth], as at F (on the S2 pair, where the guard is true) *)
-
-  (* S12 *)
-  Lemma s12_no_fuel :
-    cbn_conv_slot X_type X ss_Γ ss_nctx CbnFO ss_lvl Conv (CbnSAddr (ss_a1 s2))
-      (CbnSAddr (ss_a2 s2)) ss_rs (ss_st s2) = CbnCFail CbnWDepth.
-  Proof. reflexivity. Qed.
-
-  (* S12: F's call with the fuel left after the arm's unit, [CbnFO]. *)
-  Lemma s12_eval_no_fuel :
-    cbn_conv_eval X_type X ss_Γ ss_nctx CbnFO ss_lvl Conv (CbnSAddr (ss_a1 s2))
-      (CbnSAddr (ss_a2 s2)) ss_rs (ss_st s2) = CbnCFail CbnWDepth.
-  Proof. reflexivity. Qed.
-
-  (** ** S13: F's call runs out of steps with 0, 1 and 2 steps left *)
-
-  (* S13 *)
-  Lemma s13_eval_steps_0 : ss_eval Conv (s13 0%N) = CbnCFail CbnWSteps.
+  Lemma s2_empty_envs_true : ss_answers_true Conv s2.
   Proof. vm_compute. reflexivity. Qed.
 
-  (* S13 *)
-  Lemma s13_eval_steps_1 : ss_eval Conv (s13 1%N) = CbnCFail CbnWSteps.
-  Proof. vm_compute. reflexivity. Qed.
-
-  (* S13 *)
-  Lemma s13_eval_steps_2 : ss_eval Conv (s13 2%N) = CbnCFail CbnWSteps.
-  Proof. vm_compute. reflexivity. Qed.
-
-  (** ** S14: the collector is due in the S14 state *)
-
-  (* S14 *)
-  Lemma s14_gc_due : cbn_gc_due (ss_st s14) = true.
-  Proof. vm_compute. reflexivity. Qed.
-
-  (** ** S17: the pairs that S17 puts at skipped positions fail when compared *)
-
-  (* S17 *)
-  Lemma s17_skipped_pairs_would_fail :
-    ss_outcome_of (ss_eval Conv (s11_busy1, s11_busy2, ss_st s17)) = SsFail CbnWBusy
-    /\ ss_outcome_of (ss_eval Conv (s17_miss1, s17_miss2, ss_st s17)) = SsFail CbnWDangling.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (** ** The true rows are false at F: on each true row's input (Part B), the first cell is a
-    suspension, and F's call either fails or returns a state in which it no longer is (it was
-    forced). So F's arm does not answer [CbnCOk (true, ss_rs, s)] with the input state there.
-    (S12's one-unit row: [s12_eval_no_fuel]. S16 renames the S13 pair.) *)
-
-  (* S2, S3, S4, S10, S13, S14, S15, S17 *)
-  Lemma ss_true_rows_red_at_F :
-    forallb (fun p => ss_susp_at (ss_a1 p) (ss_st p) && ss_not_kept (ss_eval Conv p) (ss_a1 p))
-      [s2; s3 1; s3 255; s3 256; s3 257; s3 300; s4_shared; s4_separate; s10; s13 0%N; s13 1%N;
-       s13 2%N; s14; s15; s17] = true
-    /\ ss_susp_at (ss_a1 s15) (ss_st s15) && ss_not_kept (ss_eval Cumul s15) (ss_a1 s15) = true.
-  Proof. vm_compute. split; reflexivity. Qed.
-
-  (** * Part B: the rule. At F, this file stops at the next definition. *)
-
-  Definition ss_guard (p : ss_in) : bool := ss_on cbn_susp_same p.
-
-  (* S18: the mutants' text is the guard's. *)
-  Lemma s18_copy_is_guard : forall a1 a2 s, ss_copy a1 a2 s = cbn_susp_same a1 a2 s.
-  Proof. intros a1 a2 s. reflexivity. Qed.
-
-  (** ** S2: empty environments: true, nothing forced *)
-
-  (* S2 *)
-  Lemma s2_empty_envs_true : ss_slot Conv s2 = CbnCOk (true, ss_rs, ss_st s2).
-  Proof. vm_compute. reflexivity. Qed.
-
-  (* S2: both cells are still suspensions afterwards, and no step was spent from [cbn_init]'s
-     count. *)
+  (* Both cells are still suspensions afterwards, and no step was spent from [cbn_init]'s count. *)
   Lemma s2_cells_stay_suspended :
     match ss_slot Conv s2 with
     | CbnCOk (_, _, s) =>
@@ -755,109 +350,270 @@ Section SameSusp.
     end.
   Proof. vm_compute. repeat split; reflexivity. Qed.
 
-  (** ** S3: environments of 1, 255, 256, 257 and 300 equal addresses: true *)
+  (** ** S3: as S2 with environments of 1, 255, 256, 257 and 300 equal addresses: true in each *)
 
-  (* S3 *)
-  Lemma s3_env_1 : ss_slot Conv (s3 1) = CbnCOk (true, ss_rs, ss_st (s3 1)).
+  Lemma s3_env_1 : ss_answers_true Conv (s3 1).
   Proof. vm_compute. reflexivity. Qed.
 
-  (* S3 *)
-  Lemma s3_env_255 : ss_slot Conv (s3 255) = CbnCOk (true, ss_rs, ss_st (s3 255)).
+  Lemma s3_env_255 : ss_answers_true Conv (s3 255).
   Proof. vm_compute. reflexivity. Qed.
 
-  (* S3 *)
-  Lemma s3_env_256 : ss_slot Conv (s3 256) = CbnCOk (true, ss_rs, ss_st (s3 256)).
+  Lemma s3_env_256 : ss_answers_true Conv (s3 256).
   Proof. vm_compute. reflexivity. Qed.
 
-  (* S3 *)
-  Lemma s3_env_257 : ss_slot Conv (s3 257) = CbnCOk (true, ss_rs, ss_st (s3 257)).
+  Lemma s3_env_257 : ss_answers_true Conv (s3 257).
   Proof. vm_compute. reflexivity. Qed.
 
-  (* S3 *)
-  Lemma s3_env_300 : ss_slot Conv (s3 300) = CbnCOk (true, ss_rs, ss_st (s3 300)).
+  Lemma s3_env_300 : ss_answers_true Conv (s3 300).
   Proof. vm_compute. reflexivity. Qed.
 
-  (** ** S4: one shared list; two separately built equal lists: true *)
+  (** ** S4: one shared environment list, and two separately built equal lists: true in both *)
 
-  (* S4 *)
-  Lemma s4_shared_list_true : ss_slot Conv s4_shared = CbnCOk (true, ss_rs, ss_st s4_shared).
+  Lemma s4_shared_list_true : ss_answers_true Conv s4_shared.
   Proof. vm_compute. reflexivity. Qed.
 
-  (* S4 *)
-  Lemma s4_separate_lists_true : ss_slot Conv s4_separate = CbnCOk (true, ss_rs, ss_st s4_separate).
+  Lemma s4_separate_lists_true : ss_answers_true Conv s4_separate.
   Proof. vm_compute. reflexivity. Qed.
 
-  (** ** S10: equal lists, equal [nvals] that differ from the list length: true (outside the
-    machine invariant; the soundness claim covers only invariant states) *)
+  (** ** S5: an address differs at the first position, at the last position: fallback *)
 
-  (* S10 *)
-  Lemma s10_nvals_not_length_true : ss_slot Conv s10 = CbnCOk (true, ss_rs, ss_st s10).
+  Lemma s5_first_differs : ss_falls_back Conv s5_first SsFalse.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s5_last_differs : ss_falls_back Conv s5_last SsFalse.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s5_last_of_300_differs : ss_falls_back Conv s5_last_300 SsFalse.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  (** ** S6: an inline slot on the left, on the right, on both sides (identical inline included):
+    fallback. On identical inline slots [cbn_conv_eval] answers true. *)
+
+  Lemma s6_inline_left : ss_falls_back Conv s6_inl_left SsFalse.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s6_inline_right : ss_falls_back Conv s6_inl_right SsFalse.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s6_inline_both : ss_falls_back Conv s6_inl_both SsFalse.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s6_inline_identical : ss_falls_back Conv s6_inl_identical SsTrue.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  (** ** S7: lengths differ: left shorter, right shorter, one side empty: fallback *)
+
+  Lemma s7_left_shorter_falls_back : ss_falls_back Conv s7_left_shorter SsFalse.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s7_right_shorter_falls_back : ss_falls_back Conv s7_right_shorter SsFalse.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s7_left_empty_falls_back : ss_falls_back Conv s7_left_empty SsFalse.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s7_right_empty_falls_back : ss_falls_back Conv s7_right_empty SsFalse.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  (** ** S8: [goff] differs; [nvals] differs; each conjunct alone: fallback *)
+
+  Lemma s8_goff_falls_back : ss_falls_back Conv s8_goff SsFalse.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s8_nvals_falls_back : ss_falls_back Conv s8_nvals SsFalse.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  (** ** S9: entry differs; path differs; different IDs whose terms are equal: fallback; no hash
+    or term comparison runs. With equal terms [cbn_conv_eval] answers true; the arm's result is
+    still [cbn_conv_eval]'s (forced cells), so the guard compared no terms. *)
+
+  Lemma s9_entry_falls_back : ss_falls_back Conv s9_entry SsFalse.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s9_path_falls_back : ss_falls_back Conv s9_path SsFalse.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s9_entry_equal_terms_falls_back : ss_falls_back Conv s9_entry_equal_terms SsTrue.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s9_path_equal_terms_falls_back : ss_falls_back Conv s9_path_equal_terms SsTrue.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  (** ** S10: equal lists, equal [nvals] that differ from the list length (a state outside the
+    machine invariant): true; the soundness claim covers only invariant states *)
+
+  Lemma s10_nvals_not_length_true : ss_answers_true Conv s10.
   Proof. vm_compute. reflexivity. Qed.
 
-  (** ** S12: the guard needs no fuel beyond the arm's unit, where F's call has none *)
+  (** ** S11: each of the 24 ordered cell-kind pairs other than suspension/suspension, from
+    suspension, done, busy, forwarded and missing: [cbn_conv_eval]'s result. Busy gives
+    [CbnWBusy], forwarded and missing give [CbnWDangling], done/done gives the value comparison
+    (two rows: different values, and equal values in two cells). *)
 
-  (* S12 *)
+  Lemma s11_susp_done : ss_falls_back Conv (s11 s11_susp ss_x1) SsFalse.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_susp_busy : ss_falls_back Conv (s11 s11_susp s11_busy1) (SsFail CbnWBusy).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_susp_fwd : ss_falls_back Conv (s11 s11_susp s11_fwd1) (SsFail CbnWDangling).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_susp_missing : ss_falls_back Conv (s11 s11_susp s11_miss1) (SsFail CbnWDangling).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_done_susp : ss_falls_back Conv (s11 ss_x1 s11_susp) SsFalse.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_done_done : ss_falls_back Conv (s11 ss_x1 ss_y) SsFalse.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_done_done_equal_values : ss_falls_back Conv (s11 ss_x1 s11_done) SsTrue.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_done_busy : ss_falls_back Conv (s11 ss_x1 s11_busy1) (SsFail CbnWBusy).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_done_fwd : ss_falls_back Conv (s11 ss_x1 s11_fwd1) (SsFail CbnWDangling).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_done_missing : ss_falls_back Conv (s11 ss_x1 s11_miss1) (SsFail CbnWDangling).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_busy_susp : ss_falls_back Conv (s11 s11_busy1 s11_susp) (SsFail CbnWBusy).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_busy_done : ss_falls_back Conv (s11 s11_busy1 ss_x1) (SsFail CbnWBusy).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_busy_busy : ss_falls_back Conv (s11 s11_busy1 s11_busy2) (SsFail CbnWBusy).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_busy_fwd : ss_falls_back Conv (s11 s11_busy1 s11_fwd1) (SsFail CbnWBusy).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_busy_missing : ss_falls_back Conv (s11 s11_busy1 s11_miss1) (SsFail CbnWBusy).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_fwd_susp : ss_falls_back Conv (s11 s11_fwd1 s11_susp) (SsFail CbnWDangling).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_fwd_done : ss_falls_back Conv (s11 s11_fwd1 ss_x1) (SsFail CbnWDangling).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_fwd_busy : ss_falls_back Conv (s11 s11_fwd1 s11_busy1) (SsFail CbnWDangling).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_fwd_fwd : ss_falls_back Conv (s11 s11_fwd1 s11_fwd2) (SsFail CbnWDangling).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_fwd_missing : ss_falls_back Conv (s11 s11_fwd1 s11_miss1) (SsFail CbnWDangling).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_missing_susp : ss_falls_back Conv (s11 s11_miss1 s11_susp) (SsFail CbnWDangling).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_missing_done : ss_falls_back Conv (s11 s11_miss1 ss_x1) (SsFail CbnWDangling).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_missing_busy : ss_falls_back Conv (s11 s11_miss1 s11_busy1) (SsFail CbnWDangling).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_missing_fwd : ss_falls_back Conv (s11 s11_miss1 s11_fwd1) (SsFail CbnWDangling).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  Lemma s11_missing_missing : ss_falls_back Conv (s11 s11_miss1 s11_miss2) (SsFail CbnWDangling).
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  (** ** S12: depth fuel [CbnFO]: [CbnWDepth], as in the base machine (on the S2 pair, where the
+    guard is true). With one unit, the guard needs no fuel beyond the arm's unit, where
+    [cbn_conv_eval] has none. *)
+
+  Lemma s12_no_fuel :
+    cbn_conv_slot X_type X ss_Γ ss_nctx CbnFO ss_lvl Conv (CbnSAddr (ss_a1 s2))
+      (CbnSAddr (ss_a2 s2)) ss_rs (ss_st s2) = CbnCFail CbnWDepth.
+  Proof. reflexivity. Qed.
+
+  (* [cbn_conv_eval] with the fuel left after the arm's unit, [CbnFO]. *)
+  Lemma s12_eval_no_fuel :
+    cbn_conv_eval X_type X ss_Γ ss_nctx CbnFO ss_lvl Conv (CbnSAddr (ss_a1 s2))
+      (CbnSAddr (ss_a2 s2)) ss_rs (ss_st s2) = CbnCFail CbnWDepth.
+  Proof. reflexivity. Qed.
+
   Lemma s12_one_unit_true :
     cbn_conv_slot X_type X ss_Γ ss_nctx (CbnFS (fun _ => CbnFO)) ss_lvl Conv (CbnSAddr (ss_a1 s2))
       (CbnSAddr (ss_a2 s2)) ss_rs (ss_st s2) = CbnCOk (true, ss_rs, ss_st s2).
   Proof. vm_compute. reflexivity. Qed.
 
-  (** ** S13: true with 0, 1 and 2 steps left *)
+  (** ** S13: guard true with 0, 1 and 2 steps left: true; [cbn_conv_eval] gives [CbnWSteps] *)
 
-  (* S13 *)
-  Lemma s13_steps_0_true : ss_slot Conv (s13 0%N) = CbnCOk (true, ss_rs, ss_st (s13 0%N)).
+  Lemma s13_eval_steps_0 : ss_eval Conv (s13 0%N) = CbnCFail CbnWSteps.
   Proof. vm_compute. reflexivity. Qed.
 
-  (* S13 *)
-  Lemma s13_steps_1_true : ss_slot Conv (s13 1%N) = CbnCOk (true, ss_rs, ss_st (s13 1%N)).
+  Lemma s13_eval_steps_1 : ss_eval Conv (s13 1%N) = CbnCFail CbnWSteps.
   Proof. vm_compute. reflexivity. Qed.
 
-  (* S13 *)
-  Lemma s13_steps_2_true : ss_slot Conv (s13 2%N) = CbnCOk (true, ss_rs, ss_st (s13 2%N)).
+  Lemma s13_eval_steps_2 : ss_eval Conv (s13 2%N) = CbnCFail CbnWSteps.
   Proof. vm_compute. reflexivity. Qed.
 
-  (** ** S14: true with the collector due ([s14_gc_due]); no collection runs *)
-
-  (* S14 *)
-  Lemma s14_gc_due_true : ss_slot Conv s14 = CbnCOk (true, ss_rs, ss_st s14).
+  Lemma s13_steps_0_true : ss_answers_true Conv (s13 0%N).
   Proof. vm_compute. reflexivity. Qed.
 
-  (** ** S15: true at [Conv] and at [Cumul] *)
-
-  (* S15 *)
-  Lemma s15_conv_true : ss_slot Conv s15 = CbnCOk (true, ss_rs, ss_st s15).
+  Lemma s13_steps_1_true : ss_answers_true Conv (s13 1%N).
   Proof. vm_compute. reflexivity. Qed.
 
-  (* S15 *)
-  Lemma s15_cumul_true : ss_slot Cumul s15 = CbnCOk (true, ss_rs, ss_st s15).
+  Lemma s13_steps_2_true : ss_answers_true Conv (s13 2%N).
+  Proof. vm_compute. reflexivity. Qed.
+
+  (** ** S14: guard true with the collector due ([cbn_gc_due]): true; no collection runs *)
+
+  Lemma s14_gc_due : cbn_gc_due (ss_st s14) = true.
+  Proof. vm_compute. reflexivity. Qed.
+
+  Lemma s14_gc_due_true : ss_answers_true Conv s14.
+  Proof. vm_compute. reflexivity. Qed.
+
+  (** ** S15: guard true at [Conv] and at [Cumul]: true in both *)
+
+  Lemma s15_conv_true : ss_answers_true Conv s15.
+  Proof. vm_compute. reflexivity. Qed.
+
+  Lemma s15_cumul_true : ss_answers_true Cumul s15.
   Proof. vm_compute. reflexivity. Qed.
 
   (** ** S16: the same pair after [cbn_collect] renamed its addresses: true. The new addresses are
     the returned roots; they differ from the old ones and from each other. *)
 
-  (* S16 *)
   Lemma s16_renamed_pair_true :
-    match cbn_collect [CbnRA (ss_a1 s16_pre); CbnRA (ss_a2 s16_pre)] (ss_st s16_pre) with
+    match cbn_collect [CbnRA (ss_a1 s13_base); CbnRA (ss_a2 s13_base)] (ss_st s13_base) with
     | CbnCOk (([CbnRA b1; CbnRA b2] as rs), s) =>
-      (cbn_haddr_eqb b1 (ss_a1 s16_pre) || cbn_haddr_eqb b2 (ss_a2 s16_pre) || cbn_haddr_eqb b1 b2)
-        = false
+      (cbn_haddr_eqb b1 (ss_a1 s13_base) || cbn_haddr_eqb b2 (ss_a2 s13_base)
+       || cbn_haddr_eqb b1 b2) = false
       /\ cbn_conv_slot X_type X ss_Γ ss_nctx cbn_depth ss_lvl Conv (CbnSAddr b1) (CbnSAddr b2) rs s
          = CbnCOk (true, rs, s)
     | _ => False
     end.
   Proof. vm_compute. split; reflexivity. Qed.
 
-  (** ** S17: the arm reached through [cbn_conv_cells] and through [cbn_same_code_cells] *)
+  (** ** S17: the arm reached through [cbn_conv_cells] and through [cbn_same_code_cells]; a
+    position that [noccur_between] skips: the rule answers through both callers; the skipped
+    position never reaches the guard *)
 
-  (* S17: spines [[a1; x0]] and [[a2; x0]]. *)
+  (* The pairs that S17 puts at skipped positions fail when compared. *)
+  Lemma s17_skipped_pairs_would_fail :
+    ss_outcome_of (ss_eval Conv (s11_busy1, s11_busy2, ss_st s17)) = SsFail CbnWBusy
+    /\ ss_outcome_of (ss_eval Conv (s17_miss1, s17_miss2, ss_st s17)) = SsFail CbnWDangling.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  (* Spines [[a1; x0]] and [[a2; x0]]. *)
   Lemma s17_through_conv_cells :
     cbn_conv_cells X_type X ss_Γ ss_nctx cbn_depth ss_lvl [ss_a1 s17; ss_x0] [ss_a2 s17; ss_x0]
       ss_rs (ss_st s17) = CbnCOk (true, ss_rs, ss_st s17).
   Proof. vm_compute. reflexivity. Qed.
 
-  (* S17: code [tRel 1] over three slots. Positions 0 and 2 do not occur in it, so
-     [noccur_between] skips them: their pairs (two busy cells; two missing addresses) fail when
-     compared ([s17_skipped_pairs_would_fail]), and the call still answers true. Position 1 is the
+  (* Code [tRel 1] over three slots. Positions 0 and 2 do not occur in it, so [noccur_between]
+     skips them: their pairs (two busy cells; two missing addresses) fail when compared
+     ([s17_skipped_pairs_would_fail]), and the call still answers true. Position 1 is the
      guard-true pair. *)
   Lemma s17_through_same_code_cells :
     cbn_same_code_cells X_type X ss_Γ ss_nctx cbn_depth ss_lvl (tRel 1) 0
@@ -866,37 +622,62 @@ Section SameSusp.
     = CbnCOk (true, ss_rs, ss_st s17).
   Proof. vm_compute. reflexivity. Qed.
 
-  (** ** S18: each mutant answers true on a fallback input whose expected result is not true, where
-    the guard answers false. None of the seven answers like the guard on every row, so none is
-    listed as equivalent. *)
+  (** ** The true rows need the guard: on each true row's input, [cbn_conv_eval] fails or forces
+    the first cell (a suspension, which is no longer one in the state it returns), so the arm
+    without the guard would not answer [CbnCOk (true, ss_rs, s)] with the input state there.
+    (S12's one-unit row: [s12_eval_no_fuel]. S16 renames the S13 pair.) *)
 
-  (* S18, M1 (address equality): S5, [s5_first_differs] (SsFalse). *)
-  Lemma s18_m1_address_caught_by_s5 : ss_on ss_m1 s5_first = true /\ ss_guard s5_first = false.
+  Lemma ss_true_rows_need_guard :
+    forallb (fun p => ss_susp_at (ss_a1 p) (ss_st p) && ss_not_kept (ss_eval Conv p) (ss_a1 p))
+      [s2; s3 1; s3 255; s3 256; s3 257; s3 300; s4_shared; s4_separate; s10; s13 0%N; s13 1%N;
+       s13 2%N; s14; s15; s17] = true
+    /\ ss_susp_at (ss_a1 s15) (ss_st s15) && ss_not_kept (ss_eval Cumul s15) (ss_a1 s15) = true.
   Proof. vm_compute. split; reflexivity. Qed.
 
-  (* S18, M2 (inline-slot rejection): S6, [s6_inline_left] (SsFalse). *)
-  Lemma s18_m2_inline_caught_by_s6 : ss_on ss_m2 s6_inl_left = true /\ ss_guard s6_inl_left = false.
+  (** ** S18: mutants of the guard, each of which drops one test, answer true on a fallback input
+    whose expected result is not true, where the guard answers false. None of the eight answers
+    like the guard on every row, so none is listed as equivalent. *)
+
+  Lemma s18_copy_is_guard : forall a1 a2 s, ss_copy a1 a2 s = cbn_susp_same a1 a2 s.
+  Proof. intros a1 a2 s. reflexivity. Qed.
+
+  (* M1 (address equality), on [s5_first_differs] (SsFalse). *)
+  Lemma s18_m1_address_caught_by_s5 :
+    ss_on ss_m1 s5_first = true /\ ss_on cbn_susp_same s5_first = false.
   Proof. vm_compute. split; reflexivity. Qed.
 
-  (* S18, M3 (the walk's end, a prefix accepted): S7, [s7_left_shorter_falls_back] (SsFalse). *)
+  (* M2 (inline-slot rejection), on [s6_inline_left] (SsFalse). *)
+  Lemma s18_m2_inline_caught_by_s6 :
+    ss_on ss_m2 s6_inl_left = true /\ ss_on cbn_susp_same s6_inl_left = false.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  (* M3 (the walk's end, a prefix accepted), on [s7_left_shorter_falls_back] (SsFalse). *)
   Lemma s18_m3_prefix_caught_by_s7 :
-    ss_on ss_m3 s7_left_shorter = true /\ ss_guard s7_left_shorter = false.
+    ss_on ss_m3 s7_left_shorter = true /\ ss_on cbn_susp_same s7_left_shorter = false.
   Proof. vm_compute. split; reflexivity. Qed.
 
-  (* S18, M4 ([nvals]): S8, [s8_nvals_falls_back] (SsFalse). *)
-  Lemma s18_m4_nvals_caught_by_s8 : ss_on ss_m4 s8_nvals = true /\ ss_guard s8_nvals = false.
+  (* M4 ([nvals]), on [s8_nvals_falls_back] (SsFalse). *)
+  Lemma s18_m4_nvals_caught_by_s8 :
+    ss_on ss_m4 s8_nvals = true /\ ss_on cbn_susp_same s8_nvals = false.
   Proof. vm_compute. split; reflexivity. Qed.
 
-  (* S18, M5 ([goff]): S8, [s8_goff_falls_back] (SsFalse). *)
-  Lemma s18_m5_goff_caught_by_s8 : ss_on ss_m5 s8_goff = true /\ ss_guard s8_goff = false.
+  (* M5 ([goff]), on [s8_goff_falls_back] (SsFalse). *)
+  Lemma s18_m5_goff_caught_by_s8 :
+    ss_on ss_m5 s8_goff = true /\ ss_on cbn_susp_same s8_goff = false.
   Proof. vm_compute. split; reflexivity. Qed.
 
-  (* S18, M6 (same ID): S9, [s9_entry_falls_back] (SsFalse). *)
-  Lemma s18_m6_same_id_caught_by_s9 : ss_on ss_m6 s9_entry = true /\ ss_guard s9_entry = false.
+  (* M6 (same ID), on [s9_entry_falls_back] (SsFalse). *)
+  Lemma s18_m6_same_id_caught_by_s9 :
+    ss_on ss_m6 s9_entry = true /\ ss_on cbn_susp_same s9_entry = false.
   Proof. vm_compute. split; reflexivity. Qed.
 
-  (* S18, M7 (both suspensions): S11, [s11_susp_done] (SsFalse). *)
-  Lemma s18_m7_both_susp_caught_by_s11 :
-    ss_on ss_m7 (s11 s11_susp ss_x1) = true /\ ss_guard (s11 s11_susp ss_x1) = false.
+  (* M7 (the second cell's suspension test), on [s11_susp_done] (SsFalse). *)
+  Lemma s18_m7_second_susp_caught_by_s11 :
+    ss_on ss_m7 (s11 s11_susp ss_x1) = true /\ ss_on cbn_susp_same (s11 s11_susp ss_x1) = false.
+  Proof. vm_compute. split; reflexivity. Qed.
+
+  (* M8 (the first cell's suspension test), on [s11_done_susp] (SsFalse). *)
+  Lemma s18_m8_first_susp_caught_by_s11 :
+    ss_on ss_m8 (s11 ss_x1 s11_susp) = true /\ ss_on cbn_susp_same (s11 ss_x1 s11_susp) = false.
   Proof. vm_compute. split; reflexivity. Qed.
 End SameSusp.

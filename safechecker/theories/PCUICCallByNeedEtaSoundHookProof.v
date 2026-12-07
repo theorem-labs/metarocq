@@ -64,13 +64,11 @@ From MetaRocq.PCUIC Require Import PCUICWellScopedCumulativity PCUICWellScopedCu
     property [cbn_consts_okb] of E-typed terms is base's proof by [typingE_ind_env]
     ([PCUICCallByNeedEtaSoundHook.cbn_typing_consts_okb]).
   - The η machine's one rule that base's lacks, the same-suspension guard
-    [PCUICCallByNeedEta.cbn_susp_same] in the unequal-address arm of [cbn_conv_slot], has four
-    lemmas. L1 [PCUICCallByNeedEtaSoundEval.cbn_susp_same_true] (with its walk
-    [cbn_slots_same_addrs_true]): a [true] guard means two suspension cells with one environment
-    of address slots, equal [nvals] and [goff], and code IDs that [cbn_same_id] accepts. L2
-    [PCUICCallByNeedEtaSoundEval.cbn_g_slots_addr_only_eq]: a list of address slots has one
-    reading. L3 [PCUICCallByNeedEtaSoundConv.cbn_susp_same_sound]: under [cbn_minv], a [true]
-    guard makes the ghost terms of the two addresses convertible at every [conv_pb]. L4:
+    [PCUICCallByNeedEta.cbn_susp_same], has four lemmas. L1
+    [PCUICCallByNeedEtaSoundEval.cbn_susp_same_true] (with [cbn_forallb2_slot_same_true]): the
+    guard reflected. L2 [PCUICCallByNeedEtaSoundEval.cbn_g_slots_addr_only_eq]: a list of address
+    slots has one reading. L3 [PCUICCallByNeedEtaSoundConv.cbn_susp_same_sound]: under [cbn_minv],
+    a [true] guard makes the ghost terms of the two addresses convertible at every [conv_pb]. L4:
     [PCUICCallByNeedEtaSoundConv.cbn_conv_slot_eq] states the arm with the guard, and
     [cbn_conv_slot_sound_g] proves the guard's case by L3; [cbn_spec_slot] and the assembly
     [cbn_spec_all_step] keep their statements. *)
