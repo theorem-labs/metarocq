@@ -687,7 +687,10 @@ of the H1 build Job at DIAG: every file of `make -C bench/preforce_probe capture
 Job, its intent and attempt, the commit and the capture command, and lists each file as `<sha256>  <name>`, as
 `sha256sum` prints it; `test_preforce_read.py::test_preforce_fixture_inventory`), `v4-calibration/` (V4's real
 same-day F controls and the historical fa22a71c DIAG runs of the three fast objects, copied from the bucket, with a
-`SOURCES.md` of their Jobs, copy commands and file hashes; the same test) and `SOURCES.md` (the commands and
+`SOURCES.md` of their Jobs, copy commands and file hashes; the same test), `probe/same-susp-gate/` (the step gate's
+real inputs: the census long report's pinned `summary.json`, F's profile-v2 format-2 probe runs of the three long
+objects and one V4 F probe run of a fast object, with a `SOURCES.md` of their sources, copy commands and file hashes;
+`test_same_susp_gate.py::test_same_susp_gate_fixture_inventory`) and `SOURCES.md` (the commands and
 sha256 of each copy). Each new store version keeps every older member's bytes. Objects, requires and declarations in
 the tests are read from it, or from `objects.json` in `BET2428_GT_E68F`, never written as literals.
 `test_private_fixtures.py::test_no_task_data_in_repo` rejects actual object names, answer libraries and qualified
@@ -912,6 +915,64 @@ three-object preflight, not a gate.
 | V5–V10 | `test_preforce_summary_rows` |
 | Census counts change no row-17 decision; a format-4 native fold gives no evidence; diagnostic captures and Rocq errors keep their readers | `test_preforce_record_evidence` |
 | Format-4 probe runs admit declaration runs at the same build and object only | `test_check_run.py::test_sample_probe_admission` |
+
+### The step gate: `same_susp_gate.py`
+
+Plan v38, G1 "a proved same-suspension rule", measurements 3 and 4: the candidate rule's step gate from the probes
+alone, and the declaration A/B's targets (its docstring is the contract).
+
+```sh
+python3 bench/same_susp_gate.py --index "$GATE_INDEX" --out "$NEW_FILE"
+```
+
+The gate index is `{"format": 1, "census": {"path", "sha256"}, "builds": {"f", "candidate"}, "objects": [...]}`.
+`builds` gives each arm's expected build, `{"build_commit", "build_sha256"}`, one for all objects (F's is its probe
+build 5b1a7a05 of profile v2). Each object is `{"object", "f", "candidate"}`, and each of its two runs a probe-run
+entry of `preforce_read`'s index (`{"run_id", "sample", "dir", "files"}`): F's profile-v2 format-2 probe run and the
+candidate's. The index lists every object; every file is checked against its sha256 before it is parsed. The runs are
+read by `preforce_read._probe_run` through `probe_read` (which refuses a record whose `probe` is not true), and must
+be format-2 reads of the object the index names, of kind `object`, each record's `build_commit` and `build_sha256`
+its arm's build; the two records of a pair must hold the same known `check_file_sha256`, `tree_sha256` and
+`objects_sha256`. A run or pair that does not is refused with its reason.
+The census classes come from the census record's pinned `summary.json` (`preforce_read.summary`'s document), whose
+run of the object must be the only one and must name, at each position F's run holds, F's declaration.
+
+A declaration's census class, from the summary's run of its object: `positive` when it lists the declaration among
+its positives (a valid snapshot with `free_same_id` visits, also for the census run's open declaration); `unknown`
+when it lists it as a scope without a valid snapshot, when the census run has no census read, when its (name,
+position) is named twice, or when it lies at or past the census run's open declaration; `zero` otherwise, inside the
+census run's completed prefix. A complete census run completed every declaration. An incomplete one bounds its prefix
+only by exactly one open declaration and only when its summary gives no cause beyond the open phases, that
+declaration and its unknown scopes; a sequence gap bounds nothing.
+
+Over the declarations both runs completed (matched by name, position and occurrence, as V1 matches):
+
+- zero-fire identity: on each `zero` declaration, the candidate's V1 counters equal F's;
+- no step increase: on each, the candidate's machine steps sum and maximum are at most F's, its `CbnYes` count at
+  least F's, and its refusal and fuel-refusal counts equal F's;
+- primary measure: the candidate's machine steps over the `positive` declarations divided by F's, an exact fraction
+  (also printed to 6 decimals), passes at most 9/10. An empty set (0/0) does not pass, with its reason.
+
+Every difference is listed as a defect with its field and both values, and an object with one is `defect`. A
+declaration complete in only one run is excluded from every rule, and one of `unknown` class from the zero-fire rule
+and the measure (the no-step-increase rule still holds on it); each is listed. Each object also reports its census
+classes, decisions per stage, `CbnWSteps` failures, oracle seconds, each run's captured prefix and its peak memory.
+Only when no object has a defect and one passed, the targets are chosen: for each passing object, the common
+completed declaration of largest step reduction (above 0) whose F wall is at most 6,000 s; then, while fewer than
+three, the next largest of any passing object; ties by position, then name. Fewer than three eligible declarations
+is reported as a shortfall.
+
+The output is one JSON document, written create-only: the inputs with their sha256, each object's result, measure,
+defects, exclusions and report, the gate's result and the targets; standard output has one line per object and one
+for the gate. Exit 0 when the gate evaluated, 1 for a refused input, 2 for a usage error or an existing output.
+
+| Rule | Test |
+| --- | --- |
+| A ratio of exactly 0.90 passes and one just above does not; 0/0 does not pass; a zero-fire counter difference, a step-sum or step-maximum increase, a lost `CbnYes` and a refusal or fuel-refusal difference are defects; a declaration complete in one run, a scope without a valid snapshot, a declaration past the census prefix or named twice are excluded and listed; a file of another sha256 and a summary of another object are refused | `test_same_susp_gate.py::test_step_gate_rows` |
+| The largest eligible reduction; F's wall at 5,999, 6,000 and 6,001 s; fewer than three passing objects; fewer than three eligible declarations; no target with a defect or without a pass | `test_target_rows` |
+| Each index form, missing or unread run, run of another object, of format 3 or 4, of kind `declaration`, without `probe` true, of another build commit or tarball than its arm's (a null one included), a pair of other or null input hashes, and a malformed summary refused | `test_input_refusals` |
+| F's three long probe runs against themselves: ratio 1, no defect, not passed | `test_command_self_comparison` |
+| The store's `probe/same-susp-gate/` listed with its sources and hashes | `test_same_susp_gate_fixture_inventory` |
 
 ### Schedule fixture and contract tests
 
