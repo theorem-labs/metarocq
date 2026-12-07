@@ -685,7 +685,9 @@ reads), `probe/first-run/` (T2's first probe run, cut; `test_probe_read.py`), `p
 native S-row and GC captures, their commands and provenance), `probe/preforce-v4/` (the real format-4 census capture
 of the H1 build Job at DIAG: every file of `make -C bench/preforce_probe capture`, and a `SOURCES.md` that names the
 Job, its intent and attempt, the commit and the capture command, and lists each file as `<sha256>  <name>`, as
-`sha256sum` prints it; `test_preforce_read.py::test_preforce_fixture_inventory`) and `SOURCES.md` (the commands and
+`sha256sum` prints it; `test_preforce_read.py::test_preforce_fixture_inventory`), `v4-calibration/` (V4's real
+same-day F controls and the historical fa22a71c DIAG runs of the three fast objects, copied from the bucket, with a
+`SOURCES.md` of their Jobs, copy commands and file hashes; the same test) and `SOURCES.md` (the commands and
 sha256 of each copy). Each new store version keeps every older member's bytes. Objects, requires and declarations in
 the tests are read from it, or from `objects.json` in `BET2428_GT_E68F`, never written as literals.
 `test_private_fixtures.py::test_no_task_data_in_repo` rejects actual object names, answer libraries and qualified
@@ -852,24 +854,61 @@ A format-2 or format-3 read has none of these keys, so its bytes are unchanged.
 python3 bench/preforce_read.py --input "$PRIVATE_RUN_INDEX" --baseline "$F_RUN_INDEX" --out "$NEW_EVIDENCE_DIR"
 ```
 
-Each index is `{"format": 1, "f_rows": <null or {"path", "sha256"}>, "runs": [...]}`. It lists every run
-explicitly, a missing one with its cause, so the command never takes a denominator from a directory glob.
-A check run is `{"run_id", "sample", "dir", "files"}`: `files` maps `record.json`, `output.txt` and the samples to
-their sha256. F's plain run is `{"f_run", "dir", "files"}`, its row from `f_rows`.
-A file of another sha256 refuses the command.
+An index of format 1 is `{"format": 1, "f_rows": <null or {"path", "sha256"}>, "runs": [...]}`. An index of format 2
+adds `node_facts`, a list of `{"path", "sha256"}` node sources. Each format has exactly its keys.
+An index lists every run explicitly, a missing one with its cause, so the command never takes a denominator from a
+directory glob. Each run has a role:
+
+- `probe`: a check run, `{"run_id", "sample", "dir", "files"}`. `files` maps `record.json`, `output.txt` and the
+  samples to their sha256. Its read is `probe_read`'s; its record is also kept as `check_run.read_record` read it.
+- `f_plain`: F's historical run, `{"f_run", "dir", "files"}`, its row from `f_rows`.
+- `f_control` (format 2 only): a same-day run of F's build without the probe, `{"f_control_run", "sample", "dir",
+  "files"}`, `files` exactly `record.json` and `output.txt`. Its missing form is `{"f_control_run", "sample",
+  "missing"}`, also for two finished pods that are not settled.
+
+A control's record is checked first: a JSON object of a format and key set of `check_run.RECORD_KEYS_BY_FORMAT`,
+the index's run id, sample and pod, F's build and tarball, probe false, and no probe line in its output. A failure
+refuses the index (C7). Then a wall that `check_run._number` does not take leaves the control unknown (C9). Then
+`check_run.read_record` of the same bytes is its value, and its verdict is T1's. It is never read as a probe run.
+The node sources are `node_types` JSONL snapshots or its hand TSV. Each is read by its sha256, and its syntax is
+checked before any lookup. A malformed source, or two sources of one name with other bytes, refuses the command.
+A file of another sha256, a file that does not read, or a run listed twice also refuses it.
+
 `summary` (V5 to V10) gives one entry per run. It counts only valid snapshots and lists every other scope as unknown
 with its cause. It lists the unknown classes and the abnormal cell pairs apart. A run's finding is `zero` only for a
 complete, valid census. `compare_control` (V1 to V4) compares declarations complete in both runs on their logical
-counters, lists coverage gaps with each run's captured prefix, and applies T2's 10% wall check and byte equality of the
-output without its probe lines for F's accepted rows. Wall, CPU and memory stay diagnostic overhead.
+counters and lists coverage gaps with each run's captured prefix.
+
+V4 (plan v35, "V4: same-day calibration"; owner `_v4`) has two parts. The output and verdict checks compare the DIAG
+run with BET-1402's historical plain output and row. A failure there fails V4, with or without a timing control.
+The timing compares the DIAG wall D with the wall C of each same-day F control. Every control in the baseline is
+reported. A control is eligible only when:
+
+- both arms ran, were accepted, had no cap and no OOM kill, and have a positive wall;
+- they share the object, kind, check file, image, tree, `objects.json`, arguments, profile, caps and the four staged
+  driver hashes;
+- the DIAG run is a probe run of its own build, and the control is F's plain run;
+- they ran on one known UTC date, start and end, and have the same known instance type, CPU model and CPU count.
+
+Each rejection names its fact. Instance types come from the two indexes' node sources together, through
+`node_types.lookup`. A node that no source names, or that two sources give two types, is unknown. Each source that
+names a node is reported with its kind (snapshot or hand TSV), its time and whether it was taken before, during or
+after the run.
+For an eligible control, 0.9C <= D <= 1.1C passes, at both boundaries; D > 1.1C fails; D < 0.9C is unknown. The
+recorded decimals are compared, not floats. Every eligible control must pass; none is chosen as first, best or
+closest. Without an eligible control the wall is unknown and the run is held. The historical F wall is reported
+beside it, under `historical`, and never enters the predicate.
+`comparison.json` also gives `v4_objects`: each object that the input index names, in its order, with the V4 status
+of each of its runs and its own (`pass`, `fail`, `missing` or `unknown`). It is a summary for the operator's
+three-object preflight, not a gate.
 
 | Rule | Test |
 | --- | --- |
 | Every case of P1–P12 replayed from its real capture through `read_native_capture` | `test_preforce_read.py::test_preforce_class_rows` |
 | Scopes, numbers, resets, nulls, pending `gc`, no copies; each malformed census field refused | `test_preforce_protocol_rows` |
 | Format-2 and format-3 results byte for byte the reader's before format 4; a format-4 read is format 2's plus the census | `test_preforce_legacy_reads`, and "Rebuilding profile inputs from local raw runs" |
-| Older store members unchanged; the format-4 capture listed with its command and hashes | `test_preforce_fixture_inventory` |
-| V1–V4, the run index and the command | `test_preforce_control_rows` |
+| Older store members unchanged; the format-4 capture and the V4 calibration runs listed with their commands and hashes | `test_preforce_fixture_inventory` |
+| V1–V4, the run index and the command; V4's calibration rows C1–C15 | `test_preforce_control_rows` |
 | V5–V10 | `test_preforce_summary_rows` |
 | Census counts change no row-17 decision; a format-4 native fold gives no evidence; diagnostic captures and Rocq errors keep their readers | `test_preforce_record_evidence` |
 | Format-4 probe runs admit declaration runs at the same build and object only | `test_check_run.py::test_sample_probe_admission` |

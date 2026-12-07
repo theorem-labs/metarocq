@@ -417,8 +417,9 @@ conversion's, the `last_gc` line's and each phase end's. It also gives a top-lev
 `schema`, `env_limit` and `counter_max` and the last `outside` snapshot. A conversion of no declaration may come
 before the first declaration in format 4, though format 2's reader refuses one there: the outside counts start with
 the `checking` phase. `bench/preforce_read.py` reads the counts: it uses only valid snapshots, lists every other one
-as unknown with its cause, and gives a zero only for a complete, valid census (bench/README.md, "Format 4 and the
-census reading").
+as unknown with its cause, and gives a zero only for a complete, valid census. Its V4 check times a DIAG run against
+same-day runs of F's build without the probe, which it never reads as probe runs, not against BET-1402's historical F
+wall (bench/README.md, "Format 4 and the census reading").
 
 ## Native census rows: `bench/preforce_probe`
 

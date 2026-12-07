@@ -22,11 +22,13 @@ capture's bytes, times or pids, so a store version with the H1 build Job's captu
 - ``test_preforce_legacy_reads``: the format-2 and format-3 reads of the store's real inputs are those of the reader
   before format 4, and a record-bound format-4 read is format 2's read plus the census.
 - ``test_preforce_fixture_inventory``: the older members of the store keep their bytes, and the format-4 captures
-  are listed with their command and each file's sha256.
-- ``test_preforce_control_rows`` (V1 to V4) and ``test_preforce_summary_rows`` (V5 to V10): ``bench/preforce_read.py``
-  over run directories made in the test (records by ``check_run.record_doc``, through ``test_probe_read.record_bytes``;
-  outputs of a real format-4 capture's probe lines, of the same lines as format 2 prints them, and of F's real outputs
-  and rows from the store) and over the real native captures.
+  and the V4 calibration runs are listed with their command and each file's sha256.
+- ``test_preforce_control_rows`` (V1 to V4, and V4's calibration rows C1 to C15 of plan v35) and
+  ``test_preforce_summary_rows`` (V5 to V10): ``bench/preforce_read.py`` over run directories made in the test
+  (records by ``check_run.record_doc``, through ``test_probe_read.record_bytes``; outputs of a real format-4 capture's
+  probe lines, of the same lines as format 2 prints them, and of F's real outputs and rows from the store), over copies
+  of the store's real same-day F controls and DIAG runs (``v4-calibration/``) with the real node sources of
+  ``bench/fixtures/nodes/``, and over the real native captures.
 - ``test_preforce_record_evidence``: census counts change no row-17 decision, a format-4 native fold gives no
   evidence, and diagnostic captures and actual Rocq errors keep their readers.
 """
@@ -36,7 +38,9 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import math
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -45,6 +49,8 @@ import pytest
 import capture_diagnostics as cd
 import check_run
 import host_ops
+import node_types as nt
+import podreport
 import preforce_read as fr
 import private_fixtures
 import probe_read as pr
@@ -298,9 +304,9 @@ def _summary(*runs: tuple[str, str | None]) -> list[dict]:
     entries = []
     for name, text in runs:
         try:
-            entries.append(fr.Run({"capture": name}, pr.read_native_capture(text), None, None, text))
+            entries.append(fr.Run("native", {"capture": name}, pr.read_native_capture(text), output=text))
         except pr.Refused as refusal:
-            entries.append(fr.Run({"capture": name}, None, None, f"refused: {refusal}", text))
+            entries.append(fr.Run("native", {"capture": name}, cause=f"refused: {refusal}", output=text))
     return fr.summary(entries)["runs"]
 
 
@@ -849,11 +855,14 @@ def _listing(member: str) -> tuple[str, int]:
 
 
 def test_preforce_fixture_inventory():
-    """plan v31, ``test_preforce_fixture_inventory``: the private store keeps every older member's bytes and appends
-    the real format-4 captures under ``probe/preforce-v4/``, whose ``SOURCES.md`` names the capture command and gives
-    each file of the folder its sha256 (``<sha256>  <name>`` lines, as ``sha256sum`` prints them): no file unlisted,
-    none listed and absent. Each process of the capture has its six raw files, the run exited 0, the target's own
-    ``raw-sha256.txt`` holds for every file it lists, and no file holds r188 task data."""
+    """plan v31 and v35, ``test_preforce_fixture_inventory``: the private store keeps every older member's bytes and
+    appends the real format-4 captures under ``probe/preforce-v4/``, whose ``SOURCES.md`` names the capture command and
+    gives each file of the folder its sha256 (``<sha256>  <name>`` lines, as ``sha256sum`` prints them): no file
+    unlisted, none listed and absent. Each process of the capture has its six raw files, the run exited 0, the target's
+    own ``raw-sha256.txt`` holds for every file it lists, and no file holds r188 task data. The V4 calibration runs
+    (``v4-calibration/``) are listed the same way, with their Jobs and copy commands: for each of the three fast objects
+    one same-day F control (F's build, no probe, sample 2) and one fa22a71c DIAG run, and the node sources they name by
+    sha256 are the repository's ``bench/fixtures/nodes/`` files."""
     assert {member: _listing(member) for member in HISTORICAL_MEMBERS} == HISTORICAL_MEMBERS
     folder = _store() / PREFORCE
     sources = (folder / "SOURCES.md").read_text(encoding="utf-8")
@@ -870,6 +879,18 @@ def test_preforce_fixture_inventory():
     words = _task_words()
     assert {name: _task_hits((folder / name).read_bytes(), words) for name in listed
             if _task_hits((folder / name).read_bytes(), words)} == {}
+    calibration = _store() / CALIBRATION
+    sources = (calibration / "SOURCES.md").read_text(encoding="utf-8")
+    assert "gcloud storage cp" in sources and "bet2428-bench-check-44459ae8c61f" in sources
+    listed = {name: digest for digest, name in re.findall(r"^([0-9a-f]{64})  (\S+)$", sources, flags=re.M)}
+    files = {str(path.relative_to(calibration)) for path in calibration.rglob("*") if path.is_file()} - {"SOURCES.md"}
+    assert set(listed) == files and {name: _sha((calibration / name).read_bytes()) for name in listed} == listed
+    controls = [_real(obj, "f-control") for obj in _objects()]
+    assert len(controls) == 3 and {(doc["build_commit"], doc["build_sha256"], doc["probe"], doc["sample"])
+                                   for doc in controls} == {(F_COMMIT, fr.F_BUILD_SHA256, False, 2)}
+    assert all(_real(obj, "diag-fa22a71c")["probe"] is True for obj in _objects())
+    for node_source in NODES:
+        assert _sha(node_source.read_bytes()) in sources and not _task_hits(node_source.read_bytes(), words)
 
 
 # --- preforce_read: the control (V1 to V4) ----------------------------------------------------------------------------
@@ -906,11 +927,15 @@ def _f_entry(row: dict) -> dict:
             "files": {"output.txt": _sha((_f_dir(row) / "output.txt").read_bytes())}}
 
 
-def _write_index(tmp_path: Path, runs: list, name: str = "index.json") -> Path:
+def _write_index(tmp_path: Path, runs: list, name: str = "index.json", *, nodes: Sequence[Path] | None = None) -> Path:
+    """An index of ``runs`` beside F's rows of the store: format 1 without ``nodes``, else format 2 with ``nodes`` as
+    its pinned node sources."""
     rows = _store() / "f_rows.json"
+    doc = {"format": 1, "f_rows": {"path": str(rows), "sha256": _sha(rows.read_bytes())}, "runs": runs}
+    if nodes is not None:
+        doc.update(format=2, node_facts=[{"path": str(path), "sha256": _sha(path.read_bytes())} for path in nodes])
     path = tmp_path / name
-    path.write_text(json.dumps({"format": 1, "f_rows": {"path": str(rows), "sha256": _sha(rows.read_bytes())},
-                                "runs": runs}), encoding="utf-8")
+    path.write_text(json.dumps(doc), encoding="utf-8")
     return path
 
 
@@ -928,8 +953,8 @@ def _controls(tmp_path: Path, *, verdict: str = "accepted", diag_probe: str | No
     f = _run_entry(tmp_path, "f-probe", record_bytes(name, commit=F_COMMIT, time_cap=False, exit_status=0,
                                                      wall=row["wall_seconds"]),
                    (_format2(_raw(POSITIVE)) if f_probe is None else f_probe) + rocq)
-    runs, _digest = fr.read_index(_write_index(tmp_path, [diag, f, _f_entry(row)]))
-    assert [run.cause for run in runs] == [None, None, None]
+    runs = fr.read_index(_write_index(tmp_path, [diag, f, _f_entry(row)])).runs
+    assert [(run.role, run.cause) for run in runs] == [("probe", None), ("probe", None), ("f_plain", None)]
     return runs
 
 
@@ -1013,19 +1038,19 @@ def _v3(ctx):
 
 
 def _v4(ctx):
-    """V4, for a fast accepted object: the output without the probe lines byte for byte F's, F's verdict, and the wall
-    within 10% of F's row (T2's check). An object F's row does not accept takes no V4."""
-    cases = {"the same output, verdict and wall (5%)": ({}, []), "a wall 9% above": ({"wall": 1.09}, []),
-             "a wall 11% above": ({"wall": 1.11}, ["wall_seconds"]),
-             "a wall 11% below": ({"wall": 0.89}, ["wall_seconds"]),
-             "one Rocq line more": ({"extra": "Warning: one line more\n"}, ["output"]),
-             "another verdict": ({"exit_status": 1}, ["verdict"])}
-    for number, (case, (changes, failed)) in enumerate(cases.items()):
+    """V4's output and verdict checks, against BET-1402's historical plain output and row: the output without the
+    probe lines byte for byte F's, and F's verdict. Without a same-day F control the wall stays unknown (C4), whatever
+    the historical wall gives. An object F's row does not accept takes no V4."""
+    cases = {"the same output and verdict": ({}, [], "unknown"),
+             "one Rocq line more": ({"extra": "Warning: one line more\n"}, ["output"], "fail"),
+             "another verdict": ({"exit_status": 1}, ["verdict"], "fail")}
+    for number, (case, (changes, failed, status)) in enumerate(cases.items()):
         (folder := ctx.tmp_path / str(number)).mkdir()
         diag, f, plain = _controls(folder, **changes)
         v4 = fr.compare_control(diag, f, plain)["V4"]
-        assert (v4["applies"], v4["failed"], v4["status"]) == (True, failed, "fail" if failed else "pass"), case
+        assert (v4["applies"], v4["failed"], v4["status"]) == (True, failed, status), case
         assert v4["output"]["identical"] == ("output" not in failed)
+        assert (v4["timing"]["status"], v4["timing"]["controls"]) == ("unknown", []), case
     (folder := ctx.tmp_path / "capped").mkdir()
     diag, f, plain = _controls(folder, verdict="no verdict: time")
     assert fr.compare_control(diag, f, plain)["V4"] == {
@@ -1033,10 +1058,12 @@ def _v4(ctx):
 
 
 def _v_overhead(ctx):
-    """Wall, CPU and memory are kept as diagnostic overhead: a slower DIAG run is still a valid control."""
+    """Wall, CPU and memory are kept as diagnostic overhead: a slower DIAG run is still a valid control, and with no
+    same-day control its V4 wall is unknown, not failed."""
     diag, f, plain = _controls(ctx.tmp_path, wall=1.5)
     result = fr.compare_control(diag, f, plain)
-    assert result["V2"]["status"] == "valid control" and result["V4"]["failed"] == ["wall_seconds"]
+    assert result["V2"]["status"] == "valid control"
+    assert (result["V4"]["status"], result["V4"]["failed"]) == ("unknown", [])
     overhead = result["overhead"]
     assert overhead["wall_seconds"] == {"f": f.read["wall_seconds"], "diag": diag.read["wall_seconds"]}
     assert set(overhead) == {"note", "wall_seconds", "cpu_seconds", "memory_peak_bytes", "common_declaration_wall_s"}
@@ -1044,14 +1071,17 @@ def _v_overhead(ctx):
 
 def _v_refusals(ctx):
     """compare_control refuses a DIAG read of format 2, a native capture (no run, no object), F runs of another
-    object, and an F run of format 3's stages."""
+    object, an F run of format 3's stages, and a probe run or native fold given as a plain control (C7)."""
     (folder := ctx.tmp_path / "one").mkdir()
     diag, f, plain = _controls(folder)
     with pytest.raises(fr.Refused, match="^the DIAG read is not a format-4 run's"):
         fr.compare_control(f, diag)
-    native = fr.Run({"capture": POSITIVE}, _native("control_positive"), None, None, _raw(POSITIVE))
+    native = fr.Run("native", {"capture": POSITIVE}, _native("control_positive"), output=_raw(POSITIVE))
     with pytest.raises(fr.Refused, match="^the DIAG read is not a format-4 run's"):
         fr.compare_control(native, f)
+    for other in (native, f, plain):
+        with pytest.raises(fr.Refused, match=f"^a {other.role} run is not a plain F control"):
+            fr.compare_control(diag, f, plain, [other])
     (folder := ctx.tmp_path / "other").mkdir()
     _other_diag, other_f, other_plain = _controls(folder, verdict="no verdict: time")
     with pytest.raises(fr.Refused, match="^F's probe run is of "):
@@ -1062,13 +1092,13 @@ def _v_refusals(ctx):
     three = pr.read_probe(s4, "", record_bytes(diag.read["object"], commit=F_COMMIT, time_cap=False, exit_status=0,
                                                wall=1.0))
     with pytest.raises(fr.Refused, match="^F's run's declaration .* has the stages"):
-        fr.compare_control(diag, fr.Run({}, three, None, None, s4))
+        fr.compare_control(diag, fr.Run("probe", {}, three, output=s4))
 
 
 def _v_index(ctx):
     """The index is the denominator: each run listed with its files' sha256, a missing run kept with its cause, and
     nothing read that it does not list; an index of another form, a file of another sha256, a run listed twice or a
-    record of another run is refused."""
+    record of another run is refused. A format-1 index holds no node source."""
     name, row = _object("accepted")
     record = record_bytes(name, commit=DIAG, time_cap=False, exit_status=0, wall=1.0)
     good = _run_entry(ctx.tmp_path, "good", record, _raw(POSITIVE))
@@ -1077,11 +1107,13 @@ def _v_index(ctx):
     broken = _run_entry(ctx.tmp_path, "broken", record_bytes(name, commit=DIAG, sample=3, time_cap=False, exit_status=0,
                                                              wall=1.0), _raw(POSITIVE).encode("utf-8") + b"\xff\n")
     missing = {"run_id": f"{good['run_id']}-sample4", "sample": 4, "missing": "its Job was lost"}
-    runs, digest = fr.read_index(path := _write_index(ctx.tmp_path, [good, broken, missing, _f_entry(row)]))
-    assert digest == _sha(path.read_bytes())
-    assert [(run.identity.get("run_id"), run.cause) for run in runs] == [
-        (good["run_id"], None), (broken["run_id"], "refused: output.txt is not UTF-8"),
-        (missing["run_id"], "missing: its Job was lost"), (None, None)]
+    index = fr.read_index(path := _write_index(ctx.tmp_path, [good, broken, missing, _f_entry(row)]))
+    assert (index.sha256, index.format, index.node_facts) == (_sha(path.read_bytes()), 1, {})
+    runs = index.runs
+    assert [(run.role, run.identity.get("run_id"), run.cause) for run in runs] == [
+        ("probe", good["run_id"], None), ("probe", broken["run_id"], "refused: output.txt is not UTF-8"),
+        ("probe", missing["run_id"], "missing: its Job was lost"), ("f_plain", None, None)]
+    assert runs[0].record == check_run.read_record(record) and runs[3].record is None
     assert [entry["identity"].get("sample") for entry in fr.summary(runs)["runs"]] == [1, 3, 4, None]
     refusals = {
         "another sha256": ([{**good, "files": {**good["files"], "output.txt": "0" * 64}}], "output.txt: sha256 "),
@@ -1094,7 +1126,8 @@ def _v_index(ctx):
     for case, (entries, reason) in refusals.items():
         with pytest.raises(fr.Refused, match=re.escape(reason)):
             fr.read_index(_write_index(ctx.tmp_path, entries, f"{case}.json"))
-    for doc in ({"format": 2, "f_rows": None, "runs": []}, {"format": 1, "runs": []}):
+    for doc in ({"format": 2, "f_rows": None, "runs": []}, {"format": 1, "runs": []},
+                {"format": 1, "f_rows": None, "node_facts": [], "runs": []}, {"format": 3, "f_rows": None, "runs": []}):
         (path := ctx.tmp_path / "form.json").write_text(json.dumps(doc), encoding="utf-8")
         with pytest.raises(fr.Refused, match="not an index"):
             fr.read_index(path)
@@ -1124,9 +1157,12 @@ def _v_command(ctx):
             _sha(inputs.read_bytes()), _sha(baseline.read_bytes()))
     assert [entry["finding"]["kind"] for entry in summary["runs"]] == ["positive", "unknown"]
     first, second = comparison["comparisons"]
-    assert (first["V2"]["status"], first["V4"]["status"]) == ("valid control", "pass")
-    assert second == {"diag": {"run_id": lost["run_id"], "sample": 2}, "coverage": "missing: its Job was lost"}
-    assert comparison["baseline_unread"] == [{"identity": {"f_run": "f-run-lost"}, "cause": "missing: not copied"}]
+    assert (first["V2"]["status"], first["V4"]["status"], first["V4"]["failed"]) == ("valid control", "unknown", [])
+    assert second == {"diag": {"role": "probe", "run_id": lost["run_id"], "sample": 2},
+                      "coverage": "missing: its Job was lost"}
+    assert comparison["baseline_unread"] == [{"identity": {"role": "f_plain", "f_run": "f-run-lost"},
+                                              "cause": "missing: not copied"}]
+    assert [(entry["object"], entry["status"]) for entry in comparison["v4_objects"]] == [(name, "missing")]
     ctx.capsys.readouterr()
     assert fr.main(argv) == 2
     assert ctx.capsys.readouterr().err == f"preforce_read.py: {out} exists: give a new directory\n"
@@ -1135,24 +1171,500 @@ def _v_command(ctx):
     assert ctx.capsys.readouterr().err.startswith("preforce_read.py: ") and not (ctx.tmp_path / "other").exists()
 
 
+# --- V4: the same-day calibration (plan v35, C1 to C15) ---------------------------------------------------------------
+
+CALIBRATION = "v4-calibration/"
+NODE_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "nodes"
+#: The node sources of the real runs: the snapshot taken while F's control Job waited, and the hand TSV of the day
+#: before, which alone names the DIAG runs' node (older evidence).
+SNAPSHOT, HAND_TSV = NODE_FIXTURES / "20261207T130723Z.jsonl", NODE_FIXTURES / "node-types-20261206T0339Z.tsv"
+NODES = (SNAPSHOT, HAND_TSV)
+
+
+@functools.cache
+def _calibration() -> dict:
+    """The store's real calibration runs by object: ``{object: {"f-control": pod dir, "diag-fa22a71c": pod dir}}``."""
+    found: dict = {}
+    for kind in ("f-control", "diag-fa22a71c"):
+        for pod in sorted((_store() / CALIBRATION / kind).glob("*/*/")):
+            found.setdefault(json.loads((pod / "record.json").read_bytes())["object"], {})[kind] = pod
+    return found
+
+
+def _objects() -> list[str]:
+    return sorted(_calibration())
+
+
+def _real(obj: str, kind: str) -> dict:
+    """The real record of the ``kind`` run of ``obj``."""
+    return json.loads((_calibration()[obj][kind] / "record.json").read_bytes())
+
+
+def _set(**fields):
+    def change(doc):
+        doc.update(fields)
+    return change
+
+
+def _sample(number: int):
+    """A change to another sample of the same run: its sample index and its run id's suffix."""
+    def change(doc):
+        doc.update(sample=number, run_id=re.sub(r"-sample[0-9]+$", "", doc["run_id"]) + f"-sample{number}")
+    return change
+
+
+def _rerun(**fields):
+    """A change of a control's profile or caps together with its run id, which names them."""
+    def change(doc):
+        doc.update(fields)
+        doc["run_id"] = check_run.run_id(doc["build_commit"], doc["object"], doc["kind"], None, doc["profile"],
+                                         doc["caps"]["time_seconds"], sample=doc["sample"])
+    return change
+
+
+def _arm(folder: Path, kind: str, obj: str, change=None, *, output: str | None = None, record: bytes | None = None,
+         label: str | None = None) -> dict:
+    """A run directory below ``folder`` copied from the store's real ``kind`` run of ``obj``, its record changed by
+    ``change`` (or its bytes replaced by ``record``) and its output by ``output``, and its index entry: an
+    ``f_control_run`` entry for F's control, a probe run entry for DIAG."""
+    source = _calibration()[obj][kind]
+    raw = (source / "record.json").read_bytes()
+    doc = json.loads(raw)
+    if change is not None:
+        change(doc)
+        raw = podreport.dumps(doc)
+    raw = raw if record is None else record
+    data = (source / "output.txt").read_bytes() if output is None else output.encode("utf-8")
+    pod = folder / (label or kind) / doc["pod"]
+    pod.mkdir(parents=True)
+    (pod / "record.json").write_bytes(raw)
+    (pod / "output.txt").write_bytes(data)
+    key = "f_control_run" if kind == "f-control" else "run_id"
+    return {key: doc["run_id"], "sample": doc["sample"], "dir": str(pod.relative_to(folder)),
+            "files": {"record.json": _sha(raw), "output.txt": _sha(data)}}
+
+
+def _snapshot(folder: Path, name: str, types: dict, body: bytes | None = None) -> Path:
+    """A node source named ``name`` in ``node_types``' snapshot form that gives each node of ``types`` its type (or
+    the bytes ``body``)."""
+    lines = [{"format": 1, "time": "2026-12-07T12:00:00Z", "context": "gke_test", "namespace": "grade",
+              "job": "bet2428-bench-check-000000000000", "pod": f"bet2428-bench-check-000000000000-{number}",
+              "phase": "Running", "node": node, "instance_type": kind, "error": None}
+             for number, (node, kind) in enumerate(types.items())]
+    path = folder / "nodes" / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(nt.snapshot_bytes(lines) if body is None else body)
+    return path
+
+
+def _indexes(ctx, label: str, *, obj=0, diag=None, diag_output: str | None = None, controls=(None,), nodes=NODES,
+             plain: bool = True, extra=(), control_object=None):
+    """The two format-2 indexes of one V4 case, read: the input names the real DIAG run of object ``obj`` (an index
+    of :func:`_objects`), changed by ``diag``; the baseline names F's historical row and output, one same-day F
+    control per entry of ``controls`` (each a change of the real control of ``control_object``, by default ``obj``'s
+    own) and ``extra`` entries. ``nodes``: the node sources of both (or a function of the case's folder)."""
+    folder = ctx.tmp_path / label
+    folder.mkdir()
+    name = _objects()[obj]
+    nodes = nodes(folder) if callable(nodes) else nodes
+    entries = [_arm(folder, "f-control", control_object or name, change, label=f"f-control-{number}")
+               for number, change in enumerate(controls)]
+    inputs = fr.read_index(_write_index(folder, [_arm(folder, "diag-fa22a71c", name, diag, output=diag_output)],
+                                        "input.json", nodes=nodes))
+    baseline = fr.read_index(_write_index(folder, [*([_f_entry(_rows()[name])] if plain else []), *entries, *extra],
+                                          "baseline.json", nodes=nodes))
+    return inputs, baseline
+
+
+def _calibrate(ctx, label: str, **kwargs) -> dict:
+    """The V4 result of one case (:func:`_indexes`): ``comparisons``' one entry for the DIAG run."""
+    (entry,) = fr.comparisons(*_indexes(ctx, label, **kwargs))
+    return entry["V4"]
+
+
+def _facts_of(control: dict) -> list[str]:
+    """The facts a control comparison was rejected on: the part of each reason before its colon."""
+    return [reason.split(":")[0] for reason in control["rejected"]]
+
+
+def _c1(ctx):
+    """C1: an eligible same-day control of wall C = 100.000 s. The DIAG walls 90.000, 100.000 and 110.000 s pass, at
+    both boundaries, compared as the decimals recorded in seconds; 89.999 s (C3) and 110.001 s (C2) are outside. Only
+    the control's wall enters the predicate."""
+    expected = {90.0: "pass", 100.0: "pass", 110.0: "pass", 89.999: "unknown", 110.001: "fail"}
+    for number, (wall, status) in enumerate(expected.items()):
+        v4 = _calibrate(ctx, f"c1-{number}", diag=_set(wall_seconds=wall), controls=(_set(wall_seconds=100.0),))
+        (control,) = v4["timing"]["controls"]
+        assert (control["eligible"], control["rejected"], control["status"], v4["timing"]["status"]) == (
+            True, [], status, status), wall
+        assert (control["facts"]["wall_seconds"], v4["diag"]["wall_seconds"], control["bounds"]) == (
+            100.0, wall, {"low": "90.00", "high": "110.00"})
+        assert (v4["status"], v4["failed"]) == (status, ["wall_seconds"] if status == "fail" else [])
+        assert v4["historical"]["f_wall_seconds"] == _rows()[_objects()[0]]["wall_seconds"]
+
+
+def _c2(ctx):
+    """C2: an eligible control and a DIAG wall above 1.1C: V4 fails the wall check and holds for diagnosis; the result
+    gives both walls and names no cause."""
+    wall = _real(_objects()[0], "f-control")["wall_seconds"]
+    v4 = _calibrate(ctx, "c2", diag=_set(wall_seconds=round(wall * 1.2, 3)))
+    (control,) = v4["timing"]["controls"]
+    assert (v4["status"], v4["failed"], v4["timing"]["status"], control["eligible"], control["status"]) == (
+        "fail", ["wall_seconds"], "fail", True, "fail")
+    assert (control["facts"]["wall_seconds"], v4["diag"]["wall_seconds"]) == (wall, round(wall * 1.2, 3))
+
+
+def _c3(ctx):
+    """C3: a DIAG wall below 0.9C: an unmatched calibration, V4 unknown and held, never an optimization success."""
+    wall = _real(_objects()[0], "f-control")["wall_seconds"]
+    v4 = _calibrate(ctx, "c3", diag=_set(wall_seconds=round(wall * 0.8, 3)))
+    (control,) = v4["timing"]["controls"]
+    assert (v4["status"], v4["failed"], v4["timing"]["status"], control["eligible"], control["status"]) == (
+        "unknown", [], "unknown", True, "unknown")
+
+
+def _c4(ctx):
+    """C4: only BET-1402's historical row and output, no same-day control: the output and verdict results stand, the
+    wall is unknown and held, and the historical wall, within 10% here, is reported but never used. A format-1
+    baseline cannot name a control at all."""
+    obj = next(n for n, o in enumerate(_objects())
+               if abs(_real(o, "diag-fa22a71c")["wall_seconds"] - _rows()[o]["wall_seconds"]) * 10
+               <= _rows()[o]["wall_seconds"])
+    v4 = _calibrate(ctx, "c4", obj=obj, controls=())
+    assert v4["historical"]["within_10_percent"] is True
+    assert (v4["output"]["identical"], v4["verdict"]["diag"], v4["failed"]) == (True, "accepted", [])
+    assert (v4["status"], v4["timing"]["status"], v4["timing"]["controls"]) == ("unknown", "unknown", [])
+    (folder := ctx.tmp_path / "format-1").mkdir()
+    control = _arm(folder, "f-control", _objects()[obj])
+    with pytest.raises(fr.Refused, match=re.escape("keys ['dir', 'f_control_run', 'files', 'sample'] are not")):
+        fr.read_index(_write_index(folder, [control], "baseline.json"))
+
+
+def _c5(ctx):
+    """C5: a missing, unknown or different date (a run across UTC midnight included), instance type, CPU model or CPU
+    count: unmatched, the wall unknown and held, the rejection naming that fact alone."""
+    obj = _objects()[0]
+    control_node = _real(obj, "f-control")["node"]
+    other = {"controls": (_set(started_at="2026-12-08T13:08:55Z", ended_at="2026-12-08T13:10:11Z"),)}
+    cases = {
+        "another date": (other, "date"),
+        "an unreadable date": ({"controls": (_set(started_at="in the morning"),)}, "date"),
+        "across UTC midnight": ({"controls": (_set(started_at="2026-12-07T23:59:50Z",
+                                                   ended_at="2026-12-08T00:00:20Z"),)}, "date"),
+        "the DIAG run's node in no source": ({"nodes": (SNAPSHOT,)}, "instance type"),
+        "the control's node in no source": ({"nodes": (HAND_TSV,)}, "instance type"),
+        "another instance type": ({"nodes": lambda folder: (
+            _snapshot(folder, "20261207T120000Z.jsonl", {control_node: "n2-highmem-96"}), HAND_TSV)}, "instance type"),
+        "conflicting instance types": ({"nodes": lambda folder: (
+            *NODES, _snapshot(folder, "20261207T120000Z.jsonl", {control_node: "e2-standard-32"}))}, "instance type"),
+        "another CPU model": ({"controls": (lambda doc: doc["node_cpu"].update(model="AMD EPYC 7B13"),)}, "cpu model"),
+        "an unknown CPU model": ({"controls": (lambda doc: doc["node_cpu"].update(
+            model=None, errors={"model": "no model name line"}),)}, "cpu model"),
+        "another CPU count": ({"controls": (lambda doc: doc["node_cpu"].update(cpus=96),)}, "cpus"),
+    }
+    for number, (case, (kwargs, fact)) in enumerate(cases.items()):
+        v4 = _calibrate(ctx, f"c5-{number}", **kwargs)
+        (control,) = v4["timing"]["controls"]
+        assert (control["eligible"], _facts_of(control), control["status"]) == (False, [fact], None), case
+        assert (v4["status"], v4["timing"]["status"], v4["failed"]) == ("unknown", "unknown", []), case
+
+
+def _c6(ctx):
+    """C6: another object, check file, input digest, driver hash, argument, profile or cap: unmatched, the wall unknown
+    and held, the rejection naming each differing input."""
+    cases = {
+        "another check file": ({"controls": (_set(check_file_sha256="0" * 64),)}, ["check_file_sha256"]),
+        "another image": ({"controls": (_set(image_digest="sha256:" + "0" * 64),)}, ["image_digest"]),
+        "another tree": ({"controls": (_set(tree_sha256="0" * 64),)}, ["tree_sha256"]),
+        "another objects.json": ({"controls": (_set(objects_sha256="0" * 64),)}, ["objects_sha256"]),
+        "another driver hash": ({"controls": (lambda doc: doc["driver"].update({"check_run.py": "0" * 64}),)},
+                                ["driver"]),
+        "another argument": ({"controls": (lambda doc: doc["argv"].append("-w"),)}, ["argv"]),
+        "another profile": ({"controls": (_rerun(profile="perf"),)}, ["profile"]),
+        "another cap": ({"controls": (_rerun(caps={"memory_bytes": 126976000000, "time_seconds": 19779}),)}, ["caps"]),
+    }
+    for number, (case, (kwargs, facts)) in enumerate(cases.items()):
+        v4 = _calibrate(ctx, f"c6-{number}", **kwargs)
+        (control,) = v4["timing"]["controls"]
+        assert (control["eligible"], _facts_of(control), v4["status"]) == (False, facts, "unknown"), case
+    v4 = _calibrate(ctx, "c6-object", control_object=_objects()[1])
+    (control,) = v4["timing"]["controls"]
+    assert (control["eligible"], _facts_of(control)[0], v4["status"]) == (False, "object", "unknown")
+
+
+def _c7(ctx):
+    """C7: a control of another build than F's, with probe true, a native fold, a contradictory run id or sample, a
+    malformed index or snapshot, an unreadable source file, a bad hash or a repeated identity: the index, or the
+    comparison, is refused with its cause, never a pass."""
+    obj = _objects()[0]
+    native = _raw("P5.stderr")
+    control_node = _real(obj, "f-control")["node"]
+
+    def control_index(label, change=None, *, edit=None, nodes=NODES, **arm):
+        (folder := ctx.tmp_path / label).mkdir()
+        nodes = nodes(folder) if callable(nodes) else nodes
+        entry = _arm(folder, "f-control", obj, change, **arm)
+        return _write_index(folder, edit(folder, entry) if edit else [entry], "baseline.json", nodes=nodes)
+
+    def doc_edit(path, change):
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        change(doc)
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        return path
+
+    def unlink_output(folder, entry):
+        (folder / entry["dir"] / "output.txt").unlink()
+        return [entry]
+
+    cases = {
+        "another build": (lambda: control_index("a", _set(build_commit="4" * 40)), "is not F's build"),
+        "another build tarball": (lambda: control_index("b", _set(build_sha256="0" * 64)), "is not F's build"),
+        "probe true": (lambda: control_index("c", _set(probe=True)), "probe is true"),
+        "a native fold's probe lines": (lambda: control_index("d", output=native), "probe lines in a plain control"),
+        "a native capture's files": (lambda: control_index("e", edit=lambda folder, entry: [
+            {**entry, "files": {"P5.stderr": entry["files"]["output.txt"]}}]), "files are"),
+        "a contradictory run id": (lambda: control_index("f", edit=lambda folder, entry: [
+            {**entry, "f_control_run": entry["f_control_run"].replace("-sample2", "-sample3"), "sample": 3}]),
+                                   "its record is of run"),
+        "a contradictory sample": (lambda: control_index("g", edit=lambda folder, entry: [{**entry, "sample": 3}]),
+                                   "sample 3 disagrees with run id"),
+        "a record that names another object than its run id": (
+            lambda: control_index("h", _set(object="Diag_object")), "contradicts its run id"),
+        "a record that is no JSON object": (lambda: control_index("i", record=b"[]\n"),
+                                            "record.json is not a JSON object"),
+        "a record of another format": (lambda: control_index("j", _set(format=9)),
+                                       "record.json is not a record of check_run's form"),
+        "a record with another key": (lambda: control_index("k", _set(extra=1)), "record.json's keys are not"),
+        "a missing wall key": (lambda: control_index("l", lambda doc: doc.pop("wall_seconds")),
+                               "record.json's keys are not"),
+        "an index with another key": (lambda: doc_edit(control_index("m"), lambda doc: doc.update(extra=1)),
+                                      "not an index"),
+        "node_facts that are no list": (lambda: doc_edit(control_index("n"), lambda doc: doc.update(node_facts={})),
+                                        "node_facts is not a list"),
+        "a node source of other keys": (lambda: doc_edit(control_index("o"), lambda doc: doc["node_facts"][0].update(
+            when="now")), "node_facts 1 is not {path, sha256}"),
+        "a malformed snapshot": (lambda: control_index("p", nodes=lambda folder: (
+            _snapshot(folder, "20261207T120002Z.jsonl", {}, b"not json\n"),)), "node_facts: "),
+        "a source of another form": (lambda: control_index("q", nodes=lambda folder: (
+            _snapshot(folder, "nodes.txt", {control_node: "n2-highmem-80"}),)), "node_facts: "),
+        "an unreadable node source": (lambda: doc_edit(control_index("r"), lambda doc: doc["node_facts"][0].update(
+            path=str(ctx.tmp_path / "absent.jsonl"))), "unreadable"),
+        "a node source of another sha256": (lambda: doc_edit(control_index("s"), lambda doc: doc["node_facts"][0].update(
+            sha256="0" * 64)), "sha256 "),
+        "two node sources of one name and other bytes": (lambda: control_index("t", nodes=lambda folder: (
+            SNAPSHOT, _snapshot(folder, SNAPSHOT.name, {control_node: "n2-highmem-80"}))), "two node sources named"),
+        "an unreadable output": (lambda: control_index("u", edit=unlink_output), "unreadable"),
+        "a record of another sha256": (lambda: control_index("v", edit=lambda folder, entry: [
+            {**entry, "files": {**entry["files"], "record.json": "0" * 64}}]), "sha256 "),
+        "a repeated identity": (lambda: control_index("w", edit=lambda folder, entry: [entry, entry]),
+                                "the index lists this run twice"),
+    }
+    for case, (make, reason) in cases.items():
+        path = make()
+        with pytest.raises(fr.Refused, match=re.escape(reason)):
+            fr.read_index(path)
+    inputs, _baseline = _indexes(ctx, "c7-union", nodes=(SNAPSHOT,))
+    other = _snapshot(ctx.tmp_path / "c7-union", SNAPSHOT.name, {control_node: "n2-highmem-80"})
+    baseline = fr.read_index(_write_index(ctx.tmp_path / "c7-union", [], "other.json", nodes=(other,)))
+    with pytest.raises(fr.Refused, match=re.escape(f"two node sources named {SNAPSHOT.name}")):
+        fr.comparisons(inputs, baseline)
+
+
+def _c8(ctx):
+    """C8: a control that did not run or accept (an input refusal, a setup failure, an exit without an accepted
+    verdict, the cap, an OOM kill), or one given as its missing form because it was skipped, lost, or has an unresolved
+    conflict of finished pods: unusable, the wall unknown and held, its evidence kept in the result."""
+    control = _real(_objects()[0], "f-control")
+    absent = {"input_refused": "tree: sha256", "exit_status": None, "wall_seconds": None, "cpu_seconds": None}
+
+    def missing(why):
+        return {"controls": (), "extra": ({"f_control_run": control["run_id"], "sample": control["sample"],
+                                           "missing": why},)}
+
+    cases = {
+        "an input refusal": ({"controls": (_set(**absent),)}, None),
+        "a setup failure": ({"controls": (_set(**{**absent, "input_refused": None, "setup_failed": "rocq: not found"}),)},
+                            None),
+        "an exit without an accepted verdict": ({"controls": (_set(exit_status=1),)}, control["wall_seconds"]),
+        "the cap": ({"controls": (_set(time_cap=True, exit_status=None),)}, control["wall_seconds"]),
+        "an OOM kill": ({"controls": (_set(oom_killed=True, exit_status=None),)}, control["wall_seconds"]),
+        "skipped": (missing("skipped: an earlier pod had finished it, nothing ran"), "absent"),
+        "lost": (missing("lost: its pod was evicted"), "absent"),
+        "conflicting finished pods": (missing("two finished pods of this run, not settled"), "absent"),
+    }
+    for number, (case, (kwargs, wall)) in enumerate(cases.items()):
+        v4 = _calibrate(ctx, f"c8-{number}", **kwargs)
+        (row,) = v4["timing"]["controls"]
+        assert (row["eligible"], _facts_of(row), row["status"]) == (False, ["unusable"], None), case
+        assert (v4["status"], v4["timing"]["status"], v4["failed"]) == ("unknown", "unknown", []), case
+        assert (row["control"]["f_control_run"], row["control"]["sample"]) == (control["run_id"], control["sample"])
+        assert (row["facts"] is None) if wall == "absent" else (row["facts"]["wall_seconds"] == wall), case
+
+
+def _c9(ctx):
+    """C9: a control wall that is null, a bool, empty text, negative or not finite leaves the wall unknown with the
+    read's cause, never divided by; zero, of either arm, is unknown before any division; an invalid DIAG wall leaves
+    the DIAG run unread with its cause. (A wall key that is absent is refused with the record: C7.)"""
+    for number, value in enumerate((None, True, "", -1.0, math.nan, math.inf)):
+        v4 = _calibrate(ctx, f"c9-{number}", controls=(_set(wall_seconds=value),))
+        (row,) = v4["timing"]["controls"]
+        assert (row["eligible"], _facts_of(row), v4["status"]) == (False, ["unusable"], "unknown"), value
+        assert "wall_seconds" in row["rejected"][0], value
+    v4 = _calibrate(ctx, "c9-zero-control", controls=(_set(wall_seconds=0),))
+    (row,) = v4["timing"]["controls"]
+    assert (row["eligible"], _facts_of(row), row["status"], v4["status"]) == (False, ["wall"], None, "unknown")
+    v4 = _calibrate(ctx, "c9-zero-diag", diag=_set(wall_seconds=0.0))
+    (row,) = v4["timing"]["controls"]
+    assert (row["eligible"], _facts_of(row), v4["status"]) == (False, ["diag"], "unknown")
+    (entry,) = fr.comparisons(*_indexes(ctx, "c9-diag", diag=_set(wall_seconds=-1.0)))
+    assert entry["coverage"].startswith("refused: no record: ")
+
+
+def _c10(ctx):
+    """C10: the historical F wall differs from the DIAG wall by more than 10%, yet the same-day pair is within the
+    tolerance: V4 passes, and both the historical and the calibration values stay in the result."""
+    obj = next(n for n, o in enumerate(_objects())
+               if abs(_real(o, "diag-fa22a71c")["wall_seconds"] - _rows()[o]["wall_seconds"]) * 10
+               > _rows()[o]["wall_seconds"])
+    name = _objects()[obj]
+    v4 = _calibrate(ctx, "c10", obj=obj)
+    (control,) = v4["timing"]["controls"]
+    assert (v4["status"], v4["failed"], control["status"]) == ("pass", [], "pass")
+    assert v4["historical"] == {"f_run": _rows()[name]["run_id"], "f_wall_seconds": _rows()[name]["wall_seconds"],
+                                "diag_wall_seconds": _real(name, "diag-fa22a71c")["wall_seconds"],
+                                "within_10_percent": False, "note": v4["historical"]["note"]}
+    assert control["facts"]["wall_seconds"] == _real(name, "f-control")["wall_seconds"]
+
+
+def _c11(ctx):
+    """C11: an output other than F's or another DIAG verdict fails V4, with a passing control or with none."""
+    source = (_calibration()[_objects()[0]]["diag-fa22a71c"] / "output.txt").read_text(encoding="utf-8")
+    cases = (("one Rocq line more", {"diag_output": source + "Warning: one line more\n"}, ["output"]),
+             ("another verdict", {"diag": _set(exit_status=1)}, ["verdict"]))
+    for number, (case, kwargs, failed) in enumerate(cases):
+        for controls in ((None,), ()):
+            v4 = _calibrate(ctx, f"c11-{number}-{len(controls)}", controls=controls, **kwargs)
+            assert (v4["status"], v4["failed"]) == ("fail", failed), (case, controls)
+
+
+def _c12(ctx):
+    """C12: several eligible controls: every comparison is reported and all must pass; no control is chosen for being
+    first, best or closest."""
+    wall = _real(_objects()[0], "diag-fa22a71c")["wall_seconds"]
+    both = _calibrate(ctx, "c12-pass", controls=(None, _sample(3)))
+    assert both["status"] == "pass"
+    assert [(c["facts"]["sample"], c["eligible"], c["status"]) for c in both["timing"]["controls"]] == [
+        (2, True, "pass"), (3, True, "pass")]
+    slow = _both(_sample(3), _set(wall_seconds=round(wall / 1.2, 3)))
+    fast = _both(_sample(3), _set(wall_seconds=round(wall / 0.8, 3)))
+    for number, (controls, status) in enumerate((((None, slow), "fail"), ((slow, None), "fail"),
+                                                 ((None, fast), "unknown"), ((fast, None), "unknown"))):
+        v4 = _calibrate(ctx, f"c12-{number}", controls=controls)
+        assert v4["status"] == status and len(v4["timing"]["controls"]) == 2, number
+        assert sorted(c["status"] for c in v4["timing"]["controls"]) == sorted(["pass", status]), number
+
+
+def _preflight(ctx, label: str, *, drop_control=None, missing_diag=None, slow=None) -> tuple[dict, dict]:
+    """The command over the three named fast objects: each object's DIAG run (or its missing form), F's historical row
+    and its same-day control (but ``drop_control``'s); ``slow``'s DIAG wall at 1.2 times its control's. The
+    per-object V4 statuses of comparison.json, and the document."""
+    (folder := ctx.tmp_path / label).mkdir()
+    diags, baseline = [], []
+    for number, obj in enumerate(_objects()):
+        if obj == missing_diag:
+            doc = _real(obj, "diag-fa22a71c")
+            diags.append({"run_id": doc["run_id"], "sample": doc["sample"], "missing": "its Job was lost"})
+        else:
+            change = _set(wall_seconds=round(_real(obj, "f-control")["wall_seconds"] * 1.2, 3)) if obj == slow else None
+            diags.append(_arm(folder, "diag-fa22a71c", obj, change, label=f"diag-{number}"))
+        baseline.append(_f_entry(_rows()[obj]))
+        if obj != drop_control:
+            baseline.append(_arm(folder, "f-control", obj, label=f"f-control-{number}"))
+    inputs = _write_index(folder, diags, "input.json", nodes=NODES)
+    base = _write_index(folder, baseline, "baseline.json", nodes=NODES)
+    assert fr.main(["--input", str(inputs), "--baseline", str(base), "--out", str(folder / "evidence")]) == 0
+    comparison = json.loads((folder / "evidence" / "comparison.json").read_text(encoding="utf-8"))
+    return {entry["object"]: entry["status"] for entry in comparison["v4_objects"]}, comparison
+
+
+def _c13(ctx):
+    """C13: all three named fast objects with eligible passing V4 results: each object's status is pass, each names
+    its control, the historical wall beside it, and the type evidence of each arm with its age (the DIAG node's type
+    comes from the older hand TSV, named so)."""
+    statuses, comparison = _preflight(ctx, "c13")
+    assert list(statuses.items()) == [(obj, "pass") for obj in _objects()]
+    for entry in comparison["comparisons"]:
+        v4 = entry["V4"]
+        (control,) = [c for c in v4["timing"]["controls"] if c["eligible"]]
+        assert (control["status"], control["control"]["role"]) == ("pass", "f_control")
+        assert [_facts_of(c)[0] for c in v4["timing"]["controls"] if not c["eligible"]] == ["object"] * 2
+        assert [(e["kind"], e["relation"]) for e in v4["diag"]["instance_type"]["evidence"]] == [
+            ("hand TSV", "before the run")]
+        assert v4["diag"]["instance_type"]["type"] == control["facts"]["instance_type"]["type"] == "n2-highmem-80"
+        assert "f_wall_seconds" in v4["historical"]
+
+
+def _c14(ctx):
+    """C14: an object without a control (unknown), without its DIAG run (missing) or with a failed timing: its status
+    is not pass, the others keep theirs, and all three named objects stay listed, two passes with one unknown
+    included."""
+    objs = _objects()
+    for number, (kwargs, expected) in enumerate((
+            ({"drop_control": objs[2]}, ["pass", "pass", "unknown"]),
+            ({"missing_diag": objs[1]}, ["pass", "missing", "pass"]),
+            ({"slow": objs[0]}, ["fail", "pass", "pass"]))):
+        statuses, _comparison = _preflight(ctx, f"c14-{number}", **kwargs)
+        assert list(statuses.items()) == list(zip(objs, expected)), kwargs
+
+
+def _c15(ctx):
+    """C15: both arms on one known instance type other than n2-highmem-80, every other fact matching: eligible, the
+    type named, the tolerance unchanged."""
+    obj = _objects()[0]
+    both = {_real(obj, "diag-fa22a71c")["node"]: "c3-highmem-88", _real(obj, "f-control")["node"]: "c3-highmem-88"}
+    wall = _real(obj, "f-control")["wall_seconds"]
+    for number, (diag, status) in enumerate(((None, "pass"), (_set(wall_seconds=round(wall * 1.2, 3)), "fail"))):
+        v4 = _calibrate(ctx, f"c15-{number}", diag=diag,
+                        nodes=lambda folder: (_snapshot(folder, "20261207T120000Z.jsonl", both),))
+        (control,) = v4["timing"]["controls"]
+        assert (control["eligible"], control["status"], v4["status"]) == (True, status, status)
+        assert control["facts"]["instance_type"]["type"] == v4["diag"]["instance_type"]["type"] == "c3-highmem-88"
+
+
 CONTROL_ROWS = {
     "V1: the same declarations complete in both runs": _v1,
     "V2: any logical counter differs": _v2,
     "V3: complete in one run only, open, or absent": _v3,
-    "V4: a fast accepted object's output, verdict and wall": _v4,
+    "V4: output and verdict against the historical plain run": _v4,
     "V4: wall, CPU and memory kept as overhead": _v_overhead,
     "refused comparisons": _v_refusals,
     "the run index": _v_index,
     "the command": _v_command,
+    "C1: the tolerance boundaries, against the same-day control": _c1,
+    "C2: a DIAG wall above 1.1C fails": _c2,
+    "C3: a DIAG wall below 0.9C is unknown": _c3,
+    "C4: only the historical row: the wall unknown": _c4,
+    "C5: date, instance type or CPU facts that do not match": _c5,
+    "C6: inputs that do not match": _c6,
+    "C7: refused controls and indexes": _c7,
+    "C8: a control that did not run or accept": _c8,
+    "C9: an invalid or zero wall": _c9,
+    "C10: the historical wall off, the same-day pair within": _c10,
+    "C11: another output or verdict fails": _c11,
+    "C12: several eligible controls": _c12,
+    "C13: three named objects all pass": _c13,
+    "C14: a named object missing, unknown or failed": _c14,
+    "C15: one other known instance type in both arms": _c15,
 }
 
 
 @pytest.mark.parametrize("row", list(CONTROL_ROWS))
 def test_preforce_control_rows(row, tmp_path, capsys):
-    """plan v31, rows V1 to V4 of ``preforce_read.compare_control``, and the command's run index: run directories
-    made here, whose records are ``check_run.record_doc``'s and whose outputs are a real format-4 capture's probe lines
-    (control_positive's), the same lines as format 2 prints them, and F's real output of an object from the store;
-    F's plain run is the store's, with its row of ``f_rows.json``."""
+    """plan v31 rows V1 to V4 and plan v35 rows C1 to C15 of ``preforce_read.compare_control`` and ``_v4``, and the
+    command's run index. V1 to V3 read run directories made here (records of ``check_run.record_doc``, outputs of a
+    real format-4 capture's probe lines and of the same lines as format 2 prints them). The C rows read the private
+    store's real same-day F controls and fa22a71c DIAG runs (``v4-calibration/``), changed in copies, with BET-1402's
+    historical row and output and the real node sources of ``bench/fixtures/nodes/``."""
     CONTROL_ROWS[row](SimpleNamespace(tmp_path=tmp_path, capsys=capsys))
 
 
@@ -1207,7 +1719,7 @@ def _s_v7(ctx):
     assert {"phases open at the end: checking", "declarations open at the end: 1"} <= set(entry["finding"]["causes"])
     name, _row = _object("accepted")
     capped = _run_entry(ctx.tmp_path, "capped", record_bytes(name, commit=DIAG, time_cap=True, wall=19780.0), cut)
-    runs, _digest = fr.read_index(_write_index(ctx.tmp_path, [capped]))
+    runs = fr.read_index(_write_index(ctx.tmp_path, [capped])).runs
     (run_entry,) = fr.summary(runs)["runs"]
     assert runs[0].read["declarations"][0]["censored"] is True
     assert run_entry["open"] == entry["open"] and run_entry["finding"] == entry["finding"]
@@ -1234,7 +1746,7 @@ def _s_v8(ctx):
         ("invalid total", edited(p5, end, _put(*_COUNTS, "visits", value=2))),
         ("missing snapshot", _cut(p5, _number(p5, "decl-start"))), ("sequence gap", gap),
         ("format 2", _format2(blind)))
-    entries += fr.summary([fr.Run({"run_id": "lost"}, None, None, "missing: its Job was lost", None)])["runs"]
+    entries += fr.summary([fr.Run("probe", {"run_id": "lost"}, cause="missing: its Job was lost")])["runs"]
     causes = [entry["finding"]["causes"] for entry in entries]
     assert [entry["finding"]["kind"] for entry in entries] == ["unknown"] * 9
     assert causes[0] == ["refused: not a probe run"]
@@ -1273,7 +1785,7 @@ def _s_v10(ctx):
     samples = [_run_entry(ctx.tmp_path, f"sample{sample}", record_bytes(name, commit=DIAG, time_cap=False, exit_status=0,
                                                                         wall=5.0, sample=sample), text)
                for sample in (1, 2)]
-    runs, _digest = fr.read_index(_write_index(ctx.tmp_path, samples))
+    runs = fr.read_index(_write_index(ctx.tmp_path, samples)).runs
     result = fr.summary(runs)
     assert set(result) == {"runs"}
     assert [(entry["identity"]["run_id"], entry["identity"]["sample"]) for entry in result["runs"]] == [

@@ -10,7 +10,9 @@ check files, run records and outputs. Those files live in one tarball,
 111 forged cases on H1, ``x4_record.check_forged``'s), ``probe/first-run/`` (T2's first probe run, cut),
 ``probe/schedule-v3/`` (real typed native conversion and GC captures with commands and provenance),
 ``probe/preforce-v4/`` (the real format-4 census capture of the H1 build Job, with a ``SOURCES.md`` of its Job,
-commit, command and each file's sha256) and ``SOURCES.md``. Historical members keep their original bytes.
+commit, command and each file's sha256), ``v4-calibration/`` (V4's real same-day F controls and DIAG runs, with their
+Jobs, copy commands and sha256 in its ``SOURCES.md``) and ``SOURCES.md``. Historical members keep their original
+bytes.
 
 - ``make SOURCE --out TARBALL [--write-lock]`` builds the tarball from a directory, deterministically (members in
   name order, mode 0644, mtime 0, uid and gid 0, no owner names, GNU tar, gzip with mtime 0 and no file name), and
