@@ -90,8 +90,9 @@ it: a never-created hand record, or a record with no deadline pod, keeps its hou
 and `hand-record` write no record, `check_record` refuses by row 10, and `budget_snapshot` refuses by row 8. Row 8
 also refuses spent hours plus reservations plus the proposed deadline when that total is beyond the float range. So
 `manifests.may_submit` and `describe` never get or print an infinite total. `record-job` refuses a status count that
-gives more unseen pods than a list holds (`sys.maxsize`), before it makes the pod list. In `create`, a snapshot
-refusal of row 8, 9, 10 or 14 makes no Job, and the loop deletes the lock it took.
+gives a count of unseen pods larger than a list index takes (`sys.maxsize`), before it makes the pod list. That limit
+is the index range, not a memory limit. In `create`, a snapshot refusal of row 8, 9, 10 or 14 makes no Job, and the
+loop deletes the lock it took.
 
 Tests (fakes of the bucket, the metadata server and the manager in `conftest.py`; no test reaches gs:// or a cluster;
 fixtures and their sources in `fixtures/ledger/SOURCES.md`):

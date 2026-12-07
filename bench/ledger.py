@@ -724,9 +724,9 @@ def job_record(
     """``manager-final.json`` (the Job read, kept whole) and the record of an ended Job: each reported pod by
     :func:`pod_hours`, an unseen pod at the deadline for each pod the Job's status counts beyond the reported ones
     (P5), the cluster of the Workload (else the one cluster its pods' ``start.json`` name, note 4), and 0 hours for a
-    Job never admitted. ``workload`` and ``reports`` may be :class:`Failed`. :class:`Refused` too for more unseen pods
-    than a list holds (``sys.maxsize``), and for hours that no finite float holds (:func:`_deadline_hours`,
-    :func:`_sum_hours`)."""
+    Job never admitted. ``workload`` and ``reports`` may be :class:`Failed`. :class:`Refused` too for a count of
+    unseen pods larger than a list index takes (``sys.maxsize``), and for hours that no finite float holds
+    (:func:`_deadline_hours`, :func:`_sum_hours`)."""
     name, uid = _job_name(job), _job_uid(job)
     if not ended(job):
         raise Refused(f"Job {name} (intent {intent_id}) shows neither Complete nor Failed: it has not ended")
@@ -747,8 +747,8 @@ def job_record(
     # turned into hours only when an unseen pod counts it.
     unseen = max(0, counted - len(pods))
     if unseen > sys.maxsize:
-        raise Refused(f"Job {name}: its status counts {counts} give more unseen pods than the {sys.maxsize} entries a "
-                      "list holds")
+        raise Refused(f"Job {name}: its status counts {counts} give a count of unseen pods larger than a list index "
+                      f"takes ({sys.maxsize})")
     entries = (pods + [unseen_pod(deadline)] * unseen) if unseen else pods
     workload_cluster = _m().multikueue.cluster_name(workload)
     clusters = _distinct_clusters(pods)
@@ -1393,27 +1393,21 @@ def budget_snapshot(
         if twice:
             refuse("note 2", f"the proposed manifest (sha256 {next_manifest.manifest_sha256}) is intent/{twice[0]}.json's")
 
-    spent = None
+    spent = committed = decision = None
     if not any(not r.startswith("row 18:") for r in refusals):
         try:
             spent = _sum_hours(hours.values(), "the pre-drivers records")
+            if not refusals and proposed is not None:
+                committed = spent + _sum_hours((r.hours for r in reservations), "the reservations")
+                # may_submit and describe add the proposed Job to this total: beyond the float range it would be inf.
+                if not math.isfinite(committed + proposed):
+                    raise Refused("the spent hours, the reservations and the proposed Job sum to hours outside the "
+                                  "finite numeric range")
         except Refused as refusal:
             refuse("8", str(refusal))
-    decision = None
-    if not refusals and proposed is not None:
-        try:
-            reserved = _sum_hours((r.hours for r in reservations), "the reservations")
-        except Refused as refusal:
-            refuse("8", str(refusal))
-        else:
-            # may_submit and describe add these three in this order: a total beyond the float range would be inf there.
-            if math.isfinite(spent + reserved + proposed):
-                decision = _m().manifests.may_submit(spent + reserved, proposed, CEILING_POD_HOURS)
-            else:
-                refuse("8", "the spent hours, the reservations and the proposed Job sum to hours outside the finite "
-                            "numeric range")
-        if refusals:  # a row-8 refusal stands: no spent hours (Snapshot)
-            spent = None
+            spent = committed = None
+    if committed is not None:
+        decision = _m().manifests.may_submit(committed, proposed, CEILING_POD_HOURS)
     return Snapshot(spent, tuple(reservations), proposed, decision, tuple(refusals))
 
 

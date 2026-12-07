@@ -187,9 +187,9 @@ def unseen(deadline):
     return entry(None, None, None, "deadline", deadline / 3600)
 
 
-def _hours_overflow(what, deadline=HUGE_DEADLINE):
-    """The refusal of a deadline whose hours no float holds, naming ``what``."""
-    return f"{what}: the Job's deadline {deadline} s in hours is outside the finite numeric range"
+def _hours_overflow(what):
+    """The refusal of a deadline of HUGE_DEADLINE seconds, whose hours no float holds, naming ``what``."""
+    return f"{what}: the Job's deadline {HUGE_DEADLINE} s in hours is outside the finite numeric range"
 
 
 # --- the loader of BET-1402's modules -----------------------------------------------------------------------------
@@ -885,11 +885,12 @@ def _s6_numeric_overflow_sum(w):
 
 
 def _s6_numeric_overflow_count(w):
-    """A status count that gives more unseen pods than a list holds is refused before the list is made."""
+    """A status count that gives a count of unseen pods larger than a list index takes is refused before the list is
+    made."""
     job = w.job(CHECK, status={"failed": OVERSIZED, "conditions": [FAILED]})
     counts = {"active": 0, "succeeded": 0, "failed": OVERSIZED}
-    _refused_record(w, job, f"Job {CHECK_NAME}: its status counts {counts} give more unseen pods than the "
-                            f"{sys.maxsize} entries a list holds")
+    _refused_record(w, job, f"Job {CHECK_NAME}: its status counts {counts} give a count of unseen pods larger than a "
+                            f"list index takes ({sys.maxsize})")
 
 
 def _s12_numeric_overflow_sum(w):
@@ -1931,6 +1932,14 @@ def _held(world, loop):
     world.store[ledger.LOCK] = podreport.dumps(ledger.lock_doc("01a2-another-session", "pod-x", "2026-12-06T09:00:00Z", OTHER))
 
 
+def _oversized_record_hours(world, loop):
+    """A Job record whose hours no float holds. ``record-job`` writes the record through the bucket, so its calls are
+    cleared: ``world.bucket.writes()`` then shows the loop's writes alone."""
+    name = _recorded(world)
+    world.store[name] = podreport.dumps({**json.loads(world.store[name]), "hours": OVERSIZED})
+    world.bucket.calls.clear()
+
+
 STEP_CASES = {
     "manifest refused": dict(
         setup=lambda w, l: l.path.write_bytes(b'{"kind": "Job"}'),
@@ -2037,6 +2046,12 @@ STEP_CASES = {
         last=f"deleted the lock {LOCK_URL}",
         lock=False, written=[], manager_writes=[],
     ),
+    "numeric_overflow record hours": dict(
+        setup=_oversized_record_hours,
+        code=1,
+        last=f"deleted the lock {LOCK_URL}",
+        lock=False, written=[], manager_writes=[],
+    ),
 }
 
 
@@ -2070,26 +2085,11 @@ def test_submission_loop_step_failures(step, world, tmp_path, fx):
         assert w.snapshot().reservations == (Reservation("21", f"grade/{name_of(job)}", NEW, 1.0),)
     if step == "numeric_overflow proposed deadline":
         assert f"refused: row 14: {_hours_overflow(f'the proposed Job (intent {NEW})')}" in lines
-
-
-def test_submission_loop_numeric_overflow_record_makes_no_job_and_releases_its_lock(world, tmp_path, fx):
-    """A Job record whose hours no float holds is the snapshot's row-9 refusal, never an ``OverflowError``: the loop
-    writes no intent, sends no dry run and no create, and deletes the lock it took, its only other write."""
-    name = _recorded(world)
-    world.store[name] = podreport.dumps({**json.loads(world.store[name]), "hours": OVERSIZED})
-    before = len(world.bucket.calls)
-    code, lines = Loop(world, tmp_path, fx).run()
-    assert (code, lines) == (1, [
-        "proposed: 1.000000 pod-hours",
-        f"refused: row 9: the Job record jobs/{CHECK_INTENT}.json: of the wrong format: hours {OVERSIZED!r} is no "
-        "count of hours",
-        "refused: no Job is made",
-        f"deleted the lock {LOCK_URL}",
-    ])
-    writes = [call for call in world.bucket.calls[before:] if call[0] in ("create", "delete")]
-    assert writes == [("create", ledger.LOCK), ("delete", ledger.LOCK)]
-    assert not {ledger.LOCK, INTENT_NAME, CREATED_NAME} & set(world.store)
-    assert not [call for call in world.manager.calls if call[0] in ("dry_run", "create")]
+    if step == "numeric_overflow record hours":
+        # The snapshot's row-9 refusal, never an OverflowError: the lock is the loop's only write, created and deleted.
+        assert (f"refused: row 9: the Job record jobs/{CHECK_INTENT}.json: of the wrong format: hours {OVERSIZED!r} is "
+                "no count of hours") in lines
+        assert w.bucket.writes() == [("create", ledger.LOCK), ("delete", ledger.LOCK)]
 
 
 def test_submission_loop_refuses_a_manifest_rendered_twice(world, tmp_path, fx):
