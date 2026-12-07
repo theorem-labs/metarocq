@@ -163,8 +163,9 @@ def test_job_deadline_table(row):
 @pytest.mark.parametrize(
     "run",
     [rj.DeadlineRun(FAST, "object", 19780, None), _accepted(None), _accepted(0), _accepted(-1.0),
-     _accepted(float("nan")), _accepted("30.2"), _accepted(True)],
-    ids=["no F row", "wall absent", "wall zero", "wall negative", "wall NaN", "wall not a number", "wall a bool"],
+     _accepted(float("nan")), _accepted("30.2"), _accepted(True), _accepted(10 ** 400)],
+    ids=["no F row", "wall absent", "wall zero", "wall negative", "wall NaN", "wall not a number", "wall a bool",
+         "numeric_overflow wall no float holds"],
 )
 def test_job_deadline_table_D3_refuses(run):
     with pytest.raises(rj.Refused, match=f"D3: .*{FAST}"):

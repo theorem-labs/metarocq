@@ -60,7 +60,8 @@ def test_l2_margin(cpu, censored, margin, bound):
     assert xr.l2_margin(cpu, censored) == xr.Margin(margin, bound)
 
 
-@pytest.mark.parametrize("cpu", [None, "6603", float("nan"), True, -1.0], ids=["absent", "text", "nan", "bool", "negative"])
+@pytest.mark.parametrize("cpu", [None, "6603", float("nan"), True, -1.0, 10 ** 400],
+                         ids=["absent", "text", "nan", "bool", "negative", "numeric_overflow"])
 def test_l2_margin_row5_refuses_a_row_not_complete(cpu):
     with pytest.raises(xr.Refused, match="^the row is not complete"):
         xr.l2_margin(cpu, False)
@@ -98,7 +99,8 @@ def test_packed_seconds_row4_refuses_another_count_naming_both(count, expected):
         xr.packed_seconds(_walls([1] * count), expected)
 
 
-@pytest.mark.parametrize("wall", [None, "1.0", float("inf")], ids=["absent", "text", "inf"])
+@pytest.mark.parametrize("wall", [None, "1.0", float("inf"), 10 ** 400],
+                         ids=["absent", "text", "inf", "numeric_overflow"])
 def test_packed_seconds_row5_refuses_a_wall_naming_its_object(wall):
     walls = _walls([1] * 60)
     walls["o07"]["wall_seconds"] = wall
@@ -798,6 +800,13 @@ def test_check_record_row4_not_inside_with_no_cause_price_or_issue(field):
     assert no_basis == refusals
 
 
+def test_check_record_row4_numeric_overflow_agent_hours():
+    """A price whose ``agent_hours`` is a JSON integer that no float holds is no price: row 4's refusal, never an
+    ``OverflowError``."""
+    refusals = _changed(lambda r: r["objects"][SLOW_EXCLUDED]["price"].update(agent_hours=10 ** 400))
+    assert refusals == (f"{SLOW_EXCLUDED}: not inside, with no cause, no price with its basis, or no issue field",)
+
+
 def test_check_record_row5_one_of_the_15_with_no_r1_cause():
     name = CAPPED[0]
     assert _changed(lambda r: r["objects"][name].update(r1_causes=[])) == (f"{name}: one of the 15 with no R1 cause",)
@@ -816,9 +825,12 @@ def test_check_record_row5_one_of_the_15_with_no_r1_cause():
      (lambda r: r["pod_hours"].update(drivers=250.6),
       "pod-hours: the record's drivers figure 250.6 differs from the drivers' submit.ledger_hours (250.5)"),
      (lambda r: r["pod_hours"].update(pre_drivers=140.0),
-      "pod-hours: the record's pre-drivers figure 140.0 differs from budget_snapshot's spent hours (140.25)")],
+      "pod-hours: the record's pre-drivers figure 140.0 differs from budget_snapshot's spent hours (140.25)"),
+     (lambda r: r["pod_hours"].update(drivers=10 ** 400), "no pod-hours"),
+     (lambda r: r["pod_hours"].update(pre_drivers=10 ** 400), "no pod-hours")],
     ids=["head-commit", "base-commit", "sibling-merges", "drivers-commit", "assumptions-f", "assumptions-head",
-         "directives", "pod-hours", "drivers-hours", "pre-drivers-hours"],
+         "directives", "pod-hours", "drivers-hours", "pre-drivers-hours", "numeric_overflow-drivers-hours",
+         "numeric_overflow-pre-drivers-hours"],
 )
 def test_check_record_row6_the_header(change, refusal):
     assert _changed(change) == (refusal,)

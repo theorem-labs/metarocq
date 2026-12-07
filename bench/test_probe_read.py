@@ -325,6 +325,19 @@ def test_read_probe_row10_no_record(record, reason):
         pr.read_probe(_finished().text([SUCCESS]), "", record)
 
 
+@pytest.mark.parametrize("field", ["wall_seconds", "cpu_seconds"],
+                         ids=["numeric_overflow-wall", "numeric_overflow-cpu"])
+def test_read_probe_row10_no_record_numeric_overflow(field):
+    """Row 10 over T2's first real probe run and its real record, whose wall or CPU seconds change in memory to a JSON
+    integer that no float holds: ``check_run.read_record`` refuses that record, so the read is ``no record``, never an
+    ``OverflowError``."""
+    folder = private_fixtures.root() / pr.REAL_FIXTURE
+    output = (folder / "output.txt").read_text(encoding="utf-8")
+    changed = json.dumps({**json.loads((folder / "record.json").read_bytes()), field: 10 ** 400}).encode()
+    with pytest.raises(pr.Refused, match="^no record: a run that ran without its wall and CPU seconds$"):
+        pr.read_probe(output, "", changed)
+
+
 def test_read_probe_row11_a_declaration_open_at_a_run_that_ended_without_a_cap():
     w = ProbeLines()
     w.probe()

@@ -78,6 +78,21 @@ for `hand-record --never-created --create-output`.
 A record's `run_ids` are the JSON list in the Job's annotation `theorem.dev/bench-run-ids`, and null for a Job without
 it. A record's `node` and `instance_type` are null: no pod report carries them.
 
+A count of hours (a record's `hours`, and each pod entry's `hours`) is an int or a float, not a bool, 0 or more,
+that a float holds as a finite value. A JSON integer beyond the float range makes the record one of the wrong
+format: row 9 in a snapshot, and a refusal of `hand-record` when it reads that record as a prior record. A Job's
+deadline is a positive whole number of seconds, with no other bound. `_deadline_hours` converts it to hours, and
+refuses hours that no finite float holds, naming the pod, the hand record or the Job. A snapshot refuses such a record
+by row 10, and such a manager or proposed Job by row 14. The ledger converts a deadline only where a record counts
+it: a never-created hand record, or a record with no deadline pod, keeps its hours.
+
+`_sum_hours` adds counts of hours with `math.fsum` and refuses a sum that no finite float represents. Then `record-job`
+and `hand-record` write no record, `check_record` refuses by row 10, and `budget_snapshot` refuses by row 8. Row 8
+also refuses spent hours plus reservations plus the proposed deadline when that total is beyond the float range. So
+`manifests.may_submit` and `describe` never get or print an infinite total. `record-job` refuses a status count that
+gives more unseen pods than a list holds (`sys.maxsize`), before it makes the pod list. In `create`, a snapshot
+refusal of row 8, 9, 10 or 14 makes no Job, and the loop deletes the lock it took.
+
 Tests (fakes of the bucket, the metadata server and the manager in `conftest.py`; no test reaches gs:// or a cluster;
 fixtures and their sources in `fixtures/ledger/SOURCES.md`):
 
@@ -508,7 +523,9 @@ rerun (`--rerun`), each alone in its Job. A planted deadline (`--planted-deadlin
 `theorem.dev/planted: deadline`. The planted modes `deadline`, `cap` (`--planted-cap S`, a test cap of 1 to 19,779 s
 for object runs) and `no-end` (the pod writes no `end.json`) each carry their label; `check_planted` refuses a mode
 without its label, the label without its mode, an unknown value, or a value by any route but the label's downward API,
-and argparse refuses two modes at once.
+and argparse refuses two modes at once. D3 refuses the render for an object that F accepts with no F row, or with an F
+wall that is not a positive int or float that a float holds as a finite value. A JSON integer beyond the float range
+is such a wall.
 
 **The bootstrap** (`render_job.BOOTSTRAP`, run after the cgroup prelude in the image's `python3 -I`) downloads the four
 driver files of `BET2428_CONFIG` with the metadata server's token into `/tmp/bet2428-driver/`, three tries each:
@@ -548,10 +565,12 @@ executable, `input_refused`, `setup_failed`, exit status, `time_cap`, `oom_kille
 `node_cpu`: every run before 2026-12-06) and format 2 (`RECORD_KEYS_V2`, no `sample`: every run before the sample
 index), each format with exactly its keys, and no other format; formats 1 and 2 mean sample 1, their bytes unchanged,
 and the record `read_record` gives carries `sample` for all three. Every record's run id is of `run_id`'s form and
-its sample is the run id's, else the record is refused. A kind=declaration run passes only for a declaration that a
-finished probe run of the same object at the same build, of any sample (a declaration of sample 2 or 3 names the
-full-object probe of sample 1), names in a `decl-start` probe line (`BET2428-PROBE {"ev": "decl-start", "name":
-...}`), the probe directory's record being that probe run id's.
+its sample is the run id's, else the record is refused. A record of a run that ran holds wall and CPU seconds of 0 or
+more that a float holds as finite values. A JSON integer beyond the float range there does not read: step 1 gives
+`earlier pod unreadable`, and the probe read of a declaration run is `unreadable`. A kind=declaration run passes only
+for a declaration that a finished probe run of the same object at the same build, of any sample (a declaration of
+sample 2 or 3 names the full-object probe of sample 1), names in a `decl-start` probe line (`BET2428-PROBE {"ev":
+"decl-start", "name": ...}`), the probe directory's record being that probe run id's.
 
 It reuses BET-1402's `runner` (loaded from the staged copy): `answer_check_file` and `compile_argv` for the command,
 its GCS client (`_request`, `download`, `upload`), `_extract`, `_make_leaf`, `Child` (16 GiB stack, the leaf joined
@@ -699,13 +718,14 @@ It refuses an unrepresentable result and names both lines. It ignores a represen
 `read_probe` also checks the slowest declaration's share of process wall time.
 If that ratio is not finite, the refusal names the declaration's timing line.
 `profile_md` refuses an unrepresentable percentage and names the run and declaration.
+`_finite` applies `_num`'s rule to these three computed values: the elapsed time, the share and the percentage.
 A zero run wall gives a null share.
 **Probe wire format and check_run record format are separate numbers.**
 The existing record formats 1, 2 and 3 keep their sample and identity rules.
 
 Refusal precedence remains:
 
-1. `_record` refuses diagnostic captures and absent or invalid records, including records where `rocq` did not run.
+1. `_record` refuses diagnostic captures and absent or invalid records, including records where `rocq` did not run and records whose wall or CPU seconds no float holds.
 2. `read_probe` checks output text and probe-line presence (`_probe_lines`, shared with `read_native_capture`), then the record's probe flag.
 3. `_fold` binds the wire header's format, then checks each event's fields against it, the sequence numbers, and declaration/phase framing.
 
@@ -780,6 +800,7 @@ GC captures contain idle waits and runtime collections. Their durations are not 
 | Complete/capped short/oracle/full snapshots, active attempts without invented answers, totals counted once | `test_schedule_probe_table_gc` |
 | Unsupported/mixed versions, malformed fields/types/numbers/answers, impossible paths and contradictory totals/results/fuel/accounting | `test_schedule_probe_table_refuses_malformed_input` |
 | A time, CPU clock, duration or sample `seconds` beyond the float range refuses with its line through both readers, never as an `OverflowError` | `test_schedule_probe_table_refuses_malformed_input`, `test_read_probe_refuses_a_number_beyond_the_float_range`, `test_read_samples_refuses_seconds_beyond_the_float_range` |
+| A record's wall or CPU seconds beyond the float range is `no record` for `read_probe`, `unreadable` for the probe admission and `earlier pod unreadable` at step 1, never an `OverflowError` | `test_read_probe_row10_no_record_numeric_overflow`, `test_check_run.py::test_sample_probe_admission`, `test_check_run.py::test_step_failures`, `test_check_run.py::test_read_record_refuses` |
 | Record and diagnostic refusal precede wire checks | `test_read_probe_refuses_its_record_before_reading_format_3_lines`, `test_diagnostic_capture_read_probe_refuses_before_format_3_checks` |
 | Native folds cannot supply row-17 identity evidence | `test_row17_evidence_gives_no_evidence_for_a_standalone_native_fold` |
 | Unchanged declaration admission reads real wire-3 decl-start lines | `test_schedule_probe_admission_reads_real_format_3_decl_start_lines` |
@@ -806,9 +827,12 @@ Compare the rebuilt t4/t4d reads and markdown with an earlier rebuild from ident
 
 Plan.md v20, 5.5 to 5.9, T9 and k3, k6, k7: pure functions over plain data, no command, bucket or cluster call.
 
-- `l2_margin(cpu_seconds, censored)`: 6,603 s less the CPU seconds, exact; `at most` for a run at its cap.
+- `l2_margin(cpu_seconds, censored)`: 6,603 s less the CPU seconds, exact; `at most` for a run at its cap. CPU seconds
+  that are not `_number`'s (an int or a float, not a bool, 0 or more, that a float holds as a finite value, so no JSON
+  integer beyond the float range) give `the row is not complete`.
 - `packed_seconds(walls, expected_count, processes=16)`: longest-processing-time first over `{object: {wall_seconds,
   censored}}`; F's 45 accepted walls give 74.573 s, which BET-1402's record v12 gives as 74.6 s (section 6, line 1285).
+  A wall that is not `_number`'s is refused, naming its object.
 - `machine_note(f_row, head_row)`: `same`, `differs: <F's>, <head's>`, or `unknown` (`unknown`, `not served`, null).
 - `diff_rules(diff_text)` over `git diff BASE..HEAD`: the added lines of `.v` files holding `Extract` or an
   `ExtrOcaml`/`ExtrOCaml` library (`added_extractions`; a directive inside a comment too), the added lines of `.v`
@@ -832,7 +856,9 @@ Plan.md v20, 5.5 to 5.9, T9 and k3, k6, k7: pure functions over plain data, no c
 - `check_record(record, objects, *, object_outcome, outcome_inputs, drivers_hours, pre_drivers_hours, diff_text,
   rocq_project_files)`: every refusal of 5.7's rows 1 to 19 (empty: pass). BET-2432's `goal.object_outcome` and the
   drivers' `submit.ledger_hours` are injected callables until BET-2432 merges (the module docstring gives their
-  signatures); the record's form is `RECORD_KEYS`, `OBJECT_KEYS` and `ROW_FIELDS`.
+  signatures); the record's form is `RECORD_KEYS`, `OBJECT_KEYS` and `ROW_FIELDS`. The header's `pod_hours` figures
+  and a price's `agent_hours` must be `_number`'s too: another value gives `no pod-hours` or row 4's refusal, never an
+  `OverflowError`.
   `outcome_inputs[name]` has one mapping contract: `run_dir` is the selected local driver-read directory;
   `source_run_dir` is its original reported GCS directory; `expected_checker` is the selected checker identity.
   For a local reported directory, `source_run_dir` may be omitted and the resolved local paths must match.
@@ -875,6 +901,7 @@ Source searches for `check_forged`, `check_record`, `outcome_inputs`, `_fake_out
 | Native wire-3 evidence | `x4_record.row17_evidence` stays unchanged: identity checks reject record-free folds. `object_outcome` remains in grading-tools |
 | Real wire-3 declaration starts | `check_run.probe_declarations`, `CheckJob.probe_names` and `declaration_refusal` stay unchanged. They read declaration names and record identity, not conversion stages or probe versions |
 | Historical profile consumers outside this repo | regenerate the local `t4` and `t4d` reads and profile/cause tables from raw files below; do not load `reads.pkl` |
+| A JSON integer beyond the float range in a record's wall or CPU seconds, an x4 figure, a ledger count of hours or F's wall | Each module's own predicate refuses it: `check_run._number` (through `read_record`, so `earlier_state`, `CheckJob.probe_names` and `probe_read._record`), `x4_record._number` (`_exact`, so `l2_margin` and `packed_seconds`; `check_record`), `ledger._hours_value` (`record_shape`, so `check_record` and the prior records of `hand_record_doc`) and `render_job.expected_seconds` (D3). Ledger deadlines and sums go through `ledger._deadline_hours`, `_sum_hours` and `_record_hours` (`unseen_pod`, `pod_hours`, `job_record`, `hand_record_doc`, `check_record`, `budget_snapshot`); `describe` is unchanged and prints a total only when `budget_snapshot` made a decision on a finite total |
 
 ### Rebuilding profile inputs from local raw runs
 

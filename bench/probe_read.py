@@ -93,9 +93,9 @@ def _int(value: object, *, null: bool = False, positive: bool = False) -> None:
 
 
 def _num(value: object, *, null: bool = False) -> None:
-    """A number of seconds: an int or a float, not a bool, that a float holds as a finite value. Each probe-line field
-    that PROBE.md types ``number`` is one, and so are a sample's ``seconds`` and an open declaration's elapsed time
-    (:func:`_fold`). An integer beyond the float range is refused, not raised."""
+    """The finite-number rule: ``value`` is an int or a float, not a bool, that a float holds as a finite value; with
+    ``null``, None too. :class:`_Bad` otherwise: an int beyond the float range is refused, never raised as an
+    ``OverflowError``."""
     if value is None and null:
         return
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -106,6 +106,15 @@ def _num(value: object, *, null: bool = False) -> None:
         raise _Bad("seconds is outside the finite numeric range") from None
     if not finite:
         raise _Bad(f"{value!r} is not a number")
+
+
+def _finite(value: float, what: str) -> float:
+    """``value``, a number the reader computed, when it is :func:`_num`'s; else :class:`Refused`, naming ``what``."""
+    try:
+        _num(value)
+    except _Bad as error:
+        raise Refused(f"{what}: {error}") from None
+    return value
 
 
 def _secs(value: object, *, null: bool = False) -> None:
@@ -681,12 +690,8 @@ def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
             if ev == "gc" and event["decl"] is not None:
                 elapsed = event["decl_s"]
             else:
-                elapsed = round(event["t"] - open_decl["start_t"], 6)
-                try:
-                    _num(elapsed)
-                except _Bad as error:
-                    raise Refused(f"probe line {number}: the elapsed time since start line {open_decl['start_line']}: "
-                                  f"{error}") from None
+                elapsed = _finite(round(event["t"] - open_decl["start_t"], 6),
+                                  f"probe line {number}: the elapsed time since start line {open_decl['start_line']}")
             if elapsed >= 0:
                 open_decl.update(wall_s=elapsed, timing_basis="through last captured event",
                                  timing_line=number, timing_t=event["t"])
@@ -779,12 +784,9 @@ def read_probe(output_text: object, samples_text: object, record: object) -> dic
     slowest = max(measured, key=lambda d: (d["wall_s"], -d["start_line"])) if measured else None
     share = None
     if slowest is not None and run_wall:
-        share = round(slowest["wall_s"] / run_wall, 6)
-        try:
-            _num(share)
-        except _Bad as error:
-            raise Refused(f"probe line {slowest['timing_line']}: the share of {slowest['name']} at {slowest['pos']} in "
-                          f"the run's wall {run_wall}: {error}") from None
+        share = _finite(round(slowest["wall_s"] / run_wall, 6),
+                        f"probe line {slowest['timing_line']}: the share of {slowest['name']} at {slowest['pos']} in "
+                        f"the run's wall {run_wall}")
     output_bytes = output_text.encode("utf-8")
     run_dir = check_run.run_dir(doc["run_id"]) + doc["pod"] + "/"
     return {
@@ -853,11 +855,8 @@ def _n(value: object) -> str:
 def _percent(share: float, what: str) -> str:
     """``share`` as a percentage with one decimal. :class:`Refused`, naming ``what``, when the percentage is not
     :func:`_num`'s finite number (a share above about 1.8e306)."""
-    try:
-        _num(share * 100)
-    except _Bad as error:
-        raise Refused(f"{what}: the share {share} as a percentage: {error}") from None
-    return f"{share:.1%}"
+    percent = _finite(share * 100, f"{what}: the share {share} as a percentage")
+    return f"{percent:.1f}%"
 
 
 def _stages(conv: Mapping) -> tuple:

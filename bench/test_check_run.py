@@ -735,6 +735,9 @@ def _leaf(**obs):
                                 "memory_events_local": EVENTS, **obs}
 
 
+#: A JSON integer that no float holds (the float range ends near 1.8e308).
+OVERSIZED = 10 ** 400
+
 STEP_ROWS = {
     # row: (how it changes the world before the run, the pod's exit code, what the run leaves)
     "1: an earlier pod's record shows an exit status": ("ran", {"exit_status": 0}),
@@ -745,6 +748,10 @@ STEP_ROWS = {
     "1: an earlier pod's record is absent": ("unreadable", None),
     "1: an earlier pod's record does not read": ("unreadable", b"{not json"),
     "1: an earlier pod's record is of another form": ("unreadable", b'{"format": 1}'),
+    "1: an earlier pod's record has wall seconds no float holds (numeric_overflow)": (
+        "unreadable", {"exit_status": 0, "wall_seconds": OVERSIZED}),
+    "1: an earlier pod's record has CPU seconds no float holds (numeric_overflow)": (
+        "unreadable", {"exit_status": 0, "cpu_seconds": OVERSIZED}),
     "2: an input refused": ("input", None),
     "3: the leaf not made": ("setup", {"leaf_answer": (None, {"made": False, "memory_max": None})}),
     "3: memory.max reads another value": ("setup", {"leaf_answer": _leaf(memory_max="max\n")}),
@@ -781,7 +788,7 @@ def test_step_failures(world, row, capsys):
     elif how == "again":
         _earlier(world, run["run_id"], _a_record(run, **detail))
     elif how == "unreadable":
-        _earlier(world, run["run_id"], detail)
+        _earlier(world, run["run_id"], _a_record(run, **detail) if isinstance(detail, dict) else detail)
     elif how == "input":
         world.store[world.tree["object"]] = Blob(TREE_SIZE, "3" * 64)
     elif how in ("setup", "ran-here"):
@@ -961,6 +968,8 @@ READ_RECORD_REFUSALS = {
     "node_cpu cpus given with an error": "node_cpu's cpus is null without its error, or given with one",
     "node_cpu cpus zero": "node_cpu's cpus 0 is not of its form",
     "node_cpu an unknown field error": "node_cpu's errors is not a mapping of its fields",
+    "numeric_overflow: wall seconds no float holds": "a run that ran without its wall and CPU seconds",
+    "numeric_overflow: CPU seconds no float holds": "a run that ran without its wall and CPU seconds",
 }
 
 
@@ -980,6 +989,10 @@ def test_read_record_refuses(world, change):
         doc["verdict"] = "accepted"
     elif change == "a wall that is no number":
         doc["wall_seconds"] = "30"
+    elif change == "numeric_overflow: wall seconds no float holds":
+        doc["wall_seconds"] = OVERSIZED
+    elif change == "numeric_overflow: CPU seconds no float holds":
+        doc["cpu_seconds"] = OVERSIZED
     elif change in ("format 3 without node_cpu", "format 2 without node_cpu"):
         del doc["node_cpu"]
     elif change == "format 3 without sample":
@@ -1437,6 +1450,7 @@ SAMPLE_PROBE_ROWS = (
     "I15: a probe of another object",
     "I15: a probe line that does not read",
     "I15: a probe record that does not read",
+    "I15: a probe record whose wall seconds no float holds (numeric_overflow)",
     "I15: a declaration the probe did not reach",
     "I15: the probe's directory holds another sample's record",
 )
@@ -1485,6 +1499,10 @@ def test_sample_probe_admission(world, row):
         world.store[f"{cr.run_dir(probe)}probe-pod/output.txt"] += f"{cr.PROBE_PREFIX}{{not json\n".encode()
     elif row == "I15: a probe record that does not read":
         world.store[f"{cr.run_dir(probe)}probe-pod/record.json"] = b"{not json"
+    elif row == "I15: a probe record whose wall seconds no float holds (numeric_overflow)":
+        name = f"{cr.run_dir(probe)}probe-pod/record.json"
+        world.store[name] = json.dumps({**json.loads(world.store[name]), "wall_seconds": OVERSIZED}).encode()
+        assert world.job(config).probe_names(run) == cr.Fetched("unreadable")
     elif row == "I15: the probe's directory holds another sample's record":
         other = _probe_run(world, names=(DECL,), sample=2, pod="probe-pod-2")
         for name in list(world.store):

@@ -61,8 +61,9 @@ class Margin(NamedTuple):
 
 
 def _exact(value: object, what: str) -> Fraction:
-    """A finite, non-negative number as an exact fraction of its decimal text; :class:`Refused` otherwise."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+    """A finite, non-negative number (:func:`_number`) as an exact fraction of its decimal text; :class:`Refused`
+    otherwise."""
+    if not _number(value):
         raise Refused(f"{what} is {value!r}: not a number of seconds")
     return Fraction(str(value))
 
@@ -868,7 +869,15 @@ def _present(value: object) -> bool:
 
 
 def _number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+    """Whether ``value`` is a finite number of 0 or more: an int or a float, not a bool, that a float holds as a finite
+    value. An int beyond the float range is not one (``math.isfinite`` raises for it)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:
+        return False
+    return finite and value >= 0
 
 
 def _check_header(record: Mapping, *, diff_text: str, drivers_hours: Callable[[], float],

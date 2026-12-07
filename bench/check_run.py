@@ -757,7 +757,15 @@ def record_doc(**fields) -> dict:
 
 
 def _number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+    """Whether ``value`` is a finite number of 0 or more: an int or a float, not a bool, that a float holds as a finite
+    value. An int beyond the float range is not one (``math.isfinite`` raises for it)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:
+        return False
+    return finite and value >= 0
 
 
 def read_record(data: object) -> dict:
@@ -766,7 +774,9 @@ def read_record(data: object) -> dict:
     (``node_cpu`` and ``sample``), each with exactly its keys, and no other format. Its run id is of :func:`run_id`'s
     form and agrees with its sample (:func:`check_identity`): format 3's ``sample``, 1 for formats 1 and 2, which hold
     none. The record it gives is decoded: the raw record with ``sample`` set to that index (the bytes are never
-    changed). A record holds ``input_refused`` or ``setup_failed`` (``rocq`` did not run) or neither (it ran)."""
+    changed). A record holds ``input_refused`` or ``setup_failed`` (``rocq`` did not run) or neither (it ran). A record
+    of a run that ran holds wall and CPU seconds of :func:`_number`'s form, so an int beyond the float range there is a
+    ``ValueError`` too."""
     if not isinstance(data, bytes) or not data:
         raise ValueError("absent or empty")
     try:

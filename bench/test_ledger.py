@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import re
+import sys
 from datetime import datetime, timedelta
 
 import pytest
@@ -45,6 +46,12 @@ OVER = (
 RUNNING = {"active": 1, "startTime": T0, "conditions": [{"type": "Suspended", "status": "False", "reason": "JobResumed"}]}
 COMPLETE = {"type": "Complete", "status": "True", "reason": "CompletionsReached"}
 FAILED = {"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}
+#: Integers of the numeric_overflow cases. No float holds OVERSIZED: the float range ends near 1.8e308. A deadline of
+#: HUGE_DEADLINE seconds is about 2.8e308 hours, which no float holds. A deadline of LARGE_DEADLINE seconds is about
+#: 1.67e308 hours, which a float holds, and two such hours sum beyond the float range.
+OVERSIZED = 10 ** 400
+HUGE_DEADLINE = 10 ** 312
+LARGE_DEADLINE = 6 * 10 ** 311
 
 
 def at(seconds: int, base: str = T0) -> str:
@@ -178,6 +185,11 @@ def entry(pod, start, end, source, hours):
 
 def unseen(deadline):
     return entry(None, None, None, "deadline", deadline / 3600)
+
+
+def _hours_overflow(what, deadline=HUGE_DEADLINE):
+    """The refusal of a deadline whose hours no float holds, naming ``what``."""
+    return f"{what}: the Job's deadline {deadline} s in hours is outside the finite numeric range"
 
 
 # --- the loader of BET-1402's modules -----------------------------------------------------------------------------
@@ -353,6 +365,13 @@ POD_CASES = {
     "P5": lambda r: (None, {}, None, 3600, PodHours(P, None, None, "deadline", 1.0, None)),
     "P5 no deadline": lambda r: (None, {}, None, 0, f"pod {P}: the Job's deadline 0 is not a positive whole number of seconds"),
     "P6": lambda r: (*r(start=T0, start_lost=True, end=at(45)), 7200, PodHours(P, None, None, "deadline", 2.0, None)),
+    "P5 a deadline whose hours a float holds": lambda r: (
+        None, {}, None, LARGE_DEADLINE, PodHours(P, None, None, "deadline", LARGE_DEADLINE / 3600, None)
+    ),
+    "P5 numeric_overflow deadline": lambda r: (None, {}, None, HUGE_DEADLINE, _hours_overflow(f"pod {P}")),
+    "P6 numeric_overflow deadline": lambda r: (
+        *r(start=T0, start_lost=True, end=at(45)), HUGE_DEADLINE, _hours_overflow(f"pod {P}")
+    ),
     "P7 empty": lambda r: (b"", {}, None, 3600, f"pod {P}: start.json: empty"),
     "P7 unreadable": lambda r: (b"\xff\xfe", {}, None, 3600, f"pod {P}: start.json: unreadable (not UTF-8)"),
     "P7 malformed": lambda r: (b'{"format": 1', {}, None, 3600, f"pod {P}: start.json: not JSON"),
@@ -822,6 +841,97 @@ def _note13_cluster_and_no_pods(w):
     assert (record["admitted"], record["cluster"], record["pods"], record["hours"]) == (True, "theorem-us-central1", [], 0.0)
 
 
+def _refused_record(w, job, reason):
+    """``record-job`` of ``job`` is refused with ``reason``, and writes neither its record nor manager-final.json."""
+    with pytest.raises(ledger.Refused) as refusal:
+        w.record(job)
+    assert str(refusal.value) == reason
+    assert ledger.record_object(PRE, intent_of(job)) not in w.store
+    assert ledger.manager_final_object(PRE, intent_of(job)) not in w.store
+
+
+def _refused_hand(w, how, reason):
+    """``hand-record`` of CHECK_INTENT is refused with ``reason``, and writes no record."""
+    with pytest.raises(ledger.Refused) as refusal:
+        w.hand(CHECK_INTENT, how)
+    assert str(refusal.value) == reason
+    assert ledger.record_object(PRE, CHECK_INTENT) not in w.store
+
+
+def _s5_numeric_overflow_deadline_pod(w):
+    job = w.job(CHECK, deadline=HUGE_DEADLINE)
+    w.pod(job, "bbbbb", start=T0, start_lost=True, end=at(45))
+    _refused_record(w, job, _hours_overflow(f"pod {CHECK_NAME}-bbbbb"))
+
+
+def _s5_numeric_overflow_deadline_unused(w):
+    """A deadline that no pod of the record counts is never turned into hours: the record and the snapshot keep the
+    reported pod's hours."""
+    job = w.job(CHECK, deadline=HUGE_DEADLINE)
+    w.pod(job, "x9k2p", start=T0, end=at(45))
+    record = w.recorded_and_gone(job)
+    assert (record["active_deadline_seconds"], record["hours"]) == (HUGE_DEADLINE, 45 / 3600)
+    assert w.snapshot() == Snapshot(45 / 3600, (), None, None, ())
+
+
+def _s6_numeric_overflow_unseen_deadline(w):
+    _refused_record(w, w.job(CHECK, deadline=HUGE_DEADLINE), _hours_overflow("an unseen pod"))
+
+
+def _s6_numeric_overflow_sum(w):
+    """Two unseen pods, each of hours that a float holds, whose sum no float holds."""
+    job = w.job(CHECK, deadline=LARGE_DEADLINE, status={"failed": 2, "conditions": [FAILED]})
+    _refused_record(w, job, f"the pods of Job {CHECK_NAME} sum to hours outside the finite numeric range")
+
+
+def _s6_numeric_overflow_count(w):
+    """A status count that gives more unseen pods than a list holds is refused before the list is made."""
+    job = w.job(CHECK, status={"failed": OVERSIZED, "conditions": [FAILED]})
+    counts = {"active": 0, "succeeded": 0, "failed": OVERSIZED}
+    _refused_record(w, job, f"Job {CHECK_NAME}: its status counts {counts} give more unseen pods than the "
+                            f"{sys.maxsize} entries a list holds")
+
+
+def _s12_numeric_overflow_sum(w):
+    """Two deadline pods of a ran Job, each of hours that a float holds, whose sum no float holds."""
+    job = w.job(CHECK, on_manager=False, deadline=LARGE_DEADLINE)
+    w.pod(job, "aaaaa", start=T0, start_lost=True, end=at(45))
+    w.pod(job, "bbbbb", start=T0, start_lost=True, end=at(45))
+    _refused_hand(w, ledger.RAN, f"the pods of intent {CHECK_INTENT} sum to hours outside the finite numeric range")
+
+
+def _s13_numeric_overflow_prior_record(w):
+    """A prior record whose hours no float holds is of another form: the hand record that reads it is refused."""
+    first = w.job(BUILD)
+    w.pod(first, "a1b2c", start=T0, end=at(900))
+    w.recorded_and_gone(first)
+    name = ledger.record_object(PRE, BUILD_INTENT)
+    w.store[name] = podreport.dumps({**json.loads(w.store[name]), "hours": OVERSIZED})
+    job = w.job(CHECK, on_manager=False)
+    w.pod(job, "aaaaa", start=T0, end=at(45))
+    _refused_hand(w, ledger.RAN, f"jobs/{BUILD_INTENT}.json: hours {OVERSIZED!r} is no count of hours")
+
+
+def _s14_numeric_overflow_ran(w):
+    job = w.job(CHECK, on_manager=False, deadline=HUGE_DEADLINE)
+    w.pod(job, "aaaaa", start=T0, end=at(45))
+    _refused_hand(w, ledger.RAN, _hours_overflow(f"the ran hours of intent {CHECK_INTENT}"))
+
+
+def _s16_numeric_overflow_never_created(w):
+    """A never-created record counts 0 hours: its deadline, whose hours no float holds, is never turned into hours,
+    by the writer or by the snapshot."""
+    w.put_intent(CHECK_INTENT, "grade", HUGE_DEADLINE)
+    doc = w.hand(CHECK_INTENT, ledger.NEVER_CREATED, evidence="Error from server (Forbidden): denied")
+    assert (doc["hours"], doc["active_deadline_seconds"]) == (0.0, HUGE_DEADLINE)
+    assert w.snapshot() == Snapshot(0.0, (), None, None, ())
+
+
+def _s17_numeric_overflow_unknown_outcome(w):
+    w.put_intent(CHECK_INTENT, "grade", HUGE_DEADLINE)
+    _refused_hand(w, ledger.UNKNOWN_OUTCOME, _hours_overflow(f"the unknown-outcome hours of intent {CHECK_INTENT}"))
+
+
 RECORD_JOB_CASES = {
     "S1 Complete": _s1_complete,
     "S1 Failed": _s1_failed,
@@ -834,8 +944,13 @@ RECORD_JOB_CASES = {
     "S4 deadline not the intent's": _s4_deadline_not_the_intents,
     "S4 status count malformed": _s4_counts_malformed,
     "S5 pod_hours of each pod": _s5_pod_hours,
+    "S5 numeric_overflow deadline pod (P6)": _s5_numeric_overflow_deadline_pod,
+    "S5 numeric_overflow deadline that no pod counts": _s5_numeric_overflow_deadline_unused,
     "S6 unseen pod (P5)": _s6_unseen,
     "S6 unseen beside reported": _s6_unseen_beside_reported,
+    "S6 numeric_overflow unseen pod deadline": _s6_numeric_overflow_unseen_deadline,
+    "S6 numeric_overflow sum of unseen pods": _s6_numeric_overflow_sum,
+    "S6 numeric_overflow status count": _s6_numeric_overflow_count,
     "S7 uncounted pod still counted": _s7_uncounted_pod,
     "S8 manager-final.json": _s8_manager_final,
     "S8 manager-final.json other": _s8_manager_final_other,
@@ -847,19 +962,24 @@ RECORD_JOB_CASES = {
     "S11 Job gone": _s11_job_gone,
     "S11 Workload read fails": _s11_workload_read_fails,
     "S12 hand record from reports": _s12_hand_from_reports,
+    "S12 numeric_overflow sum of reported pods": _s12_numeric_overflow_sum,
     "S13 hand record sources": _s13_sources,
     "S13 no read-back": _s13_no_read_back,
     "S13 start.json clusters disagree": _s13_clusters_disagree,
     "S13 start.json unlike Workload (architect note 5)": _s13_start_json_unlike_workload,
+    "S13 numeric_overflow prior record": _s13_numeric_overflow_prior_record,
     "S14 deadline larger": _s14_deadline_larger,
     "S14 reported larger": _s14_reported_larger,
+    "S14 numeric_overflow ran deadline": _s14_numeric_overflow_ran,
     "S15 C10 input": _s15_c10_input,
     "S16 never created": _s16_never_created,
     "S16 never created needs output": _s16_never_created_needs_output,
     "S16 never created, manager unread": _s16_never_created_manager_unread,
     "S16 Job on the manager": _s16_job_on_manager,
+    "S16 numeric_overflow never created": _s16_numeric_overflow_never_created,
     "S17 unknown outcome": _s17_unknown_outcome,
     "S17 unknown outcome but it ran": _s17_unknown_outcome_but_it_ran,
+    "S17 numeric_overflow unknown outcome deadline": _s17_numeric_overflow_unknown_outcome,
     "note 2 two Jobs": _note2_two_jobs,
     "note 2 read-back of another Job": _note2_read_back_of_another_job,
     "note 4 cluster from start.json": _note4_cluster_from_start_json,
@@ -1266,6 +1386,117 @@ def _stray(w):
     assert w.snapshot(proposal()) == Snapshot(0.0, (), 1.0, PERMIT, ())
 
 
+def _with_deadline(w, intent, deadline, *, pod_hours=None, hours=None):
+    """The stored intent and record of ``intent`` moved to ``deadline`` seconds; with ``pod_hours``, each pod entry's
+    hours, and with ``hours``, the record's hours."""
+    name = ledger.record_object(PRE, intent)
+    doc = json.loads(w.store[name])
+    w.put_intent(intent, doc["namespace"], deadline)
+    doc["active_deadline_seconds"] = deadline
+    if pod_hours is not None:
+        for pod in doc["pods"]:
+            pod["hours"] = pod_hours
+    if hours is not None:
+        doc["hours"] = hours
+    w.store[name] = podreport.dumps(doc)
+
+
+def _row8_numeric_overflow_spent(w):
+    """Two records, each of hours that a float holds, whose sum no float holds."""
+    for kind, intent in ((CHECK, CHECK_INTENT), (BUILD, BUILD_INTENT)):
+        w.recorded_and_gone(w.job(kind))
+        _with_deadline(w, intent, LARGE_DEADLINE, pod_hours=LARGE_DEADLINE / 3600, hours=LARGE_DEADLINE / 3600)
+    reason = "row 8: the pre-drivers records sum to hours outside the finite numeric range"
+    assert w.snapshot(proposal()) == Snapshot(None, (), 1.0, None, (reason,))
+
+
+def _row8_numeric_overflow_reserved(w):
+    """Two Jobs on the manager, each reserving hours that a float holds, whose sum no float holds."""
+    w.job(CHECK, status=RUNNING, deadline=LARGE_DEADLINE)
+    w.job(BUILD, status=RUNNING, deadline=LARGE_DEADLINE)
+    reserved = (
+        Reservation("4", f"grade/{CHECK_NAME}", CHECK_INTENT, LARGE_DEADLINE / 3600),
+        Reservation("4b", f"builds-bet/{BUILD_NAME}", BUILD_INTENT, LARGE_DEADLINE / 3600),
+    )
+    reason = "row 8: the reservations sum to hours outside the finite numeric range"
+    assert w.snapshot(proposal()) == Snapshot(None, reserved, 1.0, None, (reason,))
+
+
+def _row8_numeric_overflow_total(w):
+    """A reservation and the proposed Job, each of hours that a float holds, whose total no float holds: no decision is
+    made, and ``describe`` prints no total."""
+    w.job(CHECK, status=RUNNING, deadline=LARGE_DEADLINE)
+    hours = LARGE_DEADLINE / 3600
+    snapshot = w.snapshot(proposal(deadline=LARGE_DEADLINE))
+    reason = ("row 8: the spent hours, the reservations and the proposed Job sum to hours outside the finite numeric "
+              "range")
+    reserved = (Reservation("4", f"grade/{CHECK_NAME}", CHECK_INTENT, hours),)
+    assert snapshot == Snapshot(None, reserved, hours, None, (reason,))
+    assert not any(line.startswith("total ") for line in ledger.describe(snapshot).splitlines())
+
+
+def _row9_numeric_overflow_hours(w):
+    name = _recorded(w)
+    w.store[name] = podreport.dumps({**json.loads(w.store[name]), "hours": OVERSIZED})
+    assert _refusals(w) == (
+        f"row 9: the Job record jobs/{CHECK_INTENT}.json: of the wrong format: hours {OVERSIZED!r} is no count of "
+        "hours",
+    )
+
+
+def _row9_numeric_overflow_pod_hours(w):
+    name = _recorded(w)
+    doc = json.loads(w.store[name])
+    doc["pods"][0]["hours"] = OVERSIZED
+    w.store[name] = podreport.dumps(doc)
+    assert _refusals(w) == (
+        f"row 9: the Job record jobs/{CHECK_INTENT}.json: of the wrong format: a pod entry of another form: "
+        f"{doc['pods'][0]}",
+    )
+
+
+def _row10_numeric_overflow_unseen(w):
+    w.recorded_and_gone(w.job(CHECK))
+    _with_deadline(w, CHECK_INTENT, HUGE_DEADLINE)
+    assert _refusals(w) == (f"row 10: the Job record jobs/{CHECK_INTENT}.json: {_hours_overflow('an unseen pod')}",)
+
+
+def _row10_numeric_overflow_deadline_pod(w):
+    job = w.job(CHECK)
+    w.pod(job, "aaaaa", start=T0, start_lost=True, end=at(45))
+    w.recorded_and_gone(job)
+    _with_deadline(w, CHECK_INTENT, HUGE_DEADLINE)
+    reason = _hours_overflow(f"pod {CHECK_NAME}-aaaaa")
+    assert _refusals(w) == (f"row 10: the Job record jobs/{CHECK_INTENT}.json: {reason}",)
+
+
+def _row10_numeric_overflow_unknown_outcome(w):
+    w.put_intent(CHECK_INTENT, "grade", 3600)
+    w.hand(CHECK_INTENT, ledger.UNKNOWN_OUTCOME)
+    _with_deadline(w, CHECK_INTENT, HUGE_DEADLINE)
+    reason = _hours_overflow("its unknown-outcome hours")
+    assert _refusals(w) == (f"row 10: the Job record jobs/{CHECK_INTENT}.json: {reason}",)
+
+
+def _row10_numeric_overflow_sum(w):
+    """Two unseen pods of a record, each of hours that a float holds, whose sum no float holds."""
+    w.recorded_and_gone(w.job(CHECK, status={"failed": 2, "conditions": [FAILED]}))
+    _with_deadline(w, CHECK_INTENT, LARGE_DEADLINE, pod_hours=LARGE_DEADLINE / 3600)
+    assert _refusals(w) == (
+        f"row 10: the Job record jobs/{CHECK_INTENT}.json: its pods sum to hours outside the finite numeric range",
+    )
+
+
+def _row14_numeric_overflow(w):
+    w.job(CHECK, status=RUNNING, deadline=HUGE_DEADLINE)
+    assert _refusals(w) == (f"row 14: {_hours_overflow(f'Job grade/{CHECK_NAME} on the manager')}",)
+
+
+def _row14_numeric_overflow_proposed(w):
+    reason = _hours_overflow("the proposed Job (intent 0123456789ab)")
+    assert _refusals(w, proposal(deadline=HUGE_DEADLINE)) == (f"row 14: {reason}",)
+
+
 BUDGET_CASES = {
     "row 1": _row1,
     "row 2": _row2,
@@ -1278,6 +1509,9 @@ BUDGET_CASES = {
     "row 6": _row6,
     "row 7": _row7,
     "row 8": _row8,
+    "row 8 numeric_overflow spent hours": _row8_numeric_overflow_spent,
+    "row 8 numeric_overflow reservations": _row8_numeric_overflow_reserved,
+    "row 8 numeric_overflow total": _row8_numeric_overflow_total,
     "row 9 read-back not on the manager": _row9_read_back_gone,
     "row 9 empty": _row9_empty,
     "row 9 unreadable": _row9_unreadable,
@@ -1286,9 +1520,15 @@ BUDGET_CASES = {
     "row 9 another Job": _row9_other_job,
     "row 9 no intent": _row9_no_intent,
     "row 9 read-back without intent": _row9_read_back_without_intent,
+    "row 9 numeric_overflow record hours": _row9_numeric_overflow_hours,
+    "row 9 numeric_overflow pod hours": _row9_numeric_overflow_pod_hours,
     "row 10 pod hours": _row10_hours,
     "row 10 uncounted pod": _row10_uncounted,
     "row 10 record hours": _row10_record_hours,
+    "row 10 numeric_overflow unseen pod deadline": _row10_numeric_overflow_unseen,
+    "row 10 numeric_overflow deadline pod": _row10_numeric_overflow_deadline_pod,
+    "row 10 numeric_overflow unknown-outcome deadline": _row10_numeric_overflow_unknown_outcome,
+    "row 10 numeric_overflow sum of pod hours": _row10_numeric_overflow_sum,
     "row 11 listing": _row11_listing,
     "row 11 record object": _row11_object,
     "row 11 pod report object": _row11_report,
@@ -1311,6 +1551,8 @@ BUDGET_CASES = {
     "row 14 proposed zero": _row14_proposed(0),
     "row 14 proposed absent": _row14_proposed(None),
     "row 14 proposed nonnumeric": _row14_proposed(3600.0),
+    "row 14 numeric_overflow manager deadline": _row14_numeric_overflow,
+    "row 14 numeric_overflow proposed deadline": _row14_numeric_overflow_proposed,
     "row 15": _row15,
     "row 16": _row16,
     "row 17": _row17,
@@ -1788,6 +2030,13 @@ STEP_CASES = {
         last=f"the lock {LOCK_URL} was not deleted, and is kept: {ERR}",
         lock=True, written=[], manager_writes=[],
     ),
+    "numeric_overflow proposed deadline": dict(
+        setup=lambda w, l: None,
+        manifest="over", deadline=HUGE_DEADLINE,
+        code=1,
+        last=f"deleted the lock {LOCK_URL}",
+        lock=False, written=[], manager_writes=[],
+    ),
 }
 
 
@@ -1819,6 +2068,28 @@ def test_submission_loop_step_failures(step, world, tmp_path, fx):
         # The Job is on the manager with its intent and no read-back: the next snapshot reserves it by row 21.
         [job] = w.manager.jobs_by_ns["grade"]
         assert w.snapshot().reservations == (Reservation("21", f"grade/{name_of(job)}", NEW, 1.0),)
+    if step == "numeric_overflow proposed deadline":
+        assert f"refused: row 14: {_hours_overflow(f'the proposed Job (intent {NEW})')}" in lines
+
+
+def test_submission_loop_numeric_overflow_record_makes_no_job_and_releases_its_lock(world, tmp_path, fx):
+    """A Job record whose hours no float holds is the snapshot's row-9 refusal, never an ``OverflowError``: the loop
+    writes no intent, sends no dry run and no create, and deletes the lock it took, its only other write."""
+    name = _recorded(world)
+    world.store[name] = podreport.dumps({**json.loads(world.store[name]), "hours": OVERSIZED})
+    before = len(world.bucket.calls)
+    code, lines = Loop(world, tmp_path, fx).run()
+    assert (code, lines) == (1, [
+        "proposed: 1.000000 pod-hours",
+        f"refused: row 9: the Job record jobs/{CHECK_INTENT}.json: of the wrong format: hours {OVERSIZED!r} is no "
+        "count of hours",
+        "refused: no Job is made",
+        f"deleted the lock {LOCK_URL}",
+    ])
+    writes = [call for call in world.bucket.calls[before:] if call[0] in ("create", "delete")]
+    assert writes == [("create", ledger.LOCK), ("delete", ledger.LOCK)]
+    assert not {ledger.LOCK, INTENT_NAME, CREATED_NAME} & set(world.store)
+    assert not [call for call in world.manager.calls if call[0] in ("dry_run", "create")]
 
 
 def test_submission_loop_refuses_a_manifest_rendered_twice(world, tmp_path, fx):

@@ -173,7 +173,8 @@ def expected_seconds(run: DeadlineRun) -> tuple[Fraction, bool]:
     """5.12's expected time of one run, exact, and whether the run must be alone in its Job: an object that F accepts
     ten times F's wall, at least 300 s (D1, D2); one of the 15 that F's row shows at the cap, a declaration run, and a
     rerun of a lost run, their time cap, alone (D4, D5, D6). :class:`Refused` names the object for an accepted object
-    with no F row or no positive wall (D3), and for an F row of another verdict."""
+    with no F row or no positive wall (D3; a wall is a positive int or float, not a bool, that a float holds as a
+    finite value), and for an F row of another verdict."""
     if run.kind == check_run.DECLARATION or run.rerun:
         return Fraction(run.time_cap), True
     row = run.f_row
@@ -185,7 +186,11 @@ def expected_seconds(run: DeadlineRun) -> tuple[Fraction, bool]:
     if verdict != "accepted":
         raise Refused(f"5.12: F's row of {run.object} is {verdict!r}, neither accepted nor at the cap")
     wall = row.get("wall_seconds")
-    if not isinstance(wall, (int, float)) or isinstance(wall, bool) or not math.isfinite(wall) or wall <= 0:
+    try:
+        positive = not isinstance(wall, bool) and isinstance(wall, (int, float)) and math.isfinite(wall) and wall > 0
+    except OverflowError:  # an int beyond the float range
+        positive = False
+    if not positive:
         raise Refused(f"5.12 D3: F's row of {run.object} has no positive wall ({wall!r})")
     return max(Fraction(FLOOR_SECONDS), WALL_FACTOR * Fraction(str(wall))), False
 
