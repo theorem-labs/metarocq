@@ -21,13 +21,18 @@ Import CanonicalTries.
   from base's, so base [cbn_conv] cannot be applied there; behaviour is unchanged: the same
   machine, the same answers.
 
-  BET-2428 adds [cbn_set_steps], [cbn_run_budget] and [cbn_conv_budget] to let the η checker
-  try a short pass before its oracle. The setter changes only [cbn_st_steps], after both
-  initial code entries have been built. The original [cbn_init], [cbn_run], [cbn_conv] and
-  [cbn_steps] are unchanged; this is a deliberate divergence from the base copy.
-  The original entry's soundness over [welltypedE] is
-  [PCUICCallByNeedSoundEta.cbn_conv_soundE_proved]; the budgeted entry's is
-  [PCUICCallByNeedSoundEta.cbn_conv_budget_soundE], from the η proof copies. *)
+  BET-2428 adds three definitions that have no base counterpart, a deliberate divergence from
+  the base copy. The original [cbn_init], [cbn_run], [cbn_conv] and [cbn_steps] are unchanged.
+  The additions use no environment operation beyond those listed above.
+  - [cbn_set_steps steps s] is [s] with its step budget [cbn_st_steps] replaced by [steps]; the
+    heap, the allocation state, the context map and the memo are kept.
+  - [cbn_run_budget steps] is [cbn_run] with the step budget [steps], set after both root code
+    entries have been built. At [steps = cbn_steps] it gives the answer of [cbn_run]
+    ([PCUICCallByNeedEtaSoundHookProof.cbn_run_budget_full_eq]).
+  - [cbn_conv_budget steps] reads [cbn_run_budget steps] as [cbn_conv] reads [cbn_run]: [true]
+    means convertible, at every budget; [false] means "don't know".
+  Over [welltypedE], [cbn_conv] is sound by [PCUICCallByNeedSoundEta.cbn_conv_soundE_proved],
+  and [cbn_conv_budget], at every budget, by [PCUICCallByNeedSoundEta.cbn_conv_budget_soundE]. *)
 
 (** * Call-by-need conversion fast path
 
@@ -82,7 +87,7 @@ Import CanonicalTries.
     An argument that is not a literal once evaluated leaves a neutral constant.
 
   The soundness theorem of [cbn_conv] is
-  [PCUICCallByNeedSoundHookProof.convert_cbn_sound]. *)
+  [PCUICCallByNeedEtaSoundHookProof.convert_cbn_sound]. *)
 
 (** ** Keys of the code table, of [cbn_st_gam] and of the per-code maps *)
 
@@ -189,9 +194,10 @@ Fixpoint cbn_fuel_of_pos (p : positive) (k : unit -> cbn_fuel) : cbn_fuel :=
 (** 2^62 units of recursion depth. *)
 Definition cbn_depth : cbn_fuel := cbn_fuel_of_pos 4611686018427387904%positive (fun _ => CbnFO).
 
-(** The original full entry's step budget, chosen by measurement, not derived.
-  Exhaustion answers "don't know", never "not convertible". The η checker uses this
-  entry after the short pass and oracle decline. *)
+(** The step budget of the original entries: [cbn_init] gives it to every [cbn_run] and
+  [cbn_conv] call. It was chosen by measurement, not derived. Exhaustion answers "don't know",
+  never "not convertible". The budgeted entries [cbn_run_budget] and [cbn_conv_budget] take
+  their budget as an argument instead. *)
 Definition cbn_steps : N := 4000000000%N.
 
 (** The collector runs when the cells allocated since the last collection exceed

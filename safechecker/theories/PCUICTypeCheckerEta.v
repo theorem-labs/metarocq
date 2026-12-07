@@ -33,8 +33,9 @@ From MetaRocq.SafeChecker Require Import PCUICEqualityDec PCUICErrorsEta PCUICWf
   PCUICTypingEtaDefs PCUICTypingEtaHyps.
 (* The fuel of the codomain walk ([check_codomain_ind_fuel]); names used qualified. *)
 From MetaRocq.SafeChecker Require PCUICFuelEta.
-(* The η machine has a short budgeted entry and the unchanged full entry. Their closed E-typing
-   soundness proofs are exposed by [PCUICCallByNeedSoundEta]. *)
+(* The η copy of the call-by-need machine ([PCUICCallByNeedEta]): its full entry [cbn_conv] and its
+   budgeted entry [cbn_conv_budget]. [PCUICCallByNeedSoundEta] holds the closed E-typing soundness
+   proofs of both. *)
 From MetaRocq.SafeChecker Require PCUICCallByNeedEta PCUICCallByNeedSoundEta.
 (* ETAK ship: the proved instances of the reduction machine's facts and of the η typing facts (ETAK discharge,
    lanes/eta/etak/discharge-transcriptions.md); Required only, made the instances of [Typecheck] below. *)
@@ -77,9 +78,9 @@ Set Equations Transparent.
   - [convert]: success from [oracle_conv_sound]; a conversion failure is [Refused_c (NotCumulSmaller …)]
     (G7: no completeness), and the callers of [convert] bind it with the refusal bind [x <-? c ;; k], so the
     base failure obligations that needed conversion completeness are deleted (as the guard lane did,
-    [GuardLane/REPORT.md:988-990]). The η call-by-need machine runs a short pass before the oracle
-    and its original full pass after any oracle error. Both positive answers have closed
-    E-typing soundness proofs in [PCUICCallByNeedSoundEta].
+    [GuardLane/REPORT.md:988-990]). [convert] also tries the η call-by-need machine; [convert]'s
+    doc comment gives the order of its solvers. A positive machine answer is accepted with the
+    closed E-typing soundness proofs of [PCUICCallByNeedSoundEta].
   - The failures of [reduce_to_sort]/[reduce_to_prod]/[reduce_to_ind] are [Refused_c]: plan row T8 taken
     as [Refused_c] (stream lead 2026-10-29, FRAC-approved). Each such site carries the required comment.
   - Every other failure keeps [TypeError_c] with its base proof, over the η facts. *)
@@ -590,8 +591,9 @@ Section Typecheck.
     CoreTactics.equations_simpl;
     try Tactics.program_solve_wf.
 
-  (** Step budget of the short machine pass that [convert] tries before the oracle. The full pass
-      after an oracle error keeps [PCUICCallByNeedEta.cbn_steps]. *)
+  (** The step budget of [convert]'s short machine pass; [convert]'s doc comment says where the
+      pass runs. Every value is sound ([PCUICCallByNeedSoundEta.cbn_conv_budget_soundE]): the
+      value changes which solver runs, not what counts as evidence of conversion. *)
   Definition cbn_short_steps : N := 1000000%N.
 
   Opaque PCUICCallByNeedEta.cbn_conv PCUICCallByNeedEta.cbn_conv_budget.
@@ -622,9 +624,15 @@ Section Typecheck.
   Qed.
 
   (* replaces convert and convert_leq *)
-  (** A machine failure is only "don't know". Try a short pass, then the existing oracle
-      on the original inputs, then the unchanged full machine on any oracle error.
-      Only a positive solver answer is accepted; otherwise preserve the oracle's diagnostic. *)
+  (** [convert] tries its solvers in this order, each only when the ones before it decline:
+      1. the syntactic comparison [eqb_term_upto_univ];
+      2. the budgeted machine [PCUICCallByNeedEta.cbn_conv_budget] with [cbn_short_steps] steps;
+      3. the oracle [oracle_conv], on the original inputs;
+      4. after any oracle error, the full machine [PCUICCallByNeedEta.cbn_conv], with its
+         unchanged budget [PCUICCallByNeedEta.cbn_steps].
+      Only a positive answer is accepted, with that solver's soundness proof. A machine failure
+      is only "don't know". When every solver declines, [convert] refuses with the oracle's
+      error: [NotEnoughFuel] at its fuel site, else [NotCumulSmaller]. *)
   Definition convert (le : conv_pb) Γ t u
           (ht : forall Σ (wfΣ : abstract_env_ext_rel X Σ), welltypedE Σ Γ t)
           (hu : forall Σ (wfΣ : abstract_env_ext_rel X Σ), welltypedE Σ Γ u)
@@ -641,8 +649,8 @@ Section Typecheck.
         return (b = PCUICCallByNeedEta.cbn_conv_budget X_type X cbn_short_steps le Γ t u ->
                 check_result (forall Σ (wfΣ : abstract_env_ext_rel X Σ), ∥ Σ ;;; Γ ⊢E t ≤[le] u ∥))
       with
-      | true => fun Hcbn =>
-        ret (PCUICCallByNeedSoundEta.cbn_conv_budget_soundE X_type X cbn_short_steps le Γ t u ht hu Hcbn)
+      | true => fun Hshort =>
+        ret (PCUICCallByNeedSoundEta.cbn_conv_budget_soundE X_type X cbn_short_steps le Γ t u ht hu Hshort)
       | false => fun _ =>
         match oracle_conv CO X_type X Γ le t ht u hu as r
           return (r = oracle_conv CO X_type X Γ le t ht u hu ->

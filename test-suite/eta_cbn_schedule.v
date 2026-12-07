@@ -63,7 +63,9 @@ Section budget_rows.
     cbn_run_budget _ schedule_X [] 0 (N.succ budget_K) pb schedule_beta_iota schedule_O = CbnYes.
   Proof. destruct pb; vm_compute; reflexivity. Qed.
 
-  (* Shared local definition: [x] is forced once and reused on the second argument. *)
+  (* [budget_shared_t] uses the local definition [x] twice. The rows below check this input at
+     the same budgets as above: 0 and K-1 run out of steps, K and K+1 answer yes, where K is
+     the input's smallest successful budget, computed as above. *)
   Definition budget_shared_answers (pb : conv_pb) : list cbn_answer :=
     map (fun n => cbn_run_budget _ schedule_X budget_shared_Γ 2 (N.of_nat n) pb
                     budget_shared_t budget_shared_u)
@@ -400,6 +402,7 @@ Print Assumptions S5_ordinary_error_preserved.
 Print Assumptions PCUICCallByNeedEtaSoundLevel.cbn_minv_set_steps.
 Print Assumptions PCUICCallByNeedEtaSoundHookProof.cbn_conv_budget_unfold.
 Print Assumptions PCUICCallByNeedEtaSoundHookProof.cbn_run_budget_eq.
+Print Assumptions PCUICCallByNeedEtaSoundHookProof.cbn_run_budget_full_eq.
 Print Assumptions PCUICCallByNeedEtaSoundHookProof.cbn_conv_budget_sound.
 Print Assumptions PCUICCallByNeedEtaSoundHookProof.convert_cbn_budget_sound.
 Print Assumptions PCUICCallByNeedSoundEta.cbn_conv_budget_soundE.
