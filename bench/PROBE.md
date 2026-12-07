@@ -45,6 +45,10 @@ Two clocks are used in the tables below:
 - **wall**: `Unix.gettimeofday ()`.
 - **CPU**: `Sys.time ()`, the process's user plus system CPU seconds (`getrusage`).
 
+The [frozen format-2 specification](https://github.com/theorem-labs/metarocq/blob/8bb102f33bdd89d3b0aebd301e3f484cac7c705d/bench/PROBE.md)
+defines the historical single-machine conversion and GC fields, including `machine_answer`, `machine_why`,
+`steps` and the old null meanings. The tables below define format 3; they do not replace those historical meanings.
+
 ## The events
 
 ### `probe`: once, when the plugin is loaded

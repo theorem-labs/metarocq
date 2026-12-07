@@ -1497,6 +1497,32 @@ def test_sample_probe_admission(world, row):
     assert (record["input_refused"], record["sample"], _ran(world)) == ("declaration", 2, [])
 
 
+#: The private store's real format-3 captures (plan.md v27): the S-row captures of two requests and the GC captures of
+#: two. They are native harness and tiny SafeCheck outputs, with no check_run record.
+SCHEDULE_CAPTURES = ("rows-request23", "rows-request25", "gc-request25", "gc-request26")
+
+
+def test_schedule_probe_admission_reads_real_format_3_decl_start_lines():
+    """plan.md v27, the writer/reader row of ``check_run.probe_declarations``, which ``CheckJob.probe_names`` gives to
+    the admission gate: unchanged, it names exactly the declarations of the ``decl-start`` lines of every real format-3
+    capture, whatever the conversion and gc lines between them hold, and it still refuses a probe line that is not
+    JSON. A native capture has no record: its standard error is read directly, and no record is made for it."""
+    folder = STORE / "probe" / "schedule-v3"
+    stderrs = sorted(path for request in SCHEDULE_CAPTURES for path in (folder / request).glob("*.stderr")
+                     if not path.name.endswith(".off.stderr"))
+    assert len(stderrs) == 2 * 19 + 12 + 4  # 18 S-row variants and the tiny SafeCheck twice; 12 and 4 GC captures
+    for path in stderrs:
+        text = path.read_text(encoding="utf-8")
+        events = [json.loads(line[len(cr.PROBE_PREFIX):]) for line in text.splitlines()]
+        assert events[0]["format"] == 3
+        starts = [event["name"] for event in events if event["ev"] == cr.PROBE_DECL_START]
+        assert starts and cr.probe_declarations(text) == frozenset(starts)
+    lines = (folder / "rows-request25" / "S4-Conv.stderr").read_text(encoding="utf-8").split("\n")
+    lines[3] = lines[3][: len(lines[3]) // 2]
+    with pytest.raises(ValueError, match="^probe line 4 is not JSON$"):
+        cr.probe_declarations("\n".join(lines))
+
+
 #: The historical raw fixtures that the sample rows read, each byte for byte as the private fixture store's
 #: ``SOURCES.md`` and ``probe/first-run/SOURCE.md`` give its sha256. No run of sample 2 or above has run yet: every
 #: sampled input of these tests is its production writer's own output (``render_job.make_runs`` and ``config_doc``

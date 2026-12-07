@@ -24,6 +24,7 @@ import pytest
 import bet1402
 import capture_diagnostics as cd
 import ledger
+import private_fixtures
 import probe_read
 import x4_record as xr
 from test_probe_read import record_bytes
@@ -275,6 +276,18 @@ def test_diagnostic_presets_a_reader_given_a_capture_as_a_comparison_run_refuses
     _code, doc, output, _logged = _capture(tmp_path, "fuel", FakeHost(printed=FUEL_OUTPUT, stack=16 << 20))
     with pytest.raises(probe_read.Refused, match="^diagnostic capture$"):
         probe_read.read_probe(output.decode(), "", json.dumps(doc).encode())
+
+
+def test_diagnostic_capture_read_probe_refuses_before_format_3_checks(tmp_path):
+    """5.10 comes before every probe-line check (plan.md v27): given a diagnostic capture's record, ``read_probe``
+    refuses a real format-3 capture, unchanged or with an unsupported header, as ``diagnostic capture``. The capture is
+    the private store's real S7 capture; no record is made for it."""
+    _code, doc, _output, _logged = _capture(tmp_path, "fuel", FakeHost(printed=FUEL_OUTPUT, stack=16 << 20))
+    path = private_fixtures.root() / "probe" / "schedule-v3" / "rows-request25" / "S7-direct-Conv.stderr"
+    text = path.read_text(encoding="utf-8")
+    for output in (text, text.replace('"format":3', '"format":4', 1)):
+        with pytest.raises(probe_read.Refused, match="^diagnostic capture$"):
+            probe_read.read_probe(output, "", json.dumps(doc).encode())
 
 
 # --- the plugin's build Job --------------------------------------------------------------------------------------------

@@ -1,18 +1,29 @@
-"""``probe_read.py``: ``read_probe`` one case per row of plan.md v20, 5.4, ``profile_md``, and T2's first real probe
-run.
+"""``probe_read.py``: ``read_probe`` one case per row of plan.md v20, 5.4, ``profile_md``, T2's first real probe run,
+and the format-3 reader of plan.md v27 over the real schedule captures.
 
 The real run (``test_read_probe_on_the_first_real_probe_run``) is an accepted run of 31 s: it has no cap, no refusal
 and no ``gc`` line. The rows it cannot show are tested on outputs constructed, line by line, in the exact form of the
 probe's writer (``safechecker-plugin/src/bet2428_probe.ml``: compact JSON, keys in ``bench/PROBE.md``'s order, seconds
-with 6 decimals, counts as integers; :class:`ProbeLines`). The records are ``check_run.record_doc``'s (the runner's own
-writer) and the samples ``check_run.Sampler``'s (its own writer, over a fake ``/proc``). Constructed declaration names
-are invented (``Diag.example.*``), never an r188 name; the real run is read from the private fixture store's
-``probe/first-run/``.
+with 6 decimals, counts as integers; :class:`ProbeLines`, historical format 2). The records are
+``check_run.record_doc``'s (the runner's own writer) and the samples ``check_run.Sampler``'s (its own writer, over a
+fake ``/proc``). Constructed declaration names are invented (``Diag.example.*``), never an r188 name; the real run is
+read from the private fixture store's ``probe/first-run/``.
+
+Every valid format-3 shape is a real capture of the private store's ``probe/schedule-v3/`` (H1 requests 23, 25 and
+26): the S rows and the GC captures, read by ``read_native_capture``, since a native capture has no record and none
+is made for it. A malformed format-3 input is one line of a real capture changed in memory; the stored files are left
+unchanged.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
+import re
+from collections import Counter
+from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -249,7 +260,7 @@ def test_read_probe_row4_a_probe_line_of_format_1():
     w = ProbeLines()
     w.probe(fmt=1)
     w.decl_start("Diag.example.a", 0)
-    with pytest.raises(pr.Refused, match="^probe line 1 is not the probe line of format 2 at seq 0$"):
+    with pytest.raises(pr.Refused, match="^probe line 1 is not the probe line of format 2 or 3 at seq 0$"):
         pr.read_probe(w.text(), "", record_bytes())
 
 
@@ -506,3 +517,689 @@ def test_read_probe_on_the_first_real_probe_run():
     # A record of format 1 (before the sample index) holds no sample and reads as sample 1, its run directory the one
     # it was written to.
     assert (doc["format"], "sample" in doc, read["sample"], check_run.read_run_id(doc["run_id"]).sample) == (1, False, 1, 1)
+
+
+# --- format 3: the real schedule captures (plan.md v27, "Probe changes and reader/writer contract") -------------------
+
+SCHEDULE = "probe/schedule-v3/"
+#: Historical writer identity: line 5 of source-sha256.txt in rows-request23, rows-request25, gc-request25 and
+#: gc-request26 of the locked private store records this digest for safechecker-plugin/src/bet2428_probe.ml.
+#: It identifies the writer that produced these captures, not the current working-tree writer.
+CAPTURE_WRITER_SHA256 = "8db4672e18363b8257fdd220e5149ab9f21cc3e7adbdd69fee540b6684d8f6c1"
+ROW_REQUESTS = ("rows-request23", "rows-request25")
+SIDES = ("Conv", "Cumul")
+SCHEDULE_STAGES = ("syntactic", "short-machine", "oracle", "full-machine")
+DIRECT, NESTED = "schedule-direct-site", "schedule-original-site"
+_SYN = ("syntactic", "different", None)
+_SHORT_OUT = ("short-machine", "CbnFail", "CbnWSteps")
+_SHORT_NO = ("short-machine", "CbnNoRule", None)
+#: S1 to S7 (``test-suite/eta_cbn_schedule.v``, run by ``bench/schedule_probe/schedule_probe.ml``): the deciding stage,
+#: the result, the final fuel flag, the ordered attempts as (stage, answer, why), and the outcome that the harness
+#: prints from the saved diagnostic, apart from the probe.
+S_ROWS = {
+    "S1": ("syntactic", "ok", False, (("syntactic", "equal", None),), "Checked"),
+    "S2": ("short-machine", "ok", False, (_SYN, ("short-machine", "CbnYes", None)), "Checked"),
+    "S3": ("oracle", "ok", False, (_SYN, _SHORT_OUT, ("oracle", "accepted", None)), "Checked"),
+    "S4": ("full-machine", "ok", False,
+           (_SYN, _SHORT_OUT, ("oracle", "error", None), ("full-machine", "CbnYes", None)), "Checked"),
+    "S5": ("full-machine", "refused", False,
+           (_SYN, _SHORT_NO, ("oracle", "error", None), ("full-machine", "CbnNoRule", None)), "NotCumulSmaller"),
+    "S6-direct": ("full-machine", "ok", False,
+                  (_SYN, _SHORT_OUT, ("oracle", "fuel", DIRECT), ("full-machine", "CbnYes", None)), "Checked"),
+    "S6-nested": ("full-machine", "ok", False,
+                  (_SYN, _SHORT_OUT, ("oracle", "fuel", NESTED), ("full-machine", "CbnYes", None)), "Checked"),
+    "S7-direct": ("full-machine", "refused", True,
+                  (_SYN, _SHORT_NO, ("oracle", "fuel", DIRECT), ("full-machine", "CbnNoRule", None)),
+                  f"NotEnoughFuel:{DIRECT}"),
+    "S7-nested": ("full-machine", "refused", True,
+                  (_SYN, _SHORT_NO, ("oracle", "fuel", NESTED), ("full-machine", "CbnNoRule", None)),
+                  f"NotEnoughFuel:{NESTED}"),
+}
+#: The starting budgets that the captures observed for the two machine passes. The reader holds no budget value: these
+#: are facts of the captures, checked here.
+OBSERVED_BUDGETS = {"short-machine": 1_000_000, "full-machine": 4_000_000_000}
+OBSERVED_STEPS = {
+    "S1": (), "S2": (9,), "S3": (1_000_000,), "S4": (1_000_000, 2_621_556), "S5": (9, 9),
+    "S6-direct": (1_000_000, 2_621_556), "S6-nested": (1_000_000, 2_621_556),
+    "S7-direct": (9, 9), "S7-nested": (9, 9),
+}
+_ROW_FILES = (".exit", ".stdout", ".stderr", ".off.exit", ".off.stdout", ".off.stderr")
+
+
+class GcMode(NamedTuple):
+    request: str  # the capture folder whose captures of the mode are accepted
+    stage: str  # the attempt open at its gc line
+    cap: str  # the capped run's timeout in seconds, as commands.txt gives it
+    completed: int  # the observed steps of the completed machine attempts at the gc line
+    live: int | None  # the observed steps of the open attempt; None: the open attempt is no machine
+
+
+#: PROBE.md, "GC capture". Request 25's gc-oracle captures are a counterexample (``test_schedule_fixture_inventory``).
+GC_MODES = {"gc-short": GcMode("gc-request25", "short-machine", "31.6", 0, 24_225),
+            "gc-oracle": GcMode("gc-request26", "oracle", "36", 1_000_000, None),
+            "gc-full": GcMode("gc-request25", "full-machine", "33", 1_000_000, 176_550)}
+
+
+class Unusable(ValueError):
+    """A capture file that is absent, empty, unreadable or not of its capture's shape; the message names it."""
+
+
+class Capture(NamedTuple):
+    stdout: str
+    stderr: str
+    events: list
+
+
+def _schedule() -> Path:
+    folder = private_fixtures.root() / SCHEDULE
+    if not folder.is_dir():
+        pytest.fail(f"the real format-3 captures are not in the private fixture store: add {SCHEDULE} in a new store "
+                    "version (bench/README.md, 'The private fixture store')")
+    return folder
+
+
+def _bytes(path: Path, *, empty: bool = False) -> bytes:
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        raise Unusable(f"{path.name}: absent") from None
+    except OSError as error:
+        raise Unusable(f"{path.name}: unreadable: {error.strerror or error}") from None
+    if not data and not empty:
+        raise Unusable(f"{path.name}: empty")
+    return data
+
+
+def _file(path: Path, *, empty: bool = False) -> str:
+    data = _bytes(path, empty=empty)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Unusable(f"{path.name}: unreadable: not UTF-8") from None
+
+
+def _exit(path: Path) -> int:
+    text = _file(path)
+    if not re.fullmatch(r"[0-9]+\n", text):
+        raise Unusable(f"{path.name}: {text!r} is not an exit status")
+    return int(text)
+
+
+def _events(path: Path) -> tuple[str, list]:
+    """A capture's standard error and its events, read by a plain scan, apart from ``probe_read``: probe lines only,
+    each one JSON object, the last one ended, the first format 3's header, ``seq`` 0, 1, 2 and so on."""
+    text = _file(path)
+    if not text.endswith("\n"):
+        raise Unusable(f"{path.name}: its last line is not ended")
+    events = []
+    for number, line in enumerate(text[:-1].split("\n"), 1):
+        if not line.startswith(pr.PREFIX):
+            raise Unusable(f"{path.name} line {number} is not a probe line")
+        try:
+            event = json.loads(line[len(pr.PREFIX):])
+        except ValueError:
+            raise Unusable(f"{path.name} line {number} is not JSON") from None
+        if not isinstance(event, dict):
+            raise Unusable(f"{path.name} line {number} is not an object")
+        events.append(event)
+    if (events[0].get("ev"), events[0].get("seq"), events[0].get("format")) != ("probe", 0, 3):
+        raise Unusable(f"{path.name}: its first line is not the format-3 header at seq 0")
+    if [event.get("seq") for event in events] != list(range(len(events))):
+        raise Unusable(f"{path.name}: its seq is not 0, 1, 2 and so on")
+    return text, events
+
+
+def _hashes(folder: Path) -> set:
+    """The names that ``raw-sha256.txt`` lists (H1 wrote its /scratch paths), each file here of that sha256."""
+    names = set()
+    for line in _file(folder / "raw-sha256.txt").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  /scratch/\S*/([^/\s]+)", line)
+        if match is None:
+            raise Unusable(f"raw-sha256.txt: {line!r} is not '<sha256>  <path>'")
+        digest = hashlib.sha256(_bytes(folder / match.group(2), empty=True)).hexdigest()
+        if digest != match.group(1):
+            raise Unusable(f"{match.group(2)}: sha256 {digest}, not raw-sha256.txt's {match.group(1)}")
+        names.add(match.group(2))
+    return names
+
+
+def _writer_pin(folder: Path) -> None:
+    """Check the capture's archived writer identity and workbench provenance, not current source bytes."""
+    pins = {}
+    for line in _file(folder / "source-sha256.txt").splitlines():
+        digest, _, path = line.partition("  ")
+        pins[path.rsplit("/", 1)[-1]] = digest
+    writer = pins.get("bet2428_probe.ml")
+    if writer != CAPTURE_WRITER_SHA256:
+        raise Unusable(f"{folder.name}/source-sha256.txt gives bet2428_probe.ml {writer}, not the captured writer "
+                       f"{CAPTURE_WRITER_SHA256}")
+    request = int(folder.name[-2:])
+    provenance = json.loads(_file(folder.parent / "provenance" / f"capture-{request}-exit.json"))
+    if (provenance["n"], provenance["exit"]) != (request, 0):
+        raise Unusable(f"{folder.name}: its workbench request did not exit 0")
+    if provenance["tarball_sha256"] not in _file(folder.parent / "SOURCES.md"):
+        raise Unusable(f"{folder.name}: SOURCES.md does not identify its request input hash")
+    for name in ("Makefile", "schedule_probe.ml"):
+        if pins[name] not in provenance["cmd"]:
+            raise Unusable(f"{folder.name}: workbench command does not identify the captured {name} hash")
+
+
+def _row(folder: Path, row: str, side: str) -> Capture:
+    """One S-row capture (``make -C bench/schedule_probe capture``): exit 0, the harness's outcome line, the same exit
+    and stdout and an empty stderr with the probe off, and standard error of one declaration with one conversion."""
+    stem = f"{row}-{side}"
+    status, stdout = _exit(folder / f"{stem}.exit"), _file(folder / f"{stem}.stdout")
+    if status != 0:
+        raise Unusable(f"{stem}.exit is {status}, not 0")
+    if not re.fullmatch(rf"{re.escape(row)} {side} \S+\n", stdout):
+        raise Unusable(f"{stem}.stdout: {stdout!r} is not '{row} {side} <outcome>'")
+    off = (_exit(folder / f"{stem}.off.exit"), _file(folder / f"{stem}.off.stdout"),
+           _file(folder / f"{stem}.off.stderr", empty=True))
+    if off != (status, stdout, ""):
+        raise Unusable(f"{stem}: the run with the probe off differs: {off!r}")
+    stderr, events = _events(folder / f"{stem}.stderr")
+    shape = ["probe", "phase", "decl-start", "convert", "decl-end", "phase"]
+    if [event.get("ev") for event in events] != shape:
+        raise Unusable(f"{stem}.stderr: its events are not {shape}")
+    return Capture(stdout, stderr, events)
+
+
+def _gc(folder: Path, mode: str, side: str, variant: str) -> Capture:
+    """One GC capture (``make -C bench/schedule_probe capture-gc``): ``end`` exits 0 and prints the mode's line, then
+    ``<mode> <side> Checked``; ``cap`` exits 124 and prints the mode's line only. Standard error holds one gc line,
+    taken while the mode's attempt is open, then the conversion, declaration end and phase end (``end``) or nothing
+    more (``cap``)."""
+    stem = f"{mode}-{side}.{variant}"
+    status, stdout = _exit(folder / f"{stem}.exit"), _file(folder / f"{stem}.stdout")
+    expected = 0 if variant == "end" else 124
+    if status != expected:
+        raise Unusable(f"{stem}.exit is {status}, not {expected}")
+    lines = stdout.split("\n")
+    if not lines[0].startswith(f"{mode} {side}: GC-only, ") or lines[1:] != (
+            [f"{mode} {side} Checked", ""] if variant == "end" else [""]):
+        raise Unusable(f"{stem}.stdout: {stdout!r} is not the mode's line" + (" and its verdict" if variant == "end" else ""))
+    stderr, events = _events(folder / f"{stem}.stderr")
+    target = GC_MODES[mode].stage
+    stages = [event.get("conv_stage") for event in events if event.get("ev") == "gc"]
+    if not stages:
+        raise Unusable(f"{stem}.stderr: no gc line")
+    if stages != [target]:
+        raise Unusable(f"{stem}.stderr: gc lines in {stages}, not one in {target}")
+    shape = ["probe", "phase", "decl-start", "gc"] + (["convert", "decl-end", "phase"] if variant == "end" else [])
+    if [event.get("ev") for event in events] != shape:
+        raise Unusable(f"{stem}.stderr: its events are not {shape}")
+    return Capture(stdout, stderr, events)
+
+
+def _row_commands() -> list:
+    """An S-row capture's ``commands.txt``: the tiny SafeCheck, then each row and side with the probe on and off."""
+    off = "env -u BET2428_PROBE -u BET2428_PROBE_ALL "
+    return ["env -u BET2428_PROBE_ALL rocq compile -native-compiler no tiny.v"] + [
+        f"{prefix}./schedule_probe.exe {row} {side}" for row in S_ROWS for side in SIDES for prefix in ("", off)]
+
+
+def _gc_commands(modes) -> list:
+    """A GC capture's ``commands.txt``: each mode and side to its end (120 s at most), then capped."""
+    return [f"timeout --foreground --kill-after=5 {seconds} ./schedule_probe.exe {mode} {side}"
+            for mode in modes for side in SIDES for seconds in ("120", GC_MODES[mode].cap)]
+
+
+def test_schedule_fixture_inventory():
+    """plan.md v27, ``test_schedule_fixture_inventory``: the historical runs' header is format 2, and each real format-3
+    capture of the private store is listed with its source, exit and framing: the 18 S-row variants of requests 23 and
+    25 with their probe-off twins and the tiny SafeCheck, and the 12 accepted GC captures (requests 25 and 26), each
+    with its one gc line inside the target attempt. Request 25's gc-oracle captures are refused: the capped ones hold
+    no gc line and the complete ones first report the full machine. Each file has H1's sha256 (``raw-sha256.txt``).
+    Each capture identifies its historical writer (``source-sha256.txt``), independent of later source changes, and
+    retains its request input hash and command provenance. The events are read by a plain scan here."""
+    first_run = (private_fixtures.root() / pr.REAL_FIXTURE / "output.txt").read_text(encoding="utf-8")
+    header = next(line for line in first_run.splitlines() if line.startswith(pr.PREFIX))
+    assert json.loads(header[len(pr.PREFIX):])["format"] == 2
+    folder = _schedule()
+    for request in ROW_REQUESTS:
+        rows = folder / request
+        listed = _hashes(rows)
+        _writer_pin(rows)
+        assert _file(rows / "commands.txt").splitlines() == _row_commands()
+        for row, (stage, result, fuel, attempts, outcome) in S_ROWS.items():
+            for side in SIDES:
+                capture = _row(rows, row, side)
+                assert {f"{row}-{side}{part}" for part in _ROW_FILES} <= listed
+                convert = capture.events[3]
+                assert capture.stdout == f"{row} {side} {outcome}\n"
+                assert (convert["stage"], convert["result"], convert["fuel"]) == (stage, result, fuel)
+                assert [(a["stage"], a["answer"], a["why"]) for a in convert["attempts"]] == list(attempts)
+        assert {"tiny.v", "tiny.exit", "tiny.stdout", "tiny.stderr", "commands.txt", "source-sha256.txt"} <= listed
+        assert _exit(rows / "tiny.exit") == 0
+        assert _file(rows / "tiny.stdout").startswith("Environment is well-formed and ")
+        _text, tiny = _events(rows / "tiny.stderr")
+        assert [(e["phase"], e["edge"]) for e in tiny if e["ev"] == "phase"] == [
+            ("quoting", "start"), ("quoting", "end"), ("glue-checking", "start"), ("translation", "start"),
+            ("translation", "end"), ("checking", "start"), ("checking", "end"), ("glue-checking", "end")]
+        starts = [e["name"] for e in tiny if e["ev"] == "decl-start"]
+        assert starts and starts == [e["name"] for e in tiny if e["ev"] == "decl-end"]
+        assert [e for e in tiny if e["ev"] in ("convert", "gc")] == []  # no BET2428_PROBE_ALL, and each conversion < 1 s
+    for request, modes in (("gc-request25", ("gc-short", "gc-oracle", "gc-full")), ("gc-request26", ("gc-oracle",))):
+        listed = _hashes(folder / request)
+        _writer_pin(folder / request)
+        assert _file(folder / request / "commands.txt").splitlines() == _gc_commands(modes)
+        assert {f"{mode}-{side}.{variant}.{part}" for mode in modes for side in SIDES for variant in ("end", "cap")
+                for part in ("exit", "stdout", "stderr")} <= listed
+    for mode, spec in GC_MODES.items():
+        for side in SIDES:
+            for variant in ("end", "cap"):
+                (gc,) = [e for e in _gc(folder / spec.request, mode, side, variant).events if e["ev"] == "gc"]
+                active = gc["active_attempt"]
+                completed = sum(a["steps"] for a in gc["attempts"] if a["stage"] in OBSERVED_BUDGETS)
+                live = active["steps"] if active["stage"] in OBSERVED_BUDGETS else None
+                assert (completed, live) == (spec.completed, spec.live)
+    for side in SIDES:
+        with pytest.raises(Unusable, match="^" + re.escape(f"gc-oracle-{side}.cap.stderr: no gc line") + "$"):
+            _gc(folder / "gc-request25", "gc-oracle", side, "cap")
+        with pytest.raises(Unusable, match="^" + re.escape(
+                f"gc-oracle-{side}.end.stderr: gc lines in ['full-machine'], not one in oracle") + "$"):
+            _gc(folder / "gc-request25", "gc-oracle", side, "end")
+
+
+UNUSABLE = {
+    "absent": ("S3-Conv.stderr", lambda path: path.unlink(), "S3-Conv.stderr: absent"),
+    "empty": ("S3-Conv.stdout", lambda path: path.write_bytes(b""), "S3-Conv.stdout: empty"),
+    "unreadable": ("S3-Conv.exit", lambda path: (path.unlink(), path.mkdir()), "S3-Conv.exit: unreadable"),
+    "not UTF-8": ("S3-Conv.stderr", lambda path: path.write_bytes(path.read_bytes() + b"\xff\n"),
+                  "S3-Conv.stderr: unreadable: not UTF-8"),
+    "a line that is no probe line": ("S3-Conv.stderr", lambda path: path.write_bytes(path.read_bytes() + b"Error: x\n"),
+                                     "S3-Conv.stderr line 7 is not a probe line"),
+    "a format-2 header": ("S3-Conv.stderr",
+                          lambda path: path.write_bytes(path.read_bytes().replace(b'"format":3', b'"format":2', 1)),
+                          "S3-Conv.stderr: its first line is not the format-3 header at seq 0"),
+    "another exit": ("S3-Conv.exit", lambda path: path.write_bytes(b"1\n"), "S3-Conv.exit is 1, not 0"),
+    "a probe-off run that differs": ("S3-Conv.off.stdout", lambda path: path.write_bytes(b"S3 Conv NotCumulSmaller\n"),
+                                     "S3-Conv: the run with the probe off differs"),
+}
+
+
+@pytest.mark.parametrize("case", list(UNUSABLE))
+def test_schedule_fixture_inventory_refuses_unusable_captures(tmp_path, case):
+    """A capture file that is absent, empty, unreadable or of another shape is refused by name, never read as a
+    capture. Each case changes a copy, in a temporary folder, of a real S-row capture's files."""
+    source = _schedule() / "rows-request25"
+    for part in _ROW_FILES:
+        (tmp_path / f"S3-Conv{part}").write_bytes((source / f"S3-Conv{part}").read_bytes())
+    assert _row(tmp_path, "S3", "Conv").events[0]["format"] == 3  # the unchanged copy reads
+    name, change, reason = UNUSABLE[case]
+    change(tmp_path / name)
+    with pytest.raises(Unusable, match="^" + re.escape(reason)):
+        _row(tmp_path, "S3", "Conv")
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("row", list(S_ROWS))
+@pytest.mark.parametrize("folder", ROW_REQUESTS)
+def test_schedule_probe_table(folder, row, side):
+    """plan.md v27, ``test_schedule_probe_table``, the S rows: ``read_native_capture`` over each real capture gives
+    the row's decision and its attempts in order, both machine budgets as observed, the oracle's original direct or
+    nested fuel site, the full machine's rescue of an ordinary or a fuel error, and the refusals the harness printed.
+    The declaration's own counters (its decl-end line, written apart from the convert line) hold every attempt's
+    seconds and both machine passes. A native capture has no record: the read has no run, verdict or censoring."""
+    capture = _row(_schedule() / folder, row, side)
+    read = pr.read_native_capture(capture.stderr)
+    stage, result, fuel, attempts, outcome = S_ROWS[row]
+    assert set(read) == {"format", "declarations", "phases", "open_phases", "gc_lines", "lost_lines"}
+    assert (read["format"], read["open_phases"], read["gc_lines"], read["lost_lines"]) == (3, [], 0, 0)
+    (decl,) = read["declarations"]
+    (conversion,) = decl["conversions"]
+    assert (decl["end_line"], decl["result"], conversion["line"]) == (5, "ok", 4)
+    assert "censored" not in decl and "ended_by" not in decl
+    assert (conversion["stage"], conversion["result"], conversion["fuel"]) == (stage, result, fuel)
+    assert [(a["stage"], a["answer"], a["why"]) for a in conversion["attempts"]] == list(attempts)
+    assert [a["budget"] for a in conversion["attempts"]] == [OBSERVED_BUDGETS.get(a[0]) for a in attempts]
+    machine = [a for a in conversion["attempts"] if a["stage"] in OBSERVED_BUDGETS]
+    assert tuple(a["steps"] for a in machine) == OBSERVED_STEPS[row]
+    for attempt in machine:
+        if attempt["why"] == "CbnWSteps":
+            assert attempt["steps"] == attempt["budget"]
+        else:
+            assert isinstance(attempt["steps"], int) and 0 <= attempt["steps"] < attempt["budget"]
+    # Every attempt's seconds and both machine passes, in the declaration's own counters.
+    seconds = {a["stage"]: a["seconds"] for a in conversion["attempts"]}
+    counters = decl["conv"]
+    assert counters["decided"][stage] == {"n": 1, "s": conversion["s"]}
+    assert counters["stage_s"] == {name: seconds.get(name, 0.0) for name in SCHEDULE_STAGES}
+    assert conversion["s"] == pytest.approx(math.fsum(seconds.values()), rel=0, abs=5e-7 * (len(seconds) + 1) + 1e-9)
+    assert (conversion["syntactic_s"], conversion["oracle_s"]) == (seconds["syntactic"], seconds.get("oracle"))
+    if machine:
+        assert conversion["machine_s"] == pytest.approx(math.fsum(a["seconds"] for a in machine),
+                                                        rel=0, abs=5e-7 * (len(machine) + 1) + 1e-9)
+    else:
+        assert conversion["machine_s"] is None
+    assert (counters["machine"]["runs"], counters["machine"]["steps_sum"]) == (len(machine), sum(a["steps"] for a in machine))
+    assert counters["machine"]["answers"] == {
+        answer: sum(a["answer"] == answer for a in machine) for answer in ("CbnYes", "CbnNoRule", "CbnFail")}
+    assert counters["machine"]["why"] == dict(Counter(a["why"] for a in machine if a["why"]))
+    # Rescues and refusals: the harness prints its outcome from the saved diagnostic.
+    assert capture.stdout == f"{row} {side} {outcome}\n"
+    oracle = next((a for a in conversion["attempts"] if a["stage"] == "oracle"), None)
+    heads = [conversion[key] is not None for key in ("lhs_head", "rhs_head", "lhs_whnf_head", "rhs_whnf_head")]
+    if result == "ok":
+        assert heads == [False] * 4
+    elif fuel:
+        assert heads == [True, True, False, False] and outcome == f"NotEnoughFuel:{oracle['why']}"
+    else:
+        assert heads == [True] * 4 and oracle["answer"] == "error"
+    if result == "refused":
+        assert conversion["lhs_head"] == conversion["rhs_head"] == {"kind": "tProd"}
+        if not fuel:
+            assert conversion["lhs_whnf_head"] == conversion["rhs_whnf_head"] == {"kind": "tProd"}
+
+
+@pytest.mark.parametrize("variant", ["end", "cap"])
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("mode", list(GC_MODES))
+def test_schedule_probe_table_gc(mode, side, variant):
+    """plan.md v27, ``test_schedule_probe_table``, a gc line in an open short machine, oracle or full machine, complete
+    or capped there: the open attempt has no answer or why, only its own seconds and steps; the completed attempts
+    precede it in order; the machine steps count the completed ones once and the open one once, and the read keeps the
+    writer's ``decl_steps`` without adding ``conv_steps`` to it. A capped run's open declaration takes the gc line's
+    counters, and no conversion is made up for the open attempt."""
+    spec = GC_MODES[mode]
+    capture = _gc(_schedule() / spec.request, mode, side, variant)
+    raw = capture.events[3]
+    read = pr.read_native_capture(capture.stderr)
+    (decl,) = read["declarations"]
+    gc = decl["last_gc"]
+    assert (read["format"], read["gc_lines"], gc["line"], gc["conv_stage"]) == (3, 1, 4, spec.stage)
+    active = gc["active_attempt"]
+    assert (active["stage"], active["answer"], active["why"], active["budget"], active["steps"]) == (
+        spec.stage, None, None, OBSERVED_BUDGETS.get(spec.stage), spec.live)
+    stages = SCHEDULE_STAGES
+    assert [a["stage"] for a in gc["attempts"]] == list(stages[:stages.index(spec.stage)])
+    assert sum(a["steps"] for a in gc["attempts"] if a["stage"] in OBSERVED_BUDGETS) == spec.completed
+    assert (gc["conv_steps"], gc["decl_steps"], raw["decl_steps"]) == (spec.completed + (spec.live or 0),) * 3
+    assert gc["decl_conv"]["machine"]["steps_sum"] == spec.completed
+    assert gc["conv_stage_s"] == active["seconds"]
+    assert gc["conv_s"] == pytest.approx(math.fsum([a["seconds"] for a in gc["attempts"]] + [active["seconds"]]),
+                                         rel=0, abs=5e-7 * (len(gc["attempts"]) + 2) + 1e-9)
+    if variant == "cap":
+        assert (decl["end_line"], decl["conversions"], read["phases"], read["open_phases"]) == (None, [], [], ["checking"])
+        assert (decl["conv"], decl["stuck"], decl["wall_s"], decl["timing_basis"]) == (
+            gc["decl_conv"], gc["decl_stuck"], raw["decl_s"], "through last captured event")
+    else:
+        (conversion,) = decl["conversions"]
+        done = len(gc["attempts"])
+        assert (decl["end_line"], conversion["line"], read["open_phases"]) == (6, 5, [])
+        assert conversion["attempts"][:done] == gc["attempts"]
+        assert conversion["attempts"][done]["stage"] == spec.stage
+        assert (conversion["stage"], conversion["result"]) == ("oracle" if mode == "gc-short" else "full-machine", "ok")
+
+
+def _line(number: int, change):
+    """An edit of probe line ``number`` of a capture's lines: ``change`` of its object, written back compactly."""
+    def edit(lines):
+        doc = json.loads(lines[number - 1][len(pr.PREFIX):])
+        change(doc)
+        lines[number - 1] = pr.PREFIX + json.dumps(doc, separators=(",", ":"))
+    return edit
+
+
+def _put(*path, value):
+    def change(doc):
+        for key in path[:-1]:
+            doc = doc[key]
+        doc[path[-1]] = value
+    return change
+
+
+def _drop(*path):
+    def change(doc):
+        for key in path[:-1]:
+            doc = doc[key]
+        del doc[path[-1]]
+    return change
+
+
+def _both(*changes):
+    def change(doc):
+        for each in changes:
+            each(doc)
+    return change
+
+
+def _second_header(lines):
+    header = json.loads(lines[0][len(pr.PREFIX):])
+    lines.insert(-1, pr.PREFIX + json.dumps({**header, "seq": 6, "format": 2}, separators=(",", ":")))
+
+
+def _historical_convert(doc):
+    del doc["attempts"]
+    doc.update(machine_answer="CbnYes", machine_why=None, steps=2_621_556)
+
+
+def _historical_stages(doc):
+    doc["conv"]["decided"] = {"syntactic": {"n": 0, "s": 0.0}, "machine": {"n": 1, "s": 4.870684},
+                              "oracle": {"n": 0, "s": 0.0}}
+
+
+def _swap_oracle_and_full(doc):
+    doc["attempts"][2], doc["attempts"][3] = doc["attempts"][3], doc["attempts"][2]
+
+
+def _continue_after_equal(doc):
+    doc["attempts"].append({"stage": "short-machine", "budget": 1_000_000, "answer": "CbnYes", "why": None,
+                            "seconds": 0.000001, "steps": 9})
+    doc["stage"] = "short-machine"
+
+
+def _stop_after_short_exhaustion(doc):
+    del doc["attempts"][2]
+    doc["stage"] = "short-machine"
+
+
+def _no_conversion(doc):
+    doc.update(conv_stage=None, conv_s=None, conv_stage_s=None, conv_steps=None, active_attempt=None,
+               conv_lhs_head=None, conv_rhs_head=None)
+
+
+_S1, _S3, _S4, _S5, _S6, _S7 = (f"rows-request25/{row}-Conv.stderr"
+                                for row in ("S1", "S3", "S4", "S5", "S6-direct", "S7-direct"))
+_FULL_CAP, _SHORT_CAP = "gc-request25/gc-full-Conv.cap.stderr", "gc-request25/gc-short-Conv.cap.stderr"
+_P4, _P5 = "probe line 4 does not parse: ", "probe line 5 does not parse: "
+#: Each case: a real capture, an edit of its lines, and the start of the refusal. The S4 capture's lines are 1 probe,
+#: 2 phase start, 3 decl-start, 4 convert, 5 decl-end, 6 phase end; a capped GC capture's line 4 is its gc line.
+MALFORMED = {
+    "unsupported header": (_S4, _line(1, _put("format", value=4)),
+                           "probe line 1 is not the probe line of format 2 or 3 at seq 0"),
+    "a format-2 header over format-3 lines": (_S4, _line(1, _put("format", value=2)), _P4 + "a convert line has the keys"),
+    "a format-2 convert line in a format-3 run": (_S4, _line(4, _historical_convert), _P4 + "a convert line has the keys"),
+    "a format-2 aggregate in a format-3 run": (_S4, _line(5, _historical_stages),
+                                               _P5 + "conv.decided has the keys ['machine', 'oracle', 'syntactic']"),
+    "a second header, of format 2": (_S4, _second_header, "probe line 7 does not parse: format 2 in a run of format 3"),
+    "missing attempts": (_S4, _line(4, _drop("attempts")), _P4 + "a convert line has the keys"),
+    "empty attempts": (_S4, _line(4, _put("attempts", value=[])), _P4 + "attempts is empty"),
+    "an attempt's missing field": (_S4, _line(4, _drop("attempts", 1, "budget")), _P4 + "attempt 2 has the keys"),
+    "an attempt's extra field": (_S4, _line(4, _put("attempts", 1, "left", value=0)), _P4 + "attempt 2 has the keys"),
+    "an extra field": (_S4, _line(4, _put("machine_answer", value="CbnYes")), _P4 + "a convert line has the keys"),
+    "an unknown stage": (_S4, _line(4, _put("attempts", 1, "stage", value="machine")),
+                         _P4 + "'machine' is not one of syntactic, short-machine, oracle, full-machine"),
+    "a budget that is a bool": (_S4, _line(4, _put("attempts", 1, "budget", value=True)), _P4 + "True is not a whole number"),
+    "a negative budget": (_S4, _line(4, _put("attempts", 3, "budget", value=-1)), _P4 + "-1 is not a whole number"),
+    "a budget on the oracle": (_S4, _line(4, _put("attempts", 2, "budget", value=0)),
+                               _P4 + "attempt 3 (oracle) has budget 0, not null"),
+    "negative seconds": (_S4, _line(4, _put("attempts", 0, "seconds", value=-0.000008)),
+                         _P4 + "-8e-06 is not a nonnegative number"),
+    "infinite seconds": (_S4, _line(4, _put("s", value=math.inf)), _P4 + "inf is not a number"),
+    "seconds as text": (_S4, _line(4, _put("s", value="4.870684")), _P4 + "'4.870684' is not a number"),
+    "negative steps": (_S4, _line(4, _put("attempts", 1, "steps", value=-1)), _P4 + "-1 is not a whole number"),
+    "steps as text": (_S4, _line(4, _put("attempts", 3, "steps", value="2621556")), _P4 + "'2621556' is not a whole number"),
+    "steps above the budget": (_S4, _line(4, _put("attempts", 3, "steps", value=4_000_000_001)),
+                               _P4 + "attempt 4 (full-machine) has steps 4000000001 above its budget 4000000000"),
+    "an exhaustion short of the budget": (_S4, _line(4, _put("attempts", 1, "steps", value=999_999)),
+                                          _P4 + "attempt 2 (short-machine, CbnWSteps) has steps 999999, not its budget "
+                                                "1000000"),
+    "an invalid answer": (_S4, _line(4, _put("attempts", 2, "answer", value="maybe")),
+                          _P4 + "'maybe' is not one of accepted, error, fuel"),
+    "an invalid failure reason": (_S4, _line(4, _put("attempts", 1, "why", value="CbnWSlow")),
+                                  _P4 + "'CbnWSlow' is not one of CbnWDepth"),
+    "a reason on a success": (_S4, _line(4, _put("attempts", 3, "why", value="CbnWSteps")),
+                              _P4 + "attempt 4 (full-machine, CbnYes) has why 'CbnWSteps', not null"),
+    "a fuel answer with no site": (_S6, _line(4, _put("attempts", 2, "why", value="")),
+                                   _P4 + "attempt 3 (oracle, fuel) has an empty fuel site"),
+    "a skipped stage": (_S4, _line(4, _drop("attempts", 1)), _P4 + "attempt 2 is oracle, not short-machine"),
+    "a reordered path": (_S4, _line(4, _swap_oracle_and_full), _P4 + "attempt 3 is full-machine, not oracle"),
+    "an attempt after success": (_S1, _line(4, _continue_after_equal),
+                                 _P4 + "attempt 1 (syntactic) answers equal, yet attempt 2 follows"),
+    "a stop on an answer that goes on": (_S3, _line(4, _stop_after_short_exhaustion),
+                                         _P4 + "the last attempt (short-machine) answers CbnFail, on which the schedule "
+                                               "goes on"),
+    "a deciding stage other than the last attempt's": (_S4, _line(4, _put("stage", value="oracle")),
+                                                       _P4 + "stage is oracle, not the last attempt's full-machine"),
+    "a result the last attempt contradicts": (_S4, _line(4, _put("result", value="refused")),
+                                              _P4 + "result is refused, yet the last attempt answers CbnYes"),
+    "a lost fuel flag": (_S7, _line(4, _put("fuel", value=False)), _P4 + "fuel is False, not True"),
+    "a fuel flag on a rescue": (_S6, _line(4, _put("fuel", value=True)), _P4 + "fuel is True, not False"),
+    "the heads of another refusal": (_S5, _line(4, _put("lhs_whnf_head", value=None)),
+                                     _P4 + "the heads set are ['lhs_head', 'rhs_head', 'rhs_whnf_head'], not those of an "
+                                           "ordinary refusal"),
+    "a total that leaves out the full pass": (_S4, _line(4, _put("s", value=1.031657)), _P4 + "s is 1.031657, not the sum"),
+    "a total beyond rounding tolerance": (_S4, _line(4, _put("s", value=4.870687)),
+                                          _P4 + "s is 4.870687, not the sum"),
+    "seconds outside the finite numeric range": (_S4, _line(4, _put("s", value=10 ** 400)),
+                                                 _P4 + "seconds is outside the finite numeric range"),
+    "an overflowing sum of finite durations": (
+        _S4, _line(4, _both(*(_put("attempts", index, "seconds", value=1e308) for index in range(4)))),
+        _P4 + "attempt seconds sum is outside the finite numeric range"),
+    "attempts of another type": (_S4, _line(4, _put("attempts", value=None)), _P4 + "attempts is not a list"),
+    "an attempt of another type": (_S4, _line(4, _put("attempts", 1, value=None)), _P4 + "attempt 2 has the keys"),
+    "a success without known steps": (_S4, _line(4, _put("attempts", 3, "steps", value=None)),
+                                       _P4 + "None is not a whole number"),
+    "a failure without its reason": (_S4, _line(4, _put("attempts", 1, "why", value=None)),
+                                      _P4 + "None is not one of CbnWDepth"),
+    "state invented for another failure": (
+        _S4, _line(4, _put("attempts", 1, "why", value="CbnWDepth")),
+        _P4 + "attempt 2 (short-machine, CbnWDepth) has steps 1000000, not null"),
+    "steps on the oracle": (_S4, _line(4, _put("attempts", 2, "steps", value=0)),
+                            _P4 + "attempt 3 (oracle) has steps 0, not null"),
+    "negative declaration duration": (_S4, _line(5, _put("wall_s", value=-1)),
+                                       _P5 + "-1 is not a nonnegative number"),
+    "negative phase duration": (_S4, _line(6, _put("cpu_s", value=-1)),
+                                 "probe line 6 does not parse: -1 is not a nonnegative number"),
+    "negative open declaration duration": (_FULL_CAP, _line(4, _put("decl_s", value=-1)),
+                                            _P4 + "-1 is not a nonnegative number"),
+    "a machine total of one pass": (_S4, _line(4, _put("machine_s", value=1.031633)),
+                                    _P4 + "machine_s is 1.031633, not the sum"),
+    "an oracle total dropped after the full pass decides": (_S4, _line(4, _put("oracle_s", value=None)),
+                                                            _P4 + "oracle_s is None, not the oracle attempt's"),
+    "a syntactic total of another attempt": (_S4, _line(4, _put("syntactic_s", value=0.000016)),
+                                             _P4 + "syntactic_s is 1.6e-05, not the syntactic attempt's"),
+    "machine counters that are not their answers": (_S4, _line(5, _put("conv", "machine", "runs", value=3)),
+                                                    _P5 + "conv.machine.runs 3 is not the sum of its answers"),
+    "an answer made up for the open attempt": (_FULL_CAP, _line(4, _put("active_attempt", "answer", value="CbnYes")),
+                                               _P4 + "active_attempt has answer 'CbnYes'"),
+    "an open attempt after a missing one": (_FULL_CAP, _line(4, _drop("attempts", 2)),
+                                            _P4 + "attempts has 2 entries, not the 3 before full-machine"),
+    "an open attempt of another stage": (_FULL_CAP, _line(4, _put("active_attempt", "stage", value="short-machine")),
+                                         _P4 + "active_attempt is short-machine, not full-machine"),
+    "a completed attempt that ended the conversion": (
+        _FULL_CAP, _line(4, _both(_put("attempts", 1, "answer", value="CbnYes"), _put("attempts", 1, "why", value=None))),
+        _P4 + "attempt 2 (short-machine) answers CbnYes, yet the conversion goes on"),
+    "live steps counted twice in conv_steps": (_FULL_CAP, _line(4, _put("conv_steps", value=2_176_550)),
+                                               _P4 + "conv_steps is 2176550, not the 1000000 steps"),
+    "conv_steps added to decl_steps": (_FULL_CAP, _line(4, _put("decl_steps", value=2_176_550)),
+                                       _P4 + "decl_steps is 2176550, not decl_conv's 1000000 steps"),
+    "a conversion time that is not its attempts'": (_FULL_CAP, _line(4, _put("conv_s", value=32.076079)),
+                                                    _P4 + "conv_s is 32.076079, not the sum"),
+    "an attempt time that is not the open attempt's": (_FULL_CAP, _line(4, _put("conv_stage_s", value=0.075976)),
+                                                       _P4 + "conv_stage_s is 0.075976, not the active attempt's 0.075975"),
+    "attempts with no conversion running": (_FULL_CAP, _line(4, _no_conversion),
+                                            _P4 + "attempts, active_attempt or conv_steps is set while no conversion runs"),
+    "open steps above the budget": (_SHORT_CAP, _line(4, _put("active_attempt", "steps", value=1_000_001)),
+                                    _P4 + "active_attempt (short-machine) has steps 1000001 above its budget 1000000"),
+    "negative open seconds": (_SHORT_CAP, _line(4, _put("active_attempt", "seconds", value=-0.5)),
+                              _P4 + "-0.5 is not a nonnegative number"),
+}
+
+
+@pytest.mark.parametrize("case", list(MALFORMED))
+def test_schedule_probe_table_refuses_malformed_input(case):
+    """plan.md v27, ``test_schedule_probe_table``'s failure rows: an unsupported or mixed format, a missing or empty
+    attempt list, a missing or extra field, an unknown stage, a value of another type or below 0, an answer or why out
+    of its list, a skipped, reordered or continued path, and a total, fuel flag, result or step count that the attempts
+    contradict. Each case changes one line of a real capture in memory: the read refuses it, naming the line and the
+    reason, never a zero cost or a result. The unchanged capture reads, and its stored bytes stay unchanged."""
+    name, edit, reason = MALFORMED[case]
+    path = _schedule() / name
+    original = path.read_bytes()
+    pr.read_native_capture(original.decode("utf-8"))
+    lines = original.decode("utf-8").split("\n")
+    edit(lines)
+    with pytest.raises(pr.Refused, match="^" + re.escape(reason)):
+        pr.read_native_capture("\n".join(lines))
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("output", ["absent", "empty", "the harness's stdout"])
+def test_read_native_capture_refuses_an_output_with_no_probe_line(output):
+    text = {"absent": None, "empty": "",
+            "the harness's stdout": _file(_schedule() / "rows-request25" / "S4-Conv.stdout")}[output]
+    reason = "the output is not text" if text is None else "not a probe run"
+    with pytest.raises(pr.Refused, match=f"^{reason}$"):
+        pr.read_native_capture(text)
+
+
+@pytest.mark.parametrize(("record", "reason"), [(None, "no record"), (b"", "no record"),
+                                                (record_bytes(build_commit=None), "no record: it names no build commit")],
+                         ids=["absent", "empty", "no-build-commit"])
+def test_read_probe_refuses_its_record_before_reading_format_3_lines(record, reason):
+    """5.4 row 10 comes before every probe-line check: a real format-3 capture, unchanged or with an unsupported
+    header, gives the record's refusal. A native capture has no record, and none is made for it here."""
+    text = _file(_schedule() / "rows-request25" / "S7-direct-Conv.stderr")
+    for output in (text, text.replace('"format":3', '"format":4', 1)):
+        with pytest.raises(pr.Refused, match=f"^{re.escape(reason)}$"):
+            pr.read_probe(output, "", record)
+
+
+def test_profile_cells_of_real_format_2_and_format_3_declarations():
+    """plan.md v27: ``profile_md``'s cells read real format-2 declarations (T2's first run, with its record) and real
+    format-3 ones (native captures, which have none) with no missing key. Format 2 keeps its three stages in their
+    order, unlabelled; format 3 keeps its four stages apart, so a short pass that spent its budget is never format 2's
+    single machine, and its machine counters say that they count both passes."""
+    folder = private_fixtures.root() / pr.REAL_FIXTURE
+    first = pr.read_probe((folder / "output.txt").read_text(encoding="utf-8"),
+                          (folder / "samples.jsonl").read_text(encoding="utf-8"), (folder / "record.json").read_bytes())
+    for d in first["declarations"]:
+        cells = (pr._stage_of(d["conv"]), pr._whys(d["conv"]), pr._steps_text(d))
+        assert cells[0].split(" ")[0] in ("syntactic", "machine", "oracle")
+        assert not any("both machine passes" in cell for cell in cells)
+
+    def native(name):
+        (decl,) = pr.read_native_capture(_file(_schedule() / name))["declarations"]
+        return decl
+
+    s3 = native("rows-request25/S3-Conv.stderr")
+    assert pr._stage_of(s3["conv"]).startswith("short-machine ")
+    assert pr._whys(s3["conv"]) == "CbnWSteps 1 (both machine passes)"
+    s4 = native("rows-request25/S4-Conv.stderr")
+    assert pr._stage_of(s4["conv"]).startswith("full-machine ")
+    assert pr._steps_text(s4) == f"{s4['conv']['machine']['steps_sum']:,} (both machine passes)"
+    capped = native("gc-request25/gc-full-Conv.cap.stderr")
+    assert pr._steps_text(capped) == "1,176,550 (both machine passes)"
+    text = pr._in_progress(capped["last_gc"])
+    assert text.startswith("The conversion in progress at the last gc line (probe line 4): stage full-machine, ")
+    for part in ("machine steps 1,176,550 (both machine passes)", "budget 4,000,000,000", "steps 176,550",
+                 "after the completed attempts: syntactic different, short-machine CbnFail, oracle error"):
+        assert part in text
+
+
+@pytest.mark.parametrize(("seconds", "expected"), [
+    ({"syntactic": 1.0, "machine": 1.0, "oracle": 1.0}, "syntactic 1.000 s"),
+    ({"syntactic": 0.0, "machine": 1.0, "oracle": 1.0}, "machine 1.000 s"),
+])
+def test_stage_of_preserves_historical_tie_order_after_sorted_json(seconds, expected):
+    historical_view = json.loads(json.dumps(conv(stage_s=seconds), sort_keys=True))
+    assert pr._stage_of(historical_view) == expected
+
+
+def test_profile_cells_refuse_an_unknown_aggregate_stage_set():
+    malformed = conv()
+    malformed["stage_s"] = {"syntactic": 0.0, "unknown": 0.0, "oracle": 0.0}
+    with pytest.raises(pr.Refused, match=r"^conversion aggregate has unknown stages: \['oracle', 'syntactic', 'unknown'\]$"):
+        pr._stage_of(malformed)

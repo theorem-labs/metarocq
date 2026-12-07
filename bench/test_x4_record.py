@@ -615,6 +615,27 @@ def test_schedule_record_evidence(row):
     assert _evidence(read=read) == xr.Row17(None, "no evidence")
 
 
+NATIVE_CAPTURES = ("gc-request25/gc-full-Conv.cap.stderr", "rows-request25/S7-nested-Conv.stderr",
+                   "rows-request25/S6-direct-Cumul.stderr")
+
+
+@pytest.mark.parametrize("capture", NATIVE_CAPTURES)
+def test_row17_evidence_gives_no_evidence_for_a_standalone_native_fold(capture):
+    """plan.md v27: ``probe_read.read_native_capture`` reads a native capture's probe lines without a record, so its
+    result names no run id, sample, run directory, output location or verdict, and ``row17_evidence`` gives it no
+    evidence (5.5 row 7), even with the object added. The fold still keeps the oracle's original fuel site. The
+    captures are the private store's real ones (``probe/schedule-v3/``); no record is made for them."""
+    fold = probe_read.read_native_capture((STORE / "probe" / "schedule-v3" / capture).read_text(encoding="utf-8"))
+    assert set(fold) == {"format", "declarations", "phases", "open_phases", "gc_lines", "lost_lines"}
+    assert _evidence(read=fold) == xr.Row17(None, "no evidence")
+    assert _evidence(read={**fold, "object": FORM}) == xr.Row17(None, "no evidence")
+    sites = [attempt["why"] for decl in fold["declarations"] for conversion in decl["conversions"]
+             for attempt in conversion["attempts"] if attempt["answer"] == "fuel"]
+    expected = [] if capture.startswith("gc-") else [
+        "schedule-original-site" if "nested" in capture else "schedule-direct-site"]
+    assert sites == expected
+
+
 # --- 5.7: check_record ------------------------------------------------------------------------------------------------
 
 

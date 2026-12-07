@@ -1,23 +1,32 @@
-"""The reading of a probe run (plan.md v20, 5.4, R1, k1): :func:`read_probe` over a run's ``output.txt``, its samples
-and its ``record.json``; :func:`profile_md`, the ``profile.md`` table of T4 from a list of reads.
+"""The reading of a probe run (plan.md v20, 5.4, R1, k1; format 3: plan.md v27): :func:`read_probe` over a run's
+``output.txt``, its samples and its ``record.json``; :func:`read_native_capture` over the probe lines of a native
+capture, which has no record; :func:`profile_md`, the ``profile.md`` table of T4 from a list of reads.
 
-The probe lines are ``bench/PROBE.md``'s, format 2: ``BET2428-PROBE `` and one JSON object. The reader follows that
-file exactly and refuses every probe line it does not describe: an event of another name, a key absent or extra, a
-value of another type or out of its list, ``null`` where the table allows none. Lines of Rocq (any line that does not
-start with the prefix) are the base's output: the verdict is BET-1402's T1 (``outcome.run_verdict``) over them and
-the record. The samples are ``check_run``'s sampler's (``samples.jsonl``, or the parts ``samples-<n>.jsonl`` joined
-in order); the record is ``check_run``'s ``record.json``, read by ``check_run.read_record``, its one reader.
+The probe lines are ``bench/PROBE.md``'s: ``BET2428-PROBE `` and one JSON object. A run's first probe line declares
+its probe format, 2 (the historical runs) or 3 (the conversion schedule's ordered attempts), and every probe line is
+read against that format alone (:func:`parse_line`). The reader refuses every line the format does not describe: an
+event of another name, a key absent or extra (so a line of the other format), a value of another type or out of its
+list, ``null`` where the table allows none, and in format 3 an attempt path, total, fuel flag, result or step count
+that the line's own attempts contradict. Format 2's events, values and reads are unchanged, and no budget is invented
+for its single machine. The probe format is not the format of ``check_run``'s record, a separate number. Lines of Rocq
+(any line that does not start with the prefix) are the base's output: the verdict is BET-1402's T1
+(``outcome.run_verdict``) over them and the record. The samples are ``check_run``'s sampler's (``samples.jsonl``, or
+the parts ``samples-<n>.jsonl`` joined in order); the record is ``check_run``'s ``record.json``, read by
+``check_run.read_record``, its one reader.
 
-A read (plain data, the shape ``x4_record.row17_evidence`` takes): the run (id, sample index, pod, Job, run directory,
-object, kind, build commit, how it ended), each declaration that ``check_wf_decls`` started (its seconds, words,
-collections, heap, stack, stuck constants and conversions; censored when the cap stopped it, ``ended by`` the verdict
-or error when the run ended without a cap, its counters then from its last ``gc`` line). Open declaration times
-cover only the last captured observation, not the process's unobserved tail; absent observations remain unknown.
-The read also gives the slowest measured declaration and
-its share of the run's wall, the declaration the run stopped in, the phases, the samples (or ``no samples``), and the
-lost probe lines (gaps of ``seq``). The sample index is the record's (``check_run.read_record``: format 3's own, 1 for
-formats 1 and 2), so the read, its run directory and output location, and its rows in :func:`profile_md` each name
-one sample.
+Both readers share the fold of the probe lines (:func:`_fold`), which needs no record: each declaration that
+``check_wf_decls`` started (its seconds, words, collections, heap, stack, stuck constants and conversions; an open one
+takes its counters from its last ``gc`` line), the phases, the ``gc`` lines and the lost probe lines (gaps of
+``seq``). Open declaration times cover only the last captured observation, not the process's unobserved tail; absent
+observations remain unknown. :func:`read_native_capture` gives the fold alone: no run id, sample, verdict, run
+directory or censoring, so ``x4_record.row17_evidence`` takes it for no evidence.
+
+A read of :func:`read_probe` (plain data, the shape ``x4_record.row17_evidence`` takes) adds the run (id, sample
+index, pod, Job, run directory, object, kind, build commit, how it ended), each declaration's censoring (censored when
+the cap stopped it, ``ended by`` the verdict or error when the run ended without a cap), the slowest measured
+declaration and its share of the run's wall, the declaration the run stopped in, and the samples (or ``no samples``).
+The sample index is the record's (``check_run.read_record``: format 3's own, 1 for formats 1 and 2), so the read, its
+run directory and output location, and its rows in :func:`profile_md` each name one sample.
 """
 
 from __future__ import annotations
@@ -27,19 +36,35 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
+from typing import NamedTuple
 
 import bet1402
 import capture_diagnostics
 import check_run
 
 PREFIX = check_run.PROBE_PREFIX
-FORMAT = 2
+#: The probe formats read: 2, the historical runs' (their bytes and meanings unchanged), and 3, the conversion
+#: schedule's (PROBE.md). The first probe line declares one, and the run is read against it alone.
+FORMATS = (2, 3)
 PHASES = ("quoting", "glue-checking", "translation", "checking")
-STAGES = ("syntactic", "machine", "oracle")
+#: Each format's stages, in the order a conversion runs them: the keys of a conversion aggregate's ``decided`` and
+#: ``stage_s``, a ``convert`` line's ``stage``, a ``gc`` line's ``conv_stage``. Format 2 has one machine, whose budget
+#: no line records; format 3 has a short and a full machine pass, each with the starting budget it printed.
+STAGES_BY_FORMAT = {2: ("syntactic", "machine", "oracle"), 3: ("syntactic", "short-machine", "oracle", "full-machine")}
+MACHINE_STAGES = ("short-machine", "full-machine")
 STEPS = ("check_fresh", "make_abstract_env_ext", "check_wf_decl", "check_prim_op_decl")
 ANSWERS = ("CbnYes", "CbnNoRule", "CbnFail")
 WHYS = ("CbnWDepth", "CbnWSteps", "CbnWDangling", "CbnWBusy", "CbnWShape", "CbnWCtx", "CbnWDelta", "CbnWGcDangling",
         "CbnWGcFuel", "CbnWRoots")
+#: Format 3's attempts (PROBE.md, ``convert``): their keys, each stage's answers, the answers on which the schedule goes
+#: on to the next stage, and the answers that end a conversion ``ok``. Any other last answer is the full machine's,
+#: after which the conversion is refused.
+ATTEMPT_KEYS = ("stage", "budget", "answer", "why", "seconds", "steps")
+ATTEMPT_ANSWERS = {"syntactic": ("equal", "different"), "short-machine": ANSWERS, "oracle": ("accepted", "error", "fuel"),
+                   "full-machine": ANSWERS}
+GO_ON = {"syntactic": ("different",), "short-machine": ("CbnNoRule", "CbnFail"), "oracle": ("error", "fuel")}
+ACCEPTED = ("equal", "CbnYes", "accepted")
+_HEADS = ("lhs_head", "rhs_head", "lhs_whnf_head", "rhs_whnf_head")
 STUCK_BY = ("machine", "reducer-axiom", "reducer-prim-partial", "reducer-prim-no-denotation", "reducer-prim-not-literal")
 HEAD_KINDS = ("tConst", "tInd", "tConstruct", "tRel", "tVar", "tEvar", "tSort", "tProd", "tLambda", "tLetIn", "tCase",
               "tProj", "tFix", "tCoFix", "tPrim")
@@ -72,6 +97,27 @@ def _num(value: object, *, null: bool = False) -> None:
         return
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise _Bad(f"{value!r} is not a number")
+
+
+def _secs(value: object, *, null: bool = False) -> None:
+    """Format 3's seconds: a finite number, 0 or more."""
+    try:
+        _num(value, null=null)
+    except OverflowError:
+        raise _Bad("seconds is outside the finite numeric range") from None
+    if value is not None and value < 0:
+        raise _Bad(f"{value!r} is not a nonnegative number")
+
+
+def _sums_to(total: float, parts: Sequence[float]) -> bool:
+    """Whether ``total`` is the sum of ``parts``. The writer prints each of them with 6 decimals, rounded from its own
+    unrounded seconds, so each printed value is within half a microsecond of its own: the two sides differ by at most
+    that much for each printed value, plus 1 ns for the binary fractions of the reading."""
+    try:
+        expected = math.fsum(parts)
+    except OverflowError:
+        raise _Bad("attempt seconds sum is outside the finite numeric range") from None
+    return abs(total - expected) <= 5e-7 * (len(parts) + 1) + 1e-9
 
 
 def _str(value: object, *, null: bool = False, among: Sequence[str] | None = None) -> None:
@@ -115,18 +161,20 @@ def _stuck(value: object, *, null: bool = False) -> None:
         _int(entry["n"], positive=True)
 
 
-def _conv(value: object, *, null: bool = False) -> None:
+def _conv(value: object, fmt: int, *, null: bool = False) -> None:
     if value is None and null:
         return
+    stages = STAGES_BY_FORMAT[fmt]
+    seconds = _secs if fmt == 3 else _num
     conv = _keys(value, ("n", "decided", "refused", "refused_fuel", "stage_s", "machine", "longest"), "conv")
     for key in ("n", "refused", "refused_fuel"):
         _int(conv[key])
-    for stage, entry in _keys(conv["decided"], STAGES, "conv.decided").items():
+    for stage, entry in _keys(conv["decided"], stages, "conv.decided").items():
         _keys(entry, ("n", "s"), f"conv.decided.{stage}")
         _int(entry["n"])
-        _num(entry["s"])
-    for entry in _keys(conv["stage_s"], STAGES, "conv.stage_s").values():
-        _num(entry)
+        seconds(entry["s"])
+    for entry in _keys(conv["stage_s"], stages, "conv.stage_s").values():
+        seconds(entry)
     machine = _keys(conv["machine"], ("runs", "answers", "why", "steps_sum", "steps_max", "steps_unknown"), "conv.machine")
     for key in ("runs", "steps_sum", "steps_unknown"):
         _int(machine[key])
@@ -143,8 +191,35 @@ def _conv(value: object, *, null: bool = False) -> None:
             raise _Bad("conv.longest is null with n above 0")
     else:
         _keys(conv["longest"], ("s", "stage"), "conv.longest")
-        _num(conv["longest"]["s"])
-        _str(conv["longest"]["stage"], among=STAGES)
+        seconds(conv["longest"]["s"])
+        _str(conv["longest"]["stage"], among=stages)
+    if fmt == 3:
+        _counts(conv)
+
+
+def _counts(conv: dict) -> None:
+    """Format 3: an aggregate's counts agree as the writer keeps them (PROBE.md, ``conv``). Each conversion is decided
+    once and refusals are conversions; each machine answer of either pass is one run, each ``CbnFail`` has one reason,
+    and ``steps_max`` is null exactly while no run's steps are known."""
+    machine = conv["machine"]
+    decided = sum(entry["n"] for entry in conv["decided"].values())
+    if decided != conv["n"]:
+        raise _Bad(f"conv.decided counts {decided} conversions, not n {conv['n']}")
+    if not conv["refused_fuel"] <= conv["refused"] <= conv["n"]:
+        raise _Bad(f"conv has refused_fuel {conv['refused_fuel']}, refused {conv['refused']} and n {conv['n']}: not "
+                   "refused_fuel <= refused <= n")
+    if conv["longest"] is not None and conv["n"] == 0:
+        raise _Bad("conv.longest is set with n 0")
+    if machine["runs"] != sum(machine["answers"].values()):
+        raise _Bad(f"conv.machine.runs {machine['runs']} is not the sum of its answers")
+    if sum(machine["why"].values()) != machine["answers"]["CbnFail"]:
+        raise _Bad("conv.machine.why does not give each CbnFail one reason")
+    if machine["steps_unknown"] > machine["runs"]:
+        raise _Bad(f"conv.machine.steps_unknown {machine['steps_unknown']} is above its runs {machine['runs']}")
+    if (machine["steps_max"] is None) != (machine["steps_unknown"] == machine["runs"]):
+        raise _Bad("conv.machine.steps_max is not null exactly while no run's steps are known")
+    if machine["steps_max"] is not None and machine["steps_max"] > machine["steps_sum"]:
+        raise _Bad("conv.machine.steps_max is above its steps_sum")
 
 
 def _proc(doc: dict) -> None:
@@ -156,53 +231,227 @@ def _proc(doc: dict) -> None:
             raise _Bad(f"{key} is not null beside proc_error")
 
 
+def _attempt(entry: object, number: int, *, active: bool = False) -> dict:
+    """Format 3's attempt ``number`` (1 for the first) of a conversion (PROBE.md, ``convert``): exactly
+    :data:`ATTEMPT_KEYS`, at the stage the schedule runs ``number``-th; a machine's starting budget (any whole number:
+    the wire fixes no value), its own seconds, and its answer and why. A machine's steps are known for an answer and for
+    ``CbnWSteps``, which spent exactly its budget, and unknown for another failure, which keeps no state; known steps
+    never exceed the budget. ``active``: a ``gc`` line's open attempt, which has no answer or why yet and may not know
+    its steps."""
+    what = "active_attempt" if active else f"attempt {number}"
+    stages = STAGES_BY_FORMAT[3]
+    attempt = _keys(entry, ATTEMPT_KEYS, what)
+    _str(attempt["stage"], among=stages)
+    stage, budget = attempt["stage"], attempt["budget"]
+    if stage != stages[number - 1]:
+        raise _Bad(f"{what} is {stage}, not {stages[number - 1]}: attempts run {', '.join(stages)} in that order")
+    machine = stage in MACHINE_STAGES
+    if machine:
+        _int(budget)
+    elif budget is not None:
+        raise _Bad(f"{what} ({stage}) has budget {budget!r}, not null")
+    _secs(attempt["seconds"])
+    answer, why, steps = attempt["answer"], attempt["why"], attempt["steps"]
+    if active:
+        if answer is not None or why is not None:
+            raise _Bad(f"{what} has answer {answer!r} and why {why!r}: an open attempt has neither")
+    else:
+        _str(answer, among=ATTEMPT_ANSWERS[stage])
+        if answer == "CbnFail":
+            _str(why, among=WHYS)
+        elif answer == "fuel":
+            _str(why)
+            if not why:
+                raise _Bad(f"{what} ({stage}, fuel) has an empty fuel site")
+        elif why is not None:
+            raise _Bad(f"{what} ({stage}, {answer}) has why {why!r}, not null")
+    if not machine:
+        if steps is not None:
+            raise _Bad(f"{what} ({stage}) has steps {steps!r}, not null")
+    elif active:
+        _int(steps, null=True)
+    elif answer != "CbnFail" or why == "CbnWSteps":
+        _int(steps)
+        if why == "CbnWSteps" and steps != budget:
+            raise _Bad(f"{what} ({stage}, CbnWSteps) has steps {steps}, not its budget {budget}")
+    elif steps is not None:
+        raise _Bad(f"{what} ({stage}, {why}) has steps {steps!r}, not null: that failure keeps no state")
+    if machine and steps is not None and steps > budget:
+        raise _Bad(f"{what} ({stage}) has steps {steps} above its budget {budget}")
+    return attempt
+
+
+def _conversion(doc: dict) -> None:
+    """Format 3's ``convert`` line against its own attempts (PROBE.md, ``convert``): syntactic, short machine, oracle
+    and full machine, in that order, as many as ran. Each attempt before the last answered so that the schedule goes on,
+    and the last one did not, unless it is the full machine. The deciding stage is the last attempt's; the result is
+    ``ok`` exactly for ``equal``, ``CbnYes`` or ``accepted``; ``fuel`` is true exactly for a refusal that keeps the
+    oracle's fuel site; the heads are an ``ok`` result's (none), a fuel refusal's (the two terms') or an ordinary
+    refusal's (the terms' and their weak-head forms'). ``s`` sums every attempt's seconds and ``machine_s`` both machine
+    passes'; ``syntactic_s`` and ``oracle_s`` are their attempts', even when a later attempt decides."""
+    attempts = doc["attempts"]
+    stages = STAGES_BY_FORMAT[3]
+    if not isinstance(attempts, list):
+        raise _Bad("attempts is not a list")
+    if not attempts:
+        raise _Bad("attempts is empty: every conversion has its syntactic attempt")
+    if len(attempts) > len(stages):
+        raise _Bad(f"attempts has {len(attempts)} entries, more than the {len(stages)} stages")
+    for number, entry in enumerate(attempts, 1):
+        _attempt(entry, number)
+    *before, last = attempts
+    for number, attempt in enumerate(before, 1):
+        if attempt["answer"] not in GO_ON[attempt["stage"]]:
+            raise _Bad(f"attempt {number} ({attempt['stage']}) answers {attempt['answer']}, yet attempt {number + 1} "
+                       "follows")
+    if last["answer"] in GO_ON.get(last["stage"], ()):
+        raise _Bad(f"the last attempt ({last['stage']}) answers {last['answer']}, on which the schedule goes on")
+    if doc["stage"] != last["stage"]:
+        raise _Bad(f"stage is {doc['stage']}, not the last attempt's {last['stage']}")
+    refused = last["answer"] not in ACCEPTED
+    if doc["result"] != ("refused" if refused else "ok"):
+        raise _Bad(f"result is {doc['result']}, yet the last attempt answers {last['answer']}")
+    oracle = next((attempt for attempt in attempts if attempt["stage"] == "oracle"), None)
+    fuel = refused and oracle is not None and oracle["answer"] == "fuel"
+    if doc["fuel"] != fuel:
+        raise _Bad(f"fuel is {doc['fuel']}, not {fuel}: it is true exactly for a refusal that keeps the oracle's fuel site")
+    kind, expected = (("a fuel refusal", _HEADS[:2]) if fuel else ("an ordinary refusal", _HEADS) if refused
+                      else ("an ok result", ()))
+    heads = [side for side in _HEADS if doc[side] is not None]
+    if heads != list(expected):
+        raise _Bad(f"the heads set are {heads}, not those of {kind}")
+    seconds = [attempt["seconds"] for attempt in attempts]
+    if not _sums_to(doc["s"], seconds):
+        raise _Bad(f"s is {doc['s']}, not the sum {math.fsum(seconds):.6f} of its attempts' seconds")
+    if doc["syntactic_s"] != attempts[0]["seconds"]:
+        raise _Bad(f"syntactic_s is {doc['syntactic_s']}, not the syntactic attempt's {attempts[0]['seconds']}")
+    machine = [attempt["seconds"] for attempt in attempts if attempt["stage"] in MACHINE_STAGES]
+    if (doc["machine_s"] is None) != (not machine) or (machine and not _sums_to(doc["machine_s"], machine)):
+        raise _Bad(f"machine_s is {doc['machine_s']}, not the sum of its machine attempts' seconds {machine}")
+    oracle_s = None if oracle is None else oracle["seconds"]
+    if doc["oracle_s"] != oracle_s:
+        raise _Bad(f"oracle_s is {doc['oracle_s']}, not the oracle attempt's {oracle_s}")
+
+
+def _gc_conversion(doc: dict) -> None:
+    """Format 3's open conversion on a ``gc`` line (PROBE.md, ``gc``). With none, ``attempts`` is empty and
+    ``active_attempt`` and ``conv_steps`` are null. With one, ``attempts`` holds the completed attempts before
+    ``conv_stage``, in order, each answered so that the schedule went on, and ``active_attempt`` is the open one, at
+    ``conv_stage``. ``conv_stage_s`` is the open attempt's seconds, and ``conv_s`` adds the completed ones'.
+    ``conv_steps`` counts the known steps of the completed machine attempts once, plus the open machine's.
+    ``decl_steps`` is the declaration's ``steps_sum``, plus the open machine's steps while its answer has not reached
+    the counters: it never holds completed steps twice, and the reader takes it as printed."""
+    attempts, active = doc["attempts"], doc["active_attempt"]
+    if not isinstance(attempts, list):
+        raise _Bad("attempts is not a list")
+    live = 0
+    if doc["conv_stage"] is None:
+        if attempts or active is not None or doc["conv_steps"] is not None:
+            raise _Bad("attempts, active_attempt or conv_steps is set while no conversion runs")
+    else:
+        number = STAGES_BY_FORMAT[3].index(doc["conv_stage"]) + 1
+        if len(attempts) != number - 1:
+            raise _Bad(f"attempts has {len(attempts)} entries, not the {number - 1} before {doc['conv_stage']}")
+        for index, entry in enumerate(attempts, 1):
+            attempt = _attempt(entry, index)
+            if attempt["answer"] not in GO_ON[attempt["stage"]]:
+                raise _Bad(f"attempt {index} ({attempt['stage']}) answers {attempt['answer']}, yet the conversion goes on")
+        if active is None:
+            raise _Bad(f"active_attempt is null while the conversion is in {doc['conv_stage']}")
+        _attempt(active, number, active=True)
+        _secs(doc["conv_s"])
+        _secs(doc["conv_stage_s"])
+        if doc["conv_stage_s"] != active["seconds"]:
+            raise _Bad(f"conv_stage_s is {doc['conv_stage_s']}, not the active attempt's {active['seconds']}")
+        seconds = [attempt["seconds"] for attempt in attempts] + [active["seconds"]]
+        if not _sums_to(doc["conv_s"], seconds):
+            raise _Bad(f"conv_s is {doc['conv_s']}, not the sum {math.fsum(seconds):.6f} of its attempts' seconds")
+        if active["stage"] in MACHINE_STAGES and active["steps"] is not None:
+            live = active["steps"]
+        completed = sum(attempt["steps"] for attempt in attempts
+                        if attempt["stage"] in MACHINE_STAGES and attempt["steps"] is not None)
+        if doc["conv_steps"] != completed + live:
+            raise _Bad(f"conv_steps is {doc['conv_steps']}, not the {completed} steps of its completed machine attempts "
+                       f"plus the active attempt's {live}")
+    if doc["decl_conv"] is not None:
+        total = doc["decl_conv"]["machine"]["steps_sum"]
+        if doc["decl_steps"] - total not in (0, live):
+            raise _Bad(f"decl_steps is {doc['decl_steps']}, not decl_conv's {total} steps plus at most the active "
+                       f"machine's {live}")
+
+
 _COMMON = ("ev", "seq", "t")
 _WORDS = ("minor_words", "major_words", "minor_collections", "major_collections", "heap_words", "top_heap_words")
 _PROC = ("vm_rss_kb", "vm_hwm_kb", "vm_stk_kb", "proc_error")
-EVENT_KEYS = {
+_EVENTS = {
     "probe": (*_COMMON, "format", "pid", "ocaml"),
     "phase-start": (*_COMMON, "phase", "edge", "cpu"),
     "phase-end": (*_COMMON, "phase", "edge", "cpu", "wall_s", "cpu_s", "exn", "outside"),
     "decl-start": (*_COMMON, "name", "pos", "cpu"),
     "decl-end": (*_COMMON, "name", "pos", "result", "failed_at", "wall_s", "cpu_s", "fresh_s", *_WORDS, *_PROC, "stuck",
                  "conv"),
-    "convert": (*_COMMON, "decl", "pos", "stage", "result", "fuel", "s", "syntactic_s", "machine_s", "oracle_s",
-                "machine_answer", "machine_why", "steps", "lhs_head", "rhs_head", "lhs_whnf_head", "rhs_whnf_head"),
-    "gc": (*_COMMON, "phase", "decl", "pos", "decl_s", "decl_conv", "decl_steps", "decl_stuck", "conv_stage", "conv_s",
-           "conv_stage_s", "conv_steps", "conv_lhs_head", "conv_rhs_head", *_WORDS, *_PROC),
+}
+#: Each format's events and their keys (PROBE.md). Format 3 changes ``convert`` (its ``attempts`` replace format 2's
+#: single-machine ``machine_answer``, ``machine_why`` and ``steps``) and ``gc`` (``attempts`` and ``active_attempt``).
+EVENT_KEYS = {
+    2: {**_EVENTS,
+        "convert": (*_COMMON, "decl", "pos", "stage", "result", "fuel", "s", "syntactic_s", "machine_s", "oracle_s",
+                    "machine_answer", "machine_why", "steps", *_HEADS),
+        "gc": (*_COMMON, "phase", "decl", "pos", "decl_s", "decl_conv", "decl_steps", "decl_stuck", "conv_stage", "conv_s",
+               "conv_stage_s", "conv_steps", "conv_lhs_head", "conv_rhs_head", *_WORDS, *_PROC)},
+    3: {**_EVENTS,
+        "convert": (*_COMMON, "decl", "pos", "stage", "result", "fuel", "s", "attempts", "syntactic_s", "machine_s",
+                    "oracle_s", *_HEADS),
+        "gc": (*_COMMON, "phase", "decl", "pos", "decl_s", "decl_conv", "decl_steps", "decl_stuck", "conv_stage", "conv_s",
+               "conv_stage_s", "conv_steps", "attempts", "active_attempt", "conv_lhs_head", "conv_rhs_head", *_WORDS,
+               *_PROC)},
 }
 
 
-def parse_line(text: str) -> dict:
-    """One probe line's object, every field of its event checked against ``bench/PROBE.md``; :class:`_Bad` names the
-    first that is not."""
+def _decode_line(text: str) -> dict:
+    """Decode one probe line. Event validation uses the format bound by the stream header."""
     try:
         doc = json.loads(text[len(PREFIX) :])
     except ValueError as error:
         raise _Bad(f"not JSON: {error}") from None
     if not isinstance(doc, dict) or not isinstance(doc.get("ev"), str):
         raise _Bad("not an object with an ev")
+    return doc
+
+
+def parse_line(text: str, fmt: int) -> dict:
+    """Decode and validate one event against the stream's already-bound probe format."""
+    return _parse_event(_decode_line(text), fmt)
+
+
+def _parse_event(doc: dict, fmt: int) -> dict:
+    """Check every event field against the tables for ``fmt`` in ``bench/PROBE.md``."""
     ev = doc["ev"]
     key = f"phase-{doc.get('edge')}" if ev == "phase" else ev
-    if key not in EVENT_KEYS:
+    events = EVENT_KEYS[fmt]
+    if key not in events:
         raise _Bad(f"the event {ev!r} (edge {doc.get('edge')!r}) is not one PROBE.md describes")
-    _keys(doc, EVENT_KEYS[key], f"a {ev} line")
+    _keys(doc, events[key], f"a {ev} line")
     _int(doc["seq"])
     _num(doc["t"])
+    stages = STAGES_BY_FORMAT[fmt]
+    seconds = _secs if fmt == 3 else _num
     if ev == "probe":
         _int(doc["format"])
+        if doc["format"] != fmt:
+            raise _Bad(f"format {doc['format']} in a run of format {fmt}")
         _int(doc["pid"])
         _str(doc["ocaml"])
     elif ev == "phase":
         _str(doc["phase"], among=PHASES)
         _num(doc["cpu"])
         if key == "phase-end":
-            _num(doc["wall_s"])
-            _num(doc["cpu_s"])
+            seconds(doc["wall_s"])
+            seconds(doc["cpu_s"])
             _str(doc["exn"], null=True)
             outside = _keys(doc["outside"], ("stuck", "conv"), "outside")
             _stuck(outside["stuck"])
-            _conv(outside["conv"])
+            _conv(outside["conv"], fmt)
     elif ev == "decl-start":
         _str(doc["name"])
         _int(doc["pos"])
@@ -216,52 +465,61 @@ def parse_line(text: str) -> dict:
                 raise _Bad("failed_at is not null for result ok")
         else:
             _str(doc["failed_at"], among=STEPS)
-        _num(doc["wall_s"])
-        _num(doc["cpu_s"])
-        _num(doc["fresh_s"], null=True)
+        seconds(doc["wall_s"])
+        seconds(doc["cpu_s"])
+        seconds(doc["fresh_s"], null=True)
         for word in _WORDS:
             _int(doc[word])
         _proc(doc)
         _stuck(doc["stuck"])
-        _conv(doc["conv"])
+        _conv(doc["conv"], fmt)
     elif ev == "convert":
         _str(doc["decl"], null=True)
         _int(doc["pos"], null=True)
         if (doc["decl"] is None) != (doc["pos"] is None):
             raise _Bad("decl and pos are not both null or both set")
-        _str(doc["stage"], among=STAGES)
+        _str(doc["stage"], among=stages)
         _str(doc["result"], among=("ok", "refused"))
         if not isinstance(doc["fuel"], bool):
             raise _Bad("fuel is not a bool")
-        _num(doc["s"])
-        _num(doc["syntactic_s"])
-        _num(doc["machine_s"], null=True)
-        _num(doc["oracle_s"], null=True)
-        _str(doc["machine_answer"], null=True, among=ANSWERS)
-        _str(doc["machine_why"], null=True, among=WHYS)
-        if doc["machine_why"] is not None and doc["machine_answer"] != "CbnFail":
-            raise _Bad("machine_why is set for an answer other than CbnFail")
-        _int(doc["steps"], null=True)
-        refused = doc["result"] == "refused"
-        for side in ("lhs_head", "rhs_head", "lhs_whnf_head", "rhs_whnf_head"):
-            _head(doc[side], null=True)
-        if refused != (doc["lhs_head"] is not None and doc["rhs_head"] is not None):
-            raise _Bad("lhs_head and rhs_head are not set exactly for a refusal")
+        if fmt == 2:
+            _num(doc["s"])
+            _num(doc["syntactic_s"])
+            _num(doc["machine_s"], null=True)
+            _num(doc["oracle_s"], null=True)
+            _str(doc["machine_answer"], null=True, among=ANSWERS)
+            _str(doc["machine_why"], null=True, among=WHYS)
+            if doc["machine_why"] is not None and doc["machine_answer"] != "CbnFail":
+                raise _Bad("machine_why is set for an answer other than CbnFail")
+            _int(doc["steps"], null=True)
+            refused = doc["result"] == "refused"
+            for side in _HEADS:
+                _head(doc[side], null=True)
+            if refused != (doc["lhs_head"] is not None and doc["rhs_head"] is not None):
+                raise _Bad("lhs_head and rhs_head are not set exactly for a refusal")
+        else:
+            _secs(doc["s"])
+            _secs(doc["syntactic_s"])
+            _secs(doc["machine_s"], null=True)
+            _secs(doc["oracle_s"], null=True)
+            for side in _HEADS:
+                _head(doc[side], null=True)
+            _conversion(doc)
     else:  # gc
         _str(doc["phase"], null=True, among=PHASES)
         _str(doc["decl"], null=True)
         _int(doc["pos"], null=True)
-        _num(doc["decl_s"], null=True)
-        _conv(doc["decl_conv"], null=True)
+        seconds(doc["decl_s"], null=True)
+        _conv(doc["decl_conv"], fmt, null=True)
         _int(doc["decl_steps"], null=True)
         _stuck(doc["decl_stuck"], null=True)
         open_decl = doc["decl"] is not None
         for field in ("pos", "decl_s", "decl_conv", "decl_steps", "decl_stuck"):
             if (doc[field] is not None) != open_decl:
                 raise _Bad(f"{field} is not set exactly while a declaration is open")
-        _str(doc["conv_stage"], null=True, among=STAGES)
+        _str(doc["conv_stage"], null=True, among=stages)
         for field in ("conv_s", "conv_stage_s"):
-            _num(doc[field], null=True)
+            seconds(doc[field], null=True)
         _int(doc["conv_steps"], null=True)
         for side in ("conv_lhs_head", "conv_rhs_head"):
             _head(doc[side], null=True)
@@ -272,6 +530,8 @@ def parse_line(text: str) -> dict:
         for word in _WORDS:
             _int(doc[word])
         _proc(doc)
+        if fmt == 3:
+            _gc_conversion(doc)
     return doc
 
 
@@ -358,35 +618,54 @@ def _verdict(doc: Mapping, rocq_lines: list[str]):
 def _declaration(start: dict, line: int) -> dict:
     return {"name": start["name"], "pos": start["pos"], "start_line": line, "start_t": start["t"], "end_line": None,
             "result": None, "failed_at": None, "wall_s": None, "cpu_s": None, "fresh_s": None,
-            "words": None, "proc": None, "stuck": None, "conv": None, "conversions": [],
-            "censored": False, "ended_by": None, "last_gc": None,
+            "words": None, "proc": None, "stuck": None, "conv": None, "conversions": [], "last_gc": None,
             "timing_basis": "no usable timing observation", "timing_line": None, "timing_t": None}
 
 
-def read_probe(output_text: object, samples_text: object, record: object) -> dict:
-    """5.4: the read of one probe run (the module docstring); :class:`Refused` for 5.4's refusals: ``no record`` (row
-    10), ``not a probe run`` (row 3), a probe line that does not parse (row 4, naming its line number), an end line
-    with no start line or a second start line while one is open (row 5, naming both lines), a conversion line before
-    any declaration's start line (row 9), and a diagnostic capture (5.10)."""
-    doc = _record(record)
-    if not isinstance(output_text, str):
-        raise Refused("the output is not text")
-    lines = output_text.split("\n")
-    probe_lines = [(number, line) for number, line in enumerate(lines, 1) if line.startswith(PREFIX)]
-    if not probe_lines:
-        raise Refused("not a probe run")
-    if doc["probe"] is not True:
-        raise Refused("probe lines in a run whose record says it is no probe build")
-    rocq_lines = [line for line in lines if not line.startswith(PREFIX)]
-    events = []
-    for number, line in probe_lines:
+class _Fold(NamedTuple):
+    """The fold of a run's probe lines (the module docstring). ``open_decl`` is the declaration that has a start line
+    and no end line (it is also in ``declarations``), or None."""
+
+    format: int
+    declarations: list
+    open_decl: dict | None
+    phases: list
+    open_phases: list
+    gc_lines: int
+    lost_lines: int
+
+
+def _probe_lines(lines: list[str]) -> list[tuple[int, str]]:
+    return [(number, line) for number, line in enumerate(lines, 1) if line.startswith(PREFIX)]
+
+
+def _header_refusal(number: int) -> Refused:
+    return Refused(f"probe line {number} is not the probe line of format {' or '.join(map(str, FORMATS))} at seq 0")
+
+
+def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
+    """The fold of a run's probe lines, given with their line numbers in order; no record takes part. :class:`Refused`
+    for a first probe line that is not the probe line of a read format at seq 0, a probe line that does not parse
+    against that format (5.4 row 4, naming its line number), a ``seq`` that does not rise, a second probe line, an end
+    line with no start line or a second start line while one is open (row 5, naming both lines), a conversion line
+    before any declaration's start line (row 9) or of another declaration, and a ``gc`` line of another
+    declaration."""
+    first_number, first_line = probe_lines[0]
+    try:
+        first = _decode_line(first_line)
+        fmt = first.get("format")
+        if first["ev"] != "probe" or type(fmt) is not int or fmt not in FORMATS or first.get("seq") != 0:
+            raise _header_refusal(first_number)
+        first = _parse_event(first, fmt)
+    except _Bad as error:
+        raise Refused(f"probe line {first_number} does not parse: {error}") from None
+    events = [(first_number, first)]
+    for number, line in probe_lines[1:]:
         try:
-            events.append((number, parse_line(line)))
+            events.append((number, parse_line(line, fmt)))
         except _Bad as error:
             raise Refused(f"probe line {number} does not parse: {error}") from None
-    first_number, first = events[0]
-    if first["ev"] != "probe" or first["seq"] != 0 or first["format"] != FORMAT:
-        raise Refused(f"probe line {first_number} is not the probe line of format {FORMAT} at seq 0")
+    keys = EVENT_KEYS[fmt]
     declarations, phases, gc_lines, lost = [], [], 0, 0
     open_decl: dict | None = None
     open_phases: dict[str, tuple[int, dict]] = {}
@@ -432,17 +711,16 @@ def read_probe(output_text: object, samples_text: object, record: object) -> dic
                     raise Refused(f"probe line {number}: a conversion of no declaration while line {open_decl['start_line']} is open")
             elif open_decl is None or (open_decl["name"], open_decl["pos"]) != (event["decl"], event["pos"]):
                 raise Refused(f"probe line {number}: a conversion of {event['decl']} at {event['pos']}, not of the open declaration")
-            target = open_decl if open_decl is not None else None
-            conversion = {key: event[key] for key in EVENT_KEYS["convert"] if key not in _COMMON}
+            conversion = {key: event[key] for key in keys["convert"] if key not in _COMMON}
             conversion["line"] = number
-            if target is not None:
-                target["conversions"].append(conversion)
+            if open_decl is not None:
+                open_decl["conversions"].append(conversion)
         elif ev == "gc":
             gc_lines += 1
             if event["decl"] is not None:
                 if open_decl is None or (open_decl["name"], open_decl["pos"]) != (event["decl"], event["pos"]):
                     raise Refused(f"probe line {number}: a gc line of {event['decl']} at {event['pos']}, not of the open declaration")
-                open_decl["last_gc"] = {key: event[key] for key in EVENT_KEYS["gc"] if key not in ("ev", "seq")} | {"line": number}
+                open_decl["last_gc"] = {key: event[key] for key in keys["gc"] if key not in ("ev", "seq")} | {"line": number}
         else:  # phase
             if event["edge"] == "start":
                 if event["phase"] in open_phases:
@@ -454,16 +732,35 @@ def read_probe(output_text: object, samples_text: object, record: object) -> dic
                 started = open_phases.pop(event["phase"])[0]
                 phases.append({"phase": event["phase"], "start_line": started, "end_line": number,
                                "wall_s": event["wall_s"], "cpu_s": event["cpu_s"], "exn": event["exn"]})
+    if open_decl is not None and open_decl["last_gc"] is not None:
+        gc = open_decl["last_gc"]
+        open_decl.update(words={w: gc[w] for w in _WORDS}, proc={p: gc[p] for p in _PROC}, stuck=gc["decl_stuck"],
+                         conv=gc["decl_conv"])
+    return _Fold(fmt, declarations, open_decl, phases, sorted(open_phases), gc_lines, lost)
+
+
+def read_probe(output_text: object, samples_text: object, record: object) -> dict:
+    """5.4: the read of one probe run (the module docstring). :class:`Refused` for 5.4's refusals, in this order: a
+    diagnostic capture (5.10) and ``no record`` (row 10); output that is not text, ``not a probe run`` (row 3) and probe
+    lines in a run whose record says it is no probe build; then :func:`_fold`'s refusals, the probe header first."""
+    doc = _record(record)
+    if not isinstance(output_text, str):
+        raise Refused("the output is not text")
+    lines = output_text.split("\n")
+    probe_lines = _probe_lines(lines)
+    if not probe_lines:
+        raise Refused("not a probe run")
+    if doc["probe"] is not True:
+        raise Refused("probe lines in a run whose record says it is no probe build")
+    rocq_lines = [line for line in lines if not line.startswith(PREFIX)]
+    fold = _fold(probe_lines)
+    declarations, open_decl = fold.declarations, fold.open_decl
+    for declaration in declarations:
+        declaration.update(censored=False, ended_by=None)
     verdict = _verdict(doc, rocq_lines)
     capped = doc["time_cap"] is True or doc["oom_killed"] is True
     stopped = None
     if open_decl is not None:
-        gc = open_decl["last_gc"]
-        if gc is not None:
-            open_decl.update(
-                words={w: gc[w] for w in _WORDS}, proc={p: gc[p] for p in _PROC}, stuck=gc["decl_stuck"],
-                conv=gc["decl_conv"],
-            )
         if capped:
             open_decl["censored"] = True
             open_decl["ended_by"] = "time cap" if doc["time_cap"] is True else "memory cap"
@@ -498,9 +795,26 @@ def read_probe(output_text: object, samples_text: object, record: object) -> dic
             "timing_basis": stopped["timing_basis"],
             "quoted": _quoted(lines, stopped),
         },
-        "phases": phases, "open_phases": sorted(open_phases), "gc_lines": gc_lines, "lost_lines": lost,
+        "phases": fold.phases, "open_phases": fold.open_phases, "gc_lines": fold.gc_lines, "lost_lines": fold.lost_lines,
         "samples": read_samples(samples_text),
     }
+
+
+def read_native_capture(output_text: object) -> dict:
+    """The fold of a native capture's probe lines (``bench/schedule_probe``'s standard error; PROBE.md, "H1 capture
+    surface" and "GC capture"), which has no record: ``format`` (the probe format), ``declarations`` (with their
+    conversions and last ``gc`` line), ``phases``, ``open_phases``, ``gc_lines`` and ``lost_lines``. It names no run
+    id, sample, verdict, run directory or censoring, and no declaration is ``censored`` or ``ended by``: the capture's
+    stdout and exit status are separate facts that its caller keeps, and ``x4_record.row17_evidence`` gives it no
+    evidence. :class:`Refused` for output that is not text, ``not a probe run``, and :func:`_fold`'s refusals."""
+    if not isinstance(output_text, str):
+        raise Refused("the output is not text")
+    probe_lines = _probe_lines(output_text.split("\n"))
+    if not probe_lines:
+        raise Refused("not a probe run")
+    fold = _fold(probe_lines)
+    return {"format": fold.format, "declarations": fold.declarations, "phases": fold.phases,
+            "open_phases": fold.open_phases, "gc_lines": fold.gc_lines, "lost_lines": fold.lost_lines}
 
 
 def _quoted(lines: list[str], declaration: Mapping) -> str:
@@ -528,11 +842,29 @@ def _n(value: object) -> str:
     return "-" if value is None else f"{value:,}"
 
 
+def _stages(conv: Mapping) -> tuple:
+    """The stages of a conversion aggregate in its format's order (:data:`STAGES_BY_FORMAT`). The reader checked the
+    aggregate against its run's format, so its ``stage_s`` keys are exactly format 3's or format 2's. The order never
+    comes from the mapping, whose keys a JSON round trip with ``sort_keys`` reorders."""
+    keys = set(conv["stage_s"])
+    for stages in STAGES_BY_FORMAT.values():
+        if keys == set(stages):
+            return stages
+    raise Refused(f"conversion aggregate has unknown stages: {sorted(keys)}")
+
+
+def _passes(conv: Mapping | None) -> str:
+    """Format 3's machine counters count both machine passes, the short one and the full one; the profile says so."""
+    return " (both machine passes)" if conv and _stages(conv) == STAGES_BY_FORMAT[3] else ""
+
+
 def _stage_of(conv: Mapping | None) -> str:
-    """The stage that spent the most seconds of a declaration's conversions, with its seconds."""
+    """The stage that spent the most seconds of a declaration's conversions, with its seconds; on a tie, the stage
+    that its format runs first."""
     if not conv:
         return "hypothesis: no counters measured"
-    stage = max(STAGES, key=lambda name: (conv["stage_s"][name], -STAGES.index(name)))
+    stages = _stages(conv)
+    stage = max(stages, key=lambda name: (conv["stage_s"][name], -stages.index(name)))
     return f"{stage} {conv['stage_s'][stage]:,.3f} s"
 
 
@@ -540,7 +872,34 @@ def _whys(conv: Mapping | None) -> str:
     if not conv:
         return "hypothesis: no counters measured"
     why = conv["machine"]["why"]
-    return ", ".join(f"{reason} {count:,}" for reason, count in sorted(why.items(), key=lambda kv: (-kv[1], kv[0]))) or "none"
+    return (", ".join(f"{reason} {count:,}" for reason, count in sorted(why.items(), key=lambda kv: (-kv[1], kv[0])))
+            or "none") + _passes(conv)
+
+
+def _steps_text(declaration: Mapping) -> str:
+    """A declaration's machine steps: an open one's last ``gc`` line's ``decl_steps``, as the writer printed it (the
+    completed steps once, plus only the active machine's live ticks), else its counters' ``steps_sum``."""
+    steps = None
+    if declaration["last_gc"] is not None and declaration["end_line"] is None:
+        steps = declaration["last_gc"]["decl_steps"]
+    elif declaration["conv"]:
+        steps = declaration["conv"]["machine"]["steps_sum"]
+    return _n(steps) + (_passes(declaration["conv"]) if steps is not None else "")
+
+
+def _in_progress(gc: Mapping) -> str:
+    """The sentence on the conversion in progress at a censored declaration's last ``gc`` line. Format 3 adds the open
+    attempt (its own seconds, budget and steps) and the completed attempts before it; its ``conv_steps`` counts both
+    machine passes."""
+    text = (f"The conversion in progress at the last gc line (probe line {gc['line']}): stage {gc['conv_stage']}, "
+            f"{_s(gc['conv_s'])} s, machine steps {_n(gc['conv_steps'])}")
+    if _passes(gc["decl_conv"]):
+        active = gc["active_attempt"]
+        done = ", ".join(f"{attempt['stage']} {attempt['answer']}" for attempt in gc["attempts"]) or "none"
+        text += (f"{_passes(gc['decl_conv'])}, its open attempt {_s(gc['conv_stage_s'])} s with budget "
+                 f"{_n(active['budget'])} and steps {_n(active['steps'])}, after the completed attempts: {done}")
+    return text + (f", heads {json.dumps(gc['conv_lhs_head'], sort_keys=True)} and "
+                   f"{json.dumps(gc['conv_rhs_head'], sort_keys=True)} (censored).")
 
 
 def _stuck_text(stuck: Sequence | None, limit: int = 5) -> str:
@@ -555,7 +914,9 @@ def profile_md(reads: Sequence[Mapping], *, top: int = 10) -> str:
     stage that spent the most of the slowest declaration's conversions, the machine's failure reasons, its GC
     counters, the peak and the stack, its stuck constants), then per run, under a title that names its run id and
     sample, its ``top`` slowest declarations. Two samples of one run are two rows and two sections, never one. A cause
-    with no counters measured is marked ``hypothesis``."""
+    with no counters measured is marked ``hypothesis``. Reads of probe formats 2 and 3 mix: each declaration's stages
+    are its own format's, in that format's order, so format 3's short pass is never format 2's single machine, and
+    format 3's machine reasons and steps are marked ``(both machine passes)``."""
     out = ["# Profile of the probe runs (plan.md v20, T4, R1)", "",
            "| Object | Sample | Run directory | Job | Ended | Wall s | Declarations | Slowest measured | Seconds | Observed share | Censored "
            "in progress | Stage | Machine reasons | GC (minor/major words, collections, top heap words) | Peak B | "
@@ -601,17 +962,9 @@ def profile_md(reads: Sequence[Mapping], *, top: int = 10) -> str:
                    else d["result"] + (f" at {d['failed_at']}" if d["failed_at"] else ""))
             if d["timing_basis"] != "decl-end":
                 how += f"; {d['timing_basis']}"
-            steps = None
-            if d["last_gc"] is not None and d["end_line"] is None:
-                steps = d["last_gc"]["decl_steps"]
-            elif d["conv"]:
-                steps = d["conv"]["machine"]["steps_sum"]
             out.append(f"| {d['name']} | {d['pos']} | {_s(d['wall_s'])} | {_s(d['cpu_s'])} | {_s(d['fresh_s'])} | {how} | "
-                       f"{_stage_of(d['conv'])} | {_n(steps)} | {_stuck_text(d['stuck'])} |")
+                       f"{_stage_of(d['conv'])} | {_steps_text(d)} | {_stuck_text(d['stuck'])} |")
         gc = next((d["last_gc"] for d in read["declarations"] if d["censored"] and d["last_gc"]), None)
         if gc is not None and gc["conv_stage"] is not None:
-            out += ["", f"The conversion in progress at the last gc line (probe line {gc['line']}): stage "
-                        f"{gc['conv_stage']}, {_s(gc['conv_s'])} s, machine steps {_n(gc['conv_steps'])}, heads "
-                        f"{json.dumps(gc['conv_lhs_head'], sort_keys=True)} and {json.dumps(gc['conv_rhs_head'], sort_keys=True)} "
-                        "(censored)."]
+            out += ["", _in_progress(gc)]
     return "\n".join(out) + "\n"
