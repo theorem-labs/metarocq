@@ -14,6 +14,9 @@ case $WITH_TEST_SUITE in
   0 | 1) ;;
   *) echo "WITH_TEST_SUITE is '$WITH_TEST_SUITE', neither 0 nor 1; refusing"; exit 2 ;;
 esac
+if [ "${SCHEDULE_CAPTURE+set}" = set ] && [ "$SCHEDULE_CAPTURE" != 1 ]; then
+  echo "SCHEDULE_CAPTURE is '$SCHEDULE_CAPTURE', not 1; leave it unset for an ordinary build"; exit 2
+fi
 TARGETS="utils common template-rocq pcuic safechecker template-pcuic safechecker-plugin"
 OUT=/scratch/out SRC=/scratch/src
 mkdir -p "$OUT" "$SRC" /scratch/in /scratch/cache
@@ -248,6 +251,17 @@ main() {
     make -C "$d" install || { echo "install $d failed"; return 34; }
   done
 
+  if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
+    phase schedule-capture
+    mkdir -p "$OUT/schedule-probe" || return 38
+    BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture \
+      > "$OUT/schedule-probe/capture.log" 2>&1
+    capture_rc=$?
+    echo "$capture_rc" > "$OUT/schedule-probe/capture.exit"
+    cat "$OUT/schedule-probe/capture.log"
+    [ "$capture_rc" = 0 ] || { echo "schedule capture exit $capture_rc"; return 38; }
+  fi
+
   phase pack
   find /opt/opam-root -xdev -printf '%y %p\n' | LC_ALL=C sort > "$OUT/after.lst"
   LC_ALL=C comm -13 "$OUT/before.lst" "$OUT/after.lst" > "$OUT/added.lst"
@@ -331,6 +345,15 @@ work() {
     echo "no $SRC/metarocq/safechecker-plugin/src: no extracted-src.tar.gz"
   fi
   put() { python3 /scratch/gcs.py put "$1" "$2"; }
+  upload_capture() {
+    local prefix=$1 f failed=0
+    for f in "$OUT"/schedule-probe/*; do
+      if [ -f "$f" ]; then
+        put "$f" "$prefix/schedule-probe/${f##*/}" || failed=1
+      fi
+    done
+    [ "$failed" = 0 ]
+  }
   if [ "$rc" = 0 ] && [ -f "$OUT/ok" ]; then
     phase upload
     [ -f "$OUT/extracted-src.tar.gz" ] || { echo "extracted-src.tar.gz was not made"; exit 4; }
@@ -344,8 +367,16 @@ work() {
         artifacts+=("k3/${f##*/}=$f")
       done
     fi
+    if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
+      for f in "$OUT"/schedule-probe/*; do
+        [ -f "$f" ] && artifacts+=("schedule-probe/${f##*/}=$f")
+      done
+    fi
     artifacts+=("build.json=$OUT/build.json")
-    python3 /scratch/publication.py publish "$DEST" build.json "$COMMIT" "${artifacts[@]}" || exit 4
+    python3 /scratch/publication.py publish "$DEST" build.json "$COMMIT" "${artifacts[@]}" || {
+      if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then upload_capture "$DEST/failed/$HOSTNAME"; fi
+      exit 4
+    }
     phase done
     exit 0
   fi
@@ -358,6 +389,9 @@ work() {
     for f in "$OUT"/k3/*; do
       [ -f "$f" ] && put "$f" "$DEST/failed/$HOSTNAME/k3/${f##*/}"
     done
+  fi
+  if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
+    upload_capture "$DEST/failed/$HOSTNAME" || exit 4
   fi
   exit "$rc"
 }

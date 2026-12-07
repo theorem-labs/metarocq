@@ -214,7 +214,7 @@ _COUNT_DISRUPTION = {"action": "Count", "onPodConditions": [{"type": "Disruption
 #: be read), 4 (an upload failed), 6 (the beat loop died) and 143 (TERM). Measured on
 #: builds-bet/bet2428-bench-build-cd5d0867a126-lcw62 (2026-12-06): a syntax error of the probe stopped the compile at
 #: exit 33, and with BET-1402's rules alone the Job made a new pod to compile it again.
-BUILD_DETERMINISTIC_EXITS = [2, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 36, 37, 40, 41, 50, 51, 60, 61]
+BUILD_DETERMINISTIC_EXITS = [2, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 41, 50, 51, 60, 61]
 _FAIL_BUILD = {
     "action": "FailJob",
     "onExitCodes": {"containerName": "build", "operator": "In", "values": BUILD_DETERMINISTIC_EXITS},
@@ -254,16 +254,24 @@ def build_manifest(
     planted: str | None,
     suspend: bool,
     added_tests: tuple[str, ...] = (),
+    schedule_capture: bool = False,
 ) -> dict:
     """The build Job of ``commit`` (H1-F.yaml's shape), before its intent stamp."""
     if added_tests and not with_test_suite:
         raise Refused("added tests are built only by a build with the test-suite")
+    if schedule_capture and planted is not None:
+        raise Refused("schedule capture takes no planted mode")
     env = [
         *_build_env(commit, with_test_suite=with_test_suite, source_sha256=source_sha256, added_tests=added_tests),
         *_reports_env(podreport_sha256, planted),
         *host_ops.helper_env("publication.py", "PUBLICATION"),
         *(host_ops.helper_env("k3_inventory.py", "K3_INVENTORY") if with_test_suite else []),
     ]
+    if schedule_capture:
+        env.append(_value("SCHEDULE_CAPTURE", "1"))
+        for entry in env:
+            if entry["name"] == "DEST":
+                entry["value"] = host_ops.gs(host_ops.build_output(commit, with_test_suite, schedule_capture=True))
     return _job(
         BUILD,
         generate_name=f"{NAME_PREFIX}build-{commit[:12]}-",
@@ -443,6 +451,8 @@ def _parser() -> argparse.ArgumentParser:
                        help="the workbench: --commit built once, then the requests of bench/workbench.py compiled")
     parser.add_argument("--commit", help="the commit to build (40 hex), or whose build the guard reads")
     parser.add_argument("--with-test-suite", action="store_true", help="the build with the test-suite (its own folder)")
+    parser.add_argument("--schedule-capture", action="store_true",
+                        help="probe build only: run the real extracted schedule harness after installing the plugin")
     parser.add_argument("--added-test", action="append", default=[], metavar="TARGET",
                         help="with --with-test-suite: a .vo target of test-suite/ that the change adds, built on its own "
                              "after the keep-going suite (k3); once for each")
@@ -470,6 +480,8 @@ def main(
 
     try:
         kind = GUARD if args.guard else TEST if args.test_build_end else WORKBENCH if args.workbench else BUILD
+        if args.schedule_capture and (kind != BUILD or args.planted is not None):
+            raise Refused("--schedule-capture requires a build without --guard, --test-build-end, --workbench or --planted")
         folder = REPORTS[args.reports]
         if not _SESSION.fullmatch(args.session):
             raise Refused(f"--session {args.session!r} is not an omp session id")
@@ -517,8 +529,11 @@ def main(
             if kind == WORKBENCH:
                 objects.append(host_ops.helper_input("workbench_sync.py"))
             if kind == BUILD:
-                manifest = build_manifest(args.commit, added_tests=tuple(args.added_test), **common)
-                line = f"outputs {host_ops.gs(host_ops.build_output(args.commit, args.with_test_suite))}/"
+                manifest = build_manifest(args.commit, added_tests=tuple(args.added_test),
+                                          schedule_capture=args.schedule_capture, **common)
+                destination = host_ops.build_output(args.commit, args.with_test_suite,
+                                                    schedule_capture=args.schedule_capture)
+                line = f"outputs {host_ops.gs(destination)}/"
                 if args.with_test_suite:
                     line += f", ADDED_TESTS {' '.join(args.added_test) or '(none)'}"
             elif kind == WORKBENCH:

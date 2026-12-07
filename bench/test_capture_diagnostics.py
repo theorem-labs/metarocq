@@ -390,3 +390,25 @@ def test_plugin_work_uses_the_shared_publisher(tmp_path, publish_rc):
                          "diagnostic-plugin.tar.gz=/scratch/diagnostic-plugin.tar.gz",
                          f"diagnostic-plugin.tar.gz.sha256={out}/diagnostic-plugin.tar.gz.sha256",
                          f"build.log={out}/build.log", f"plugin.json={out}/plugin.json"]
+
+
+@pytest.mark.parametrize("suite", [False, True])
+@pytest.mark.parametrize("layout", ["legacy", "reference"])
+def test_diagnostic_build_resolution_accepts_capture_paths_and_binds_commit(tmp_path, bucket, store, suite, layout):
+    import host_ops
+    import publication
+    from test_publication import COMMIT, Store, files
+
+    prefix = host_ops.build_output(COMMIT, suite, schedule_capture=True)
+    artifacts = files(tmp_path, "capture-build")
+    if layout == "legacy":
+        store[prefix + "/build.json"] = artifacts["build.json"].read_bytes()
+        winner = prefix
+    else:
+        winner = publication.publish(Store(bucket), prefix, "build.json", COMMIT, artifacts, attempt="winner")
+    assert cd.resolved_tarball(bucket, prefix + "/metarocq.tar.gz", "build.json") == winner + "/metarocq.tar.gz"
+    assert cd.resolved_tarball(bucket, winner + "/metarocq.tar.gz", "build.json") == winner + "/metarocq.tar.gz"
+    store[winner + "/build.json"] = json.dumps({"commit": "2" * 40}).encode()
+    with pytest.raises(publication.Refused) as refused:
+        cd.resolved_tarball(bucket, prefix + "/metarocq.tar.gz", "build.json")
+    assert str(refused.value) == f"build.json: completion record is not of commit {COMMIT}"

@@ -152,7 +152,7 @@ def test_build_job_is_h1f_with_the_listed_changes(tmp_path):
         {"action": "Count", "onPodConditions": [{"type": "DisruptionTarget"}]},
         {"action": "FailJob", "onExitCodes": {"containerName": "build", "operator": "In",
                                                "values": [2, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35,
-                                                          36, 37, 40, 41, 50, 51, 60, 61]}},
+                                                          36, 37, 38, 40, 41, 50, 51, 60, 61]}},
     ]
     # Shell return codes exclude the GCS Python block; helpers now live in ordinary modules.
     text = script("build.sh")
@@ -1059,3 +1059,93 @@ def test_guard_work_resolves_build_before_publishing(tmp_path, publish_rc):
                          ["/scratch/publication.py", "resolve", "gs://b/build", "build.json", F]]
     assert calls[-1][:5] == ["/scratch/publication.py", "publish", "gs://b/guard", "pod-facts.txt", F]
     assert calls[-1][-1] == f"pod-facts.txt={out}/pod-facts.txt"
+
+
+# --- probe-only schedule captures ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", [["--guard"], ["--test-build-end"], ["--workbench"], ["--planted", "no-end"]])
+def test_schedule_capture_refuses_other_modes_before_archive_or_bucket(tmp_path, mode, bucket):
+    code, lines, job, path = render(tmp_path, *mode, "--schedule-capture", "--reports", "pre-drivers", bucket=bucket)
+    assert (code, lines, job) == (1, [
+        "refused: --schedule-capture requires a build without --guard, --test-build-end, --workbench or --planted"
+    ], None)
+    assert bucket.calls == []
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("capture_rc", [0, 2, 7])
+def test_capture_command_runs_after_install_and_does_not_export_probe_flags(tmp_path, capture_rc):
+    text = script("build.sh")
+    steps = _block(text, "  phase compile\n", "  phase pack\n").replace("/usr/bin/time", "/nonexistent/time")
+    out = tmp_path / "out"
+    out.mkdir()
+    program = (
+        "set -uo pipefail\nphase() { :; }\n"
+        'make() { printf "%s|%s|%s\\n" "$*" "${BET2428_PROBE-unset}" "${BET2428_PROBE_ALL-unset}"; '
+        f'if [ "$*" = "-C bench/schedule_probe capture" ]; then return {capture_rc}; fi; }}\n'
+        f'OUT={shlex.quote(str(out))} JOBS=16 TARGETS="{" ".join(SEVEN)}" WITH_TEST_SUITE=0 SCHEDULE_CAPTURE=1\n'
+        f"steps() {{\n{steps}}}\nsteps; rc=$?\n"
+        'echo "rc $rc flags ${BET2428_PROBE-unset} ${BET2428_PROBE_ALL-unset}"\n'
+    )
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                          env={"PATH": os.environ["PATH"]})
+    expected = ["-j16 " + " ".join(SEVEN) + "|unset|unset"]
+    expected += [f"-C {d} install|unset|unset" for d in SEVEN]
+    expected += ["-C bench/schedule_probe capture|1|1"]
+    if capture_rc:
+        expected += [f"schedule capture exit {capture_rc}"]
+    expected += [f"rc {38 if capture_rc else 0} flags unset unset"]
+    assert (done.returncode, done.stderr, done.stdout.splitlines()) == (0, "", expected)
+    assert (out / "schedule-probe" / "capture.log").read_text() == "-C bench/schedule_probe capture|1|1\n"
+    assert (out / "schedule-probe" / "capture.exit").read_text() == f"{capture_rc}\n"
+
+
+@pytest.mark.parametrize("value", ["", "0", "2"])
+def test_capture_flag_is_unset_or_one(tmp_path, value):
+    text = script("build.sh")
+    block = _block(text, 'if [ "${SCHEDULE_CAPTURE+set}"', '\nTARGETS=')
+    done = subprocess.run(["bash", "-c", f"SCHEDULE_CAPTURE={shlex.quote(value)}\n{block}\n"],
+                          capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    assert (done.returncode, done.stdout, done.stderr) == (
+        2, f"SCHEDULE_CAPTURE is '{value}', not 1; leave it unset for an ordinary build\n", "")
+
+
+@pytest.mark.parametrize("main_rc", [0, 38])
+@pytest.mark.parametrize("upload_failure", [False, True])
+def test_capture_is_published_in_the_attempt_or_retained_without_success(tmp_path, main_rc, upload_failure):
+    work = _block(script("build.sh"), "work() {\n", "\nreports_begin\n")
+    out, src = tmp_path / "out", tmp_path / "src"
+    (src / "metarocq" / "safechecker-plugin" / "src").mkdir(parents=True)
+    out.mkdir()
+    program = (
+        "set -uo pipefail\nphase() { :; }\n"
+        'python3() { echo "$*" >> "$OUT/calls"; [ "$2" = resolve ] && return 1; '
+        + ('[ "$2" = publish ] && return 2; [[ "$3" = */schedule-probe/S1-Conv.stderr ]] && return 1; '
+           if upload_failure else "")
+        + 'return 0; }\n'
+        'main() { mkdir -p "$OUT/schedule-probe"; echo partial > "$OUT/schedule-probe/S1-Conv.stderr"; '
+        'echo 7 > "$OUT/schedule-probe/capture.exit"; '
+        + ('touch "$OUT/ok"; ' if main_rc == 0 else "")
+        + f"return {main_rc}; }}\n{work}\n"
+        + f"OUT={shlex.quote(str(out))} SRC={shlex.quote(str(src))} DEST=gs://b/d PATCH=none HOSTNAME=pod "
+        f"COMMIT={F} WITH_TEST_SUITE=0 SCHEDULE_CAPTURE=1\nwork\n"
+    )
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                          env={"PATH": os.environ["PATH"]})
+    assert done.returncode == (4 if upload_failure else main_rc), done.stdout + done.stderr
+    calls = [line.split() for line in (out / "calls").read_text().splitlines()]
+    publications = [call for call in calls if call[1] == "publish"]
+    names = ("S1-Conv.stderr", "capture.exit")
+    if main_rc == 0:
+        assert len(publications) == 1
+        assert publications[0][:5] == ["/scratch/publication.py", "publish", "gs://b/d", "build.json", F]
+        assert publications[0][-3:] == [*(f"schedule-probe/{name}={out}/schedule-probe/{name}" for name in names),
+                                        f"build.json={out}/build.json"]
+    else:
+        assert publications == []
+    puts = [call[2:] for call in calls if call[1] == "put" and "/schedule-probe/" in call[2]]
+    if main_rc != 0 or upload_failure:
+        assert puts == [[f"{out}/schedule-probe/{name}", f"gs://b/d/failed/pod/schedule-probe/{name}"] for name in names]
+    else:
+        assert puts == []

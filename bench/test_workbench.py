@@ -5,10 +5,11 @@ written out and run with ``python3`` on temporary trees, as the Job runs it; eac
 ``workbench.request_tarball`` (send's writer) makes, extracted with GNU tar as the Job extracts it. send's and wait's
 jj, gcloud and kubectl are fakes that answer in the shapes those tools print: jj 0.46's ``diff --name-only`` and
 ``--summary`` (measured on a scratch repository, 2026-12-06), gcloud 594's wording for an absent object and a failed
-precondition, and the builds-bet pod list of ``fixtures/nodes/pods-builds-bet.json``. workbench.sh's ``request`` and
-``loop`` run in bash with a local folder as the bucket (a stand-in for gcs.py with its command line and exit codes) and
-stand-ins for ``timeout``, ``sleep`` and ``date``: no test reaches gs:// or a cluster, makes a process group or sends a
-signal.
+precondition, and the builds-bet pod list of ``fixtures/nodes/pods-builds-bet.json``. A wait test that needs exact
+seconds gives wait a fake clock. A wait test that reads the log again gives wait a sleep that records each pause, or
+sets no pause: no test sleeps. workbench.sh's ``request`` and ``loop`` run in bash with a local folder as the bucket
+(a stand-in for gcs.py with its command line and exit codes) and stand-ins for ``timeout``, ``sleep`` and ``date``: no
+test reaches gs:// or a cluster, makes a process group or sends a signal.
 """
 
 from __future__ import annotations
@@ -670,12 +671,24 @@ class Stream:
 
 
 class Popen:
-    def __init__(self, stream: Stream):
-        self.stream, self.calls = stream, []
+    """``subprocess.Popen`` for ``follow``: one of its streams a call, in their order (a call past the last fails)."""
+
+    def __init__(self, *streams: Stream):
+        self.streams, self.calls = list(streams), []
 
     def __call__(self, argv, **kwargs):
         self.calls.append((argv, kwargs))
-        return self.stream
+        return self.streams.pop(0)
+
+
+class Clock:
+    """``time.monotonic`` for wait: its readings, one a call, in their order (a call past the last fails)."""
+
+    def __init__(self, *readings: float):
+        self.readings = list(readings)
+
+    def __call__(self) -> float:
+        return self.readings.pop(0)
 
 
 PODS = (BENCH / "fixtures" / "nodes" / "pods-builds-bet.json").read_bytes()
@@ -698,10 +711,10 @@ def exit_json(helper: Path, tmp_path: Path, n: int, rc: int, seconds: int) -> by
     return out.read_bytes()
 
 
-def wait_main(tmp_path, fakes: Fakes, popen: Popen, *extra):
+def wait_main(tmp_path, fakes: Fakes, popen: Popen, *extra, **injected):
     out = io.StringIO()
     code = wb.main(["wait", "--intent", INTENT, "--n", "12", *extra], run=fakes.run, popen=popen,
-                   environ={"TMPDIR": str(tmp_path)}, out=out)
+                   environ={"TMPDIR": str(tmp_path)}, out=out, **injected)
     return code, out.getvalue().splitlines()
 
 
@@ -823,6 +836,191 @@ def test_wait_never_writes_over_a_log(tmp_path):
     fakes = Fakes()
     code, lines = wait_main(tmp_path, fakes, Popen(Stream("", 0)), "--log-out", str(path))
     assert (code, lines, fakes.calls) == (1, [f"refused: --log-out {path} exists: a log is never written over a file"], [])
+
+
+# --- wait after a read that ends with exit 0 before the end line -----------------------------------------------------
+
+#: Request 12's log as a read gave it that ended with exit 0 after the command's output, before the end line (as
+#: kubectl did for request 23 of workbench 25932694c07f while its pod still ran).
+PARTIAL = LOG.split("workbench 12 exit 2 seconds 33\n")[0]
+LINE = "'workbench 12 exit <rc> seconds <s>'"
+DENIED = b"ERROR: (gcloud.storage.cat) HTTPError 403: denied\n"
+#: How wait's line starts when a read ended with exit 0 before request 12's end line and wait reads the log again.
+AGAIN = f"the log of pod {POD} ended with exit 0 before the line {LINE}"
+
+
+def logs_argv(tmp_path: Path, seconds: float | str) -> list:
+    """follow's command line for the fixture's pod, with wait's default kubeconfig and context."""
+    return ["timeout", "--foreground", str(seconds), "kubectl", "--kubeconfig", f"{tmp_path}/central-kubeconfig",
+            "--context", "gke_theorem-agent-infra_us-central1_theorem-us-central1", "-n", "builds-bet", "logs", "-f",
+            "--tail=-1", POD]
+
+
+def read_seconds(tmp_path: Path, popen: Popen) -> list:
+    """The seconds of each read of the log, in their order; each read must be follow's command line for the pod."""
+    assert [argv for argv, _ in popen.calls] == [logs_argv(tmp_path, argv[2]) for argv, _ in popen.calls]
+    return [float(argv[2]) for argv, _ in popen.calls]
+
+
+def test_wait_reads_the_log_again_when_kubectl_ends_with_0_before_the_line(tmp_path, helper, monkeypatch):
+    """No refusal and no local log at the read that ended with exit 0: the second read finds the end line, and wait
+    ends as for any completed request."""
+    # This test gives wait no sleep and sets no pause, so that it does not sleep: it runs against the module before
+    # the fix as well (8bb102f3), whose main takes no sleep and which has no pause (raising=False).
+    monkeypatch.setattr(wb, "PAUSE_SECONDS", 0, raising=False)
+    log = b"native capture done\n"
+    fakes = Fakes(kubectl=answer(out=PODS), **{f"cat {OUT}12/exit.json": answer(out=exit_json(helper, tmp_path, 12, 2, 33)),
+                                               f"cat {OUT}12/log.txt": answer(out=log)})
+    first, second = Stream(PARTIAL, 0), Stream(LOG, 141)
+    popen = Popen(first, second)
+    code, lines = wait_main(tmp_path, fakes, popen)
+    assert code == 2, lines
+    path = tmp_path / "bet2428-impl" / "wb-logs" / f"{INTENT}-12.log"
+    assert path.read_bytes() == log
+    assert lines[0].startswith(AGAIN) and lines[1:] == [
+        "native capture done",
+        f"workbench 12 exit 2 seconds 33 (tarball sha256 {'b' * 64}); log {path} ({len(log)} bytes)"]
+    # exit.json and log.txt are read once each, after the end line; no stop object is written.
+    assert [argv for argv, _ in fakes.calls][1:] == [["gcloud", "storage", "cat", f"{OUT}12/exit.json"],
+                                                    ["gcloud", "storage", "cat", f"{OUT}12/log.txt"]]
+    (argv1, _), (argv2, _) = popen.calls
+    assert argv1 == logs_argv(tmp_path, 10800)
+    # The second read has the seconds left of the one --timeout, no more.
+    assert argv2[:2] + argv2[3:] == argv1[:2] + argv1[3:] and 0 < float(argv2[2]) <= 10800
+    assert first.stdout.closed and second.stdout.closed and first.waited == second.waited == [wb.END_SECONDS]
+
+
+def test_wait_reads_on_after_six_reads_that_end_with_0_before_the_line(tmp_path, helper):
+    """Six reads end with exit 0 before the line and the seventh finds it, all within the one --timeout: wait ends as
+    for any completed request. Each read has all the seconds left, and a pause within them comes before it."""
+    log = b"native capture done\n"
+    fakes = Fakes(kubectl=answer(out=PODS), **{f"cat {OUT}12/exit.json": answer(out=exit_json(helper, tmp_path, 12, 2, 33)),
+                                               f"cat {OUT}12/log.txt": answer(out=log)})
+    popen = Popen(*(Stream(PARTIAL, 0) for _ in range(6)), Stream(LOG, 141))
+    # The clock: read k (from 1) ends at 1000 + 11k - 10 s, and the pause after it ends 10 s later.
+    ends = [1000.0 + 11 * k - 10 for k in range(1, 7)]
+    slept = []
+    code, lines = wait_main(tmp_path, fakes, popen, "--timeout", "600",
+                            clock=Clock(1000.0, *(t for end in ends for t in (end, end + 10))), sleep=slept.append)
+    assert code == 2, lines
+    path = tmp_path / "bet2428-impl" / "wb-logs" / f"{INTENT}-12.log"
+    assert path.read_bytes() == log
+    assert all(line.startswith(AGAIN) for line in lines[:6]) and lines[6:] == [
+        "native capture done",
+        f"workbench 12 exit 2 seconds 33 (tarball sha256 {'b' * 64}); log {path} ({len(log)} bytes)"]
+    assert [argv for argv, _ in fakes.calls][1:] == [["gcloud", "storage", "cat", f"{OUT}12/exit.json"],
+                                                    ["gcloud", "storage", "cat", f"{OUT}12/log.txt"]]
+    assert read_seconds(tmp_path, popen) == [600, 589, 578, 567, 556, 545, 534]
+    # A pause before each read made again: none at once (no tight loop of reads), each within the seconds left.
+    assert len(slept) == 6 and all(1 <= pause < 1600.0 - end for pause, end in zip(slept, ends))
+
+
+def test_wait_reads_in_the_last_fraction_of_a_second_of_its_timeout(tmp_path, helper):
+    """0.5 s of --timeout is left after a read that ends with exit 0 before the line: the timeout has not passed. The
+    pause takes part of that half second, and the read in the rest finds the line."""
+    log = b"ok\n"
+    fakes = Fakes(kubectl=answer(out=PODS), **{f"cat {OUT}12/exit.json": answer(out=exit_json(helper, tmp_path, 12, 2, 33)),
+                                               f"cat {OUT}12/log.txt": answer(out=log)})
+    popen = Popen(Stream(PARTIAL, 0), Stream(LOG, 141))
+    slept = []
+    code, lines = wait_main(tmp_path, fakes, popen, "--timeout", "600", clock=Clock(1000.0, 1599.5, 1599.75),
+                            sleep=slept.append)
+    assert code == 2, lines
+    path = tmp_path / "bet2428-impl" / "wb-logs" / f"{INTENT}-12.log"
+    assert path.read_bytes() == log
+    assert lines[0].startswith(AGAIN) and lines[1:] == [
+        "ok", f"workbench 12 exit 2 seconds 33 (tarball sha256 {'b' * 64}); log {path} ({len(log)} bytes)"]
+    assert read_seconds(tmp_path, popen) == [600, 0.25] and len(slept) == 1 and 0 < slept[0] < 0.5
+
+
+@pytest.mark.parametrize("readings", [(1600.0,), (1601.5,), (1599.5, 1600.0)],
+                         ids=["at-the-end", "after-the-end", "at-the-end-after-a-pause"])
+def test_wait_refuses_at_and_after_the_end_of_its_timeout_without_the_line(tmp_path, readings):
+    """The clock reads the end of --timeout or later after a read that ends with exit 0 before the line, or after the
+    pause that follows it: a refusal that names the timeout, and no read after it. exit.json is read once, no local
+    log is written, and the workbench Job runs on (no stop object)."""
+    fakes = Fakes(kubectl=answer(out=PODS), **{f"cat {OUT}12/exit.json": answer(1, err=cat_none(f"{OUT}12/exit.json"))})
+    popen = Popen(Stream(PARTIAL, 0))
+    slept = []
+    code, lines = wait_main(tmp_path, fakes, popen, "--timeout", "600", clock=Clock(1000.0, *readings),
+                            sleep=slept.append)
+    assert code == 1
+    assert lines[-2:] == [
+        f"refused: --timeout 600 s passed: the log of pod {POD} ended with exit 0 before the line {LINE}; its last "
+        "line: 'sync: wrote pcuic/theories/A.v'",
+        f"{OUT}12/exit.json: absent",
+    ]
+    assert read_seconds(tmp_path, popen) == [600]
+    # A pause only while seconds are left, and within them.
+    left = 1600.0 - readings[0]
+    assert len(slept) == (1 if left > 0 else 0) and all(0 < pause < left for pause in slept)
+    assert len(lines) == 2 + len(slept) and all(line.startswith(AGAIN) for line in lines[:-2])
+    assert [argv[:3] for argv, _ in fakes.calls] == [["kubectl", "--kubeconfig", f"{tmp_path}/central-kubeconfig"],
+                                                     ["gcloud", "storage", "cat"]]
+    assert not (tmp_path / "bet2428-impl").exists()
+
+
+@pytest.mark.parametrize("code, last", [(124, "workbench idle 2026-12-06T12:42:00Z"),
+                                        (1, "rpc error: code = Unknown desc = pod is gone")])
+def test_wait_names_the_exit_of_a_second_read_that_ends_otherwise(tmp_path, code, last):
+    fakes = Fakes(kubectl=answer(out=PODS), **{f"cat {OUT}12/exit.json": answer(1, err=cat_none(f"{OUT}12/exit.json"))})
+    popen = Popen(Stream(PARTIAL, 0), Stream(PARTIAL + last + "\n", code))
+    found, lines = wait_main(tmp_path, fakes, popen, "--timeout", "600", clock=Clock(1000.0, 1007.5, 1017.5),
+                             sleep=[].append)
+    assert found == 1 and lines[0].startswith(AGAIN)
+    assert lines[1:] == [
+        f"refused: the log of pod {POD} ended without the line {LINE} (timeout --foreground 582.5 kubectl logs ended "
+        f"with {code}; 124: the timeout passed); its last line: {last!r}",
+        f"{OUT}12/exit.json: absent",
+    ]
+    assert not (tmp_path / "bet2428-impl").exists()
+
+
+@pytest.mark.parametrize("case", ["exit-absent", "exit-empty", "exit-keys", "exit-other", "exit-unread", "log-absent",
+                                  "log-unread"])
+def test_wait_after_a_second_read_refuses_a_bad_completion(tmp_path, helper, case):
+    """The completion that a second read finds gets the checks of any completion, with the same refusals."""
+    exit_url, log_url = f"{OUT}12/exit.json", f"{OUT}12/log.txt"
+    raw = exit_json(helper, tmp_path, 12, 2, 33)
+    other = json.loads(raw)
+    other["exit"] = 0
+    answers, reason = {
+        "exit-absent": ({f"cat {exit_url}": answer(1, err=cat_none(exit_url))},
+                        f"{exit_url} is absent, though the pod printed 'workbench 12 exit 2' after its upload"),
+        "exit-empty": ({f"cat {exit_url}": answer(out=b"")},
+                       f"{exit_url} is not JSON: Expecting value: line 1 column 1 (char 0)"),
+        "exit-keys": ({f"cat {exit_url}": answer(out=b'{"n": 12, "exit": 2, "seconds": 33}\n')},
+                      f"{exit_url} is not an object of the keys ['cmd', 'exit', 'n', 'seconds', 'tarball_sha256']"),
+        "exit-other": ({f"cat {exit_url}": answer(out=json.dumps(other).encode())},
+                       f"{exit_url} gives n 12, exit 0, seconds 33, not the pod's line 'workbench 12 exit 2 seconds 33'"),
+        "exit-unread": ({f"cat {exit_url}": answer(1, err=DENIED)},
+                        f"gcloud storage cat {exit_url} exited 1: {DENIED.decode().strip()}"),
+        "log-absent": ({f"cat {exit_url}": answer(out=raw), f"cat {log_url}": answer(1, err=cat_none(log_url))},
+                       f"{OUT}12/log.txt is absent, though the pod printed its end line after its upload"),
+        "log-unread": ({f"cat {exit_url}": answer(out=raw), f"cat {log_url}": answer(1, err=DENIED)},
+                       f"gcloud storage cat {log_url} exited 1: {DENIED.decode().strip()}"),
+    }[case]
+    fakes = Fakes(kubectl=answer(out=PODS), **answers)
+    code, lines = wait_main(tmp_path, fakes, Popen(Stream(PARTIAL, 0), Stream(LOG, 141)), sleep=[].append)
+    assert (code, lines[1:]) == (1, [f"refused: {reason}"]) and lines[0].startswith(AGAIN)
+    assert not (tmp_path / "bet2428-impl").exists()
+
+
+def test_wait_after_a_second_read_never_writes_over_a_log_made_meanwhile(tmp_path, helper):
+    path = tmp_path / "kept.log"
+
+    class Making(Stream):
+        def wait(self, timeout=None):
+            path.write_text("kept\n")
+            return super().wait(timeout)
+
+    fakes = Fakes(kubectl=answer(out=PODS), **{f"cat {OUT}12/exit.json": answer(out=exit_json(helper, tmp_path, 12, 2, 33)),
+                                               f"cat {OUT}12/log.txt": answer(out=b"new\n")})
+    code, lines = wait_main(tmp_path, fakes, Popen(Making(PARTIAL, 0), Stream(LOG, 141)), "--log-out", str(path),
+                            sleep=[].append)
+    assert (code, lines[1:]) == (1, [f"refused: --log-out {path} exists: a log is never written over a file"])
+    assert lines[0].startswith(AGAIN)
+    assert path.read_text() == "kept\n"
 
 
 # --- stop ------------------------------------------------------------------------------------------------------------

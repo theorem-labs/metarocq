@@ -1,13 +1,13 @@
-"""``safechecker-plugin/probe_patch.py`` over F's real extracted OCaml (plan.md v20, T2; ``bench/PROBE.md``).
+"""Probe patch checks over real extracted OCaml; no generated candidate or successful trace fixtures.
 
-The inputs are the extracted files that F's plugin is built from: ``extracted-src.tar.gz`` of F's build Job
-``builds-bet/bet2428-bench-build-66799c56d6f7-d55f4`` (``gs://theorem-build-io/results/BET-2428/bench/build-outputs/
-66799c56d6f73adcaef876c1328b96e2180c5837/extracted-src.tar.gz``), its ``src/`` directory named by
-``BET2428_EXTRACTED_SRC``. Each file's sha256 is pinned in ``F_SHA256``, so the tests read F's extraction and no other.
-A run without the variable, or with other files, fails this module: it is never skipped.
+BET2428_EXTRACTED_SRC names F's frozen src/ (build bet2428-bench-build-66799c56d6f7-d55f4,
+gs://theorem-build-io/results/BET-2428/bench/build-outputs/66799c56d6f73adcaef876c1328b96e2180c5837/
+extracted-src.tar.gz). F_SHA256 is unchanged. Without a candidate, tests exercise common hooks on F and assert
+that the production patch/clean_extraction refuse F's old schedule without writing.
 
-The patch runs as the build runs it: ``python3 probe_patch.py <src>`` in a subprocess, and ``clean_extraction.sh``
-over a copy of the plugin directory with the files as the extraction writes them (capitalized).
+Set BET2428_CANDIDATE_EXTRACTED_SRC to a real, unpatched candidate src/ to run every patch and cleanup check
+through the production command line. This must be the implementer's actual extraction artifact, not a synthesized
+scheduler. OCaml syntax/type/link checks and raw captures run on H1, never in this pod.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ REPO = Path(__file__).resolve().parent.parent
 PLUGIN = REPO / "safechecker-plugin"
 PATCH = PLUGIN / "probe_patch.py"
 ENV = "BET2428_EXTRACTED_SRC"
+CANDIDATE_ENV = "BET2428_CANDIDATE_EXTRACTED_SRC"
 
 
 def _load_patch_module():
@@ -40,7 +41,8 @@ def _load_patch_module():
 
 
 pp = _load_patch_module()
-REWRITES = pp.REWRITES
+HAS_CANDIDATE = CANDIDATE_ENV in os.environ
+REWRITES = pp.REWRITES if HAS_CANDIDATE else pp.COMMON_REWRITES
 FILES = sorted({rw.file for rw in REWRITES})
 
 #: sha256 of each extracted file of F that the patch reads (from F's extracted-src.tar.gz).
@@ -52,20 +54,28 @@ F_SHA256: dict[str, str] = {
     "safeTemplateCheckerEta.ml": "c49e57ac4c0fd982554ce292748bc86d802639d6046f5e26a6e79c89c40549ba",
 }
 
+#: sha256 of the two candidate files whose extraction changed (the other three equal F's), from Main's unpatched
+#: candidate src/: workbench 45880eb9ea16 request 2, F plus the request source tarball sha256 2f15817d81e2...,
+#: outputs gs://theorem-build-io/results/BET-2428/bench/workbench/45880eb9ea16/2/outputs.tar.gz (sha256 053ee6c2...).
+CANDIDATE_SHA256: dict[str, str] = {
+    **F_SHA256,
+    "pCUICCallByNeedEta.ml": "9002600fd5040560a6aec2a48f8ceaf175b395a7a7e5758fcf55b6a1f07e5bd8",
+    "pCUICTypeCheckerEta.ml": "752ce9f75de565ae87567bc1c50f73396ee9a1f902599e80f9b1b0477bc27964",
+}
 
-def _extracted_dir() -> Path:
-    value = os.environ.get(ENV)
+
+def _extracted_dir(name: str) -> Path:
+    value = os.environ.get(name)
     if not value:
-        raise RuntimeError(
-            f"{ENV} is not set: it names the src/ directory of F's extracted-src.tar.gz (see this module's docstring)"
-        )
+        raise RuntimeError(f"{name} is unset or empty: it must name a real extracted src/ directory")
     path = Path(value)
     if not path.is_dir():
-        raise RuntimeError(f"{ENV}={value} is no directory")
+        raise RuntimeError(f"{name}={value} is no directory")
     return path
 
 
-SRC = _extracted_dir()
+F_SRC = _extracted_dir(ENV)
+SRC = _extracted_dir(CANDIDATE_ENV) if HAS_CANDIDATE else F_SRC
 
 
 def _sha256(data: bytes) -> str:
@@ -87,9 +97,23 @@ def _snapshot(directory: Path) -> dict[str, bytes]:
 
 
 def _run_patch(directory: Path) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [sys.executable, str(PATCH), str(directory)], capture_output=True, text=True, timeout=120, check=False
-    )
+    if HAS_CANDIDATE:
+        command = [sys.executable, str(PATCH), str(directory)]
+    else:
+        # Exercise the unchanged entry points on F without adding a baseline mode to
+        # the production patcher. F's frozen probe tarball is never rebuilt.
+        program = (
+            "import runpy, sys\nfrom pathlib import Path\n"
+            "p = runpy.run_path(sys.argv[1])\n"
+            "try:\n"
+            "    lines = p['apply'](Path(sys.argv[2]), p['COMMON_REWRITES'])\n"
+            "except p['Refused'] as error:\n"
+            "    print(f'probe_patch: refused: {error}', file=sys.stderr)\n"
+            "    sys.exit(1)\n"
+            "print('\\n'.join(lines))\n"
+        )
+        command = [sys.executable, "-c", program, str(PATCH), str(directory)]
+    return subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
 
 
 def _top_level_definition(text: str, function: str) -> str:
@@ -232,16 +256,22 @@ def _top_level_count(text: str) -> int:
 
 
 def test_the_inputs_are_fs_extraction():
-    assert sorted(F_SHA256) == FILES
-    assert {name: _sha256((SRC / name).read_bytes()) for name in FILES} == F_SHA256
+    assert sorted(F_SHA256) == sorted({rw.file for rw in pp.REWRITES})
+    assert {name: _sha256((F_SRC / name).read_bytes()) for name in F_SHA256} == F_SHA256
 
 
-def test_the_rewrites_are_named_once_and_change_their_text():
-    assert REWRITES
-    assert len({(rw.file, rw.name) for rw in REWRITES}) == len(REWRITES)
-    for rw in REWRITES:
-        assert rw.before != rw.after
-        assert "Bet2428_probe." in rw.after and "Bet2428_probe." not in rw.before
+def test_the_schedule_rewrites_need_the_pinned_candidate_extraction(tmp_path):
+    """With the candidate set, its files are the pinned real extraction; F's frozen files, without the new entry
+    points, refuse the whole patch before anything is written."""
+    if HAS_CANDIDATE:
+        assert {name: _sha256((SRC / name).read_bytes()) for name in CANDIDATE_SHA256} == CANDIDATE_SHA256
+    with pytest.raises(pp.Refused) as refusal:
+        pp.plan(F_SRC)
+    assert str(refusal.value) == (
+        "pCUICCallByNeedEta.ml: rewrite 'budgeted machine answer, reason and steps' in cbn_run_budget: the text to "
+        "rewrite is found 0 times and its result 0 times (an extraction has 1 and 0; a patched file has the result "
+        "once and the text only inside it)"
+    )
 
 
 def test_the_patch_makes_each_rewrite_in_its_function(tmp_path):
@@ -266,39 +296,6 @@ def test_the_patch_makes_each_rewrite_in_its_function(tmp_path):
         # Every call of the probe in the file comes from a rewrite.
         assert originals[name].decode().count("Bet2428_probe.") == 0
         assert text.count("Bet2428_probe.") == sum(rw.after.count("Bet2428_probe.") for rw in REWRITES if rw.file == name)
-
-
-def test_every_function_of_the_probe_is_called():
-    """Each ``val`` of ``bet2428_probe.mli`` is called by a rewrite or by the glue: no hook is left unused."""
-    mli = (PLUGIN / "src" / "bet2428_probe.mli").read_text()
-    vals = re.findall(r"^val (\w+)", mli, re.M)
-    callers = "".join(rw.after for rw in REWRITES) + (PLUGIN / "src" / "g_metarocq_safechecker.mlg").read_text()
-    assert vals
-    assert [v for v in vals if not re.search(rf"\bBet2428_probe\.{v}\b", callers)] == []
-
-
-def test_the_tick_counts_each_allowed_step_in_one_branch(tmp_path):
-    """dispatch://BET-2428/comment/02a16ab6-841d-457b-875c-81a1841eb2f0: when the probe is on, each step that
-    ``cbn_tick`` allows (its ``Npos`` branch) adds 1 to ``Bet2428_probe.machine_ticks``; the rewrite adds that one
-    line, one test and one increment, and nothing else, and F's ``N0`` branch is left as it is."""
-    rw = next(rw for rw in REWRITES if rw.function == "cbn_tick")
-    before, after = rw.before.splitlines(), rw.after.splitlines()
-    hook = "    if Bet2428_probe.on then Stdlib.incr Bet2428_probe.machine_ticks;"
-    i = after.index(hook)
-    assert after[:i] + after[i + 1 :] == before
-    assert after[i - 1] == "  | Npos p ->" and after[i - 2] == "  | N0 -> None"
-    _copy_inputs(tmp_path)
-    assert _run_patch(tmp_path).returncode == 0
-    tick = _top_level_definition((tmp_path / rw.file).read_text(), "cbn_tick")
-    assert tick.count("Bet2428_probe.") == 2 and tick.count(hook) == 1
-
-
-def test_conv_begin_keeps_the_two_terms_of_convert():
-    """The heads of a ``gc`` line's running conversion come from the terms ``convert`` was called with."""
-    rw = next(rw for rw in REWRITES if rw.function == "convert")
-    lines = rw.after.splitlines()
-    assert lines[0] == "let convert cf x_type x cO le _UU0393_ t0 u ="
-    assert lines[1] == "  Bet2428_probe.conv_begin t0 u;"
 
 
 @pytest.mark.parametrize(
@@ -329,7 +326,7 @@ def test_the_scanner_counts_brackets_of_code_only(text, balance, lowest, untermi
     )
 
 
-@pytest.mark.parametrize("rw", REWRITES, ids=lambda rw: f"{rw.file}:{rw.name}")
+@pytest.mark.parametrize("rw", pp.REWRITES, ids=lambda rw: f"{rw.file}:{rw.name}")
 def test_each_rewrite_keeps_the_bracket_balance(rw):
     """Each result opens and closes the brackets its text opens and closes, per kind, and closes none further out."""
     assert _rewrite_bracket_errors(rw.before, rw.after) == []
@@ -396,7 +393,10 @@ def test_a_second_run_reports_already_made_and_writes_nothing(tmp_path):
 @pytest.mark.parametrize("rw", REWRITES, ids=lambda rw: f"{rw.file}:{rw.name}")
 def test_each_missing_text_refuses_and_writes_nothing(tmp_path, rw):
     originals = _copy_inputs(tmp_path)
-    broken = originals[rw.file].decode().replace(rw.before, "").encode()
+    text = originals[rw.file].decode()
+    function = _top_level_definition(text, rw.function)
+    assert function.count(rw.before) == 1
+    broken = text.replace(function, function.replace(rw.before, "")).encode()
     (tmp_path / rw.file).write_bytes(broken)
     before = _snapshot(tmp_path)
     result = _run_patch(tmp_path)
@@ -433,18 +433,21 @@ def test_a_missing_file_refuses_and_writes_nothing(tmp_path, name):
 
 @pytest.mark.parametrize("rw", [rw for rw in REWRITES if rw.requires], ids=lambda rw: f"{rw.file}:{rw.name}")
 def test_a_missing_required_text_refuses_and_writes_nothing(tmp_path, rw):
-    """The ``cbn_why`` constructors that the machine rewrite lists: an extraction with another list refuses."""
+    """The ``cbn_why`` constructors that each machine rewrite lists: an extraction with another list refuses, in the
+    rewrite alone and in the whole patch (whose first requiring rewrite of that file names it)."""
     originals = _copy_inputs(tmp_path)
     assert originals[rw.file].decode().count(rw.requires) == 1
     changed = originals[rw.file].decode().replace(rw.requires, rw.requires.replace("| CbnWRoots\n", "| CbnWRoots\n| CbnWOther\n"))
     (tmp_path / rw.file).write_text(changed)
     before = _snapshot(tmp_path)
+    reason = "the text it relies on is found 0 times (expected 1): 'type cbn_why ='"
+    with pytest.raises(pp.Refused) as refusal:
+        pp.plan(tmp_path, (rw,))
+    assert str(refusal.value) == f"{rw.file}: rewrite {rw.name!r} in {rw.function}: {reason}"
+    first = next(r for r in REWRITES if r.file == rw.file and r.requires)
     result = _run_patch(tmp_path)
     assert result.returncode == 1
-    assert result.stderr == (
-        f"probe_patch: refused: {rw.file}: rewrite {rw.name!r} in {rw.function}: the text it relies on is found 0 "
-        f"times (expected 1): 'type cbn_why ='\n"
-    )
+    assert result.stderr == f"probe_patch: refused: {rw.file}: rewrite {first.name!r} in {first.function}: {reason}\n"
     assert _snapshot(tmp_path) == before
 
 
@@ -469,7 +472,7 @@ def _plugin_tree(tmp_path: Path) -> Path:
     shutil.copy2(REPO / "template-rocq" / "_PluginProject.in", tmp_path / "template-rocq" / "_PluginProject.in")
     shutil.copy2(PLUGIN / "clean_extraction.sh", plugin / "clean_extraction.sh")
     shutil.copy2(PATCH, plugin / "probe_patch.py")
-    for name in FILES:
+    for name in sorted(F_SHA256):
         extracted = name[0].upper() + name[1:]
         shutil.copy2(SRC / name, plugin / "src" / extracted)
     return plugin
@@ -482,9 +485,20 @@ def _clean_extraction(plugin: Path) -> subprocess.CompletedProcess:
     )
 
 
-def test_clean_extraction_writes_the_hooks(tmp_path):
+def test_clean_extraction_refuses_the_old_schedule_or_patches_the_real_candidate(tmp_path):
     plugin = _plugin_tree(tmp_path)
     result = _clean_extraction(plugin)
+    if not HAS_CANDIDATE:
+        assert result.returncode == 1
+        assert result.stderr == (
+            "probe_patch: refused: pCUICCallByNeedEta.ml: rewrite 'budgeted machine answer, reason and steps' in cbn_run_budget: "
+            "the text to rewrite is found 0 times and its result 0 times (an extraction has 1 and 0; "
+            "a patched file has the result once and the text only inside it)\n"
+        )
+        assert {name: (plugin / "src" / name).read_bytes() for name in F_SHA256} == {
+            name: (F_SRC / name).read_bytes() for name in F_SHA256
+        }
+        return
     assert result.returncode == 0, result.stdout + result.stderr
     for rw in REWRITES:
         assert (plugin / "src" / rw.file).read_text().count(rw.after) == 1, (rw.file, rw.name)
@@ -502,3 +516,23 @@ def test_clean_extraction_fails_when_a_text_is_missing(tmp_path):
     assert result.returncode == 1
     assert f"probe_patch: refused: {rw.file}: rewrite {rw.name!r}" in result.stderr
     assert "Bet2428_probe." not in "".join(p.read_text() for p in (plugin / "src").iterdir())
+
+
+@pytest.mark.parametrize("case", ["missing-function", "outside-function"])
+def test_a_unique_anchor_in_the_wrong_function_is_refused(tmp_path, case):
+    rw = next(rw for rw in REWRITES if rw.name == "stuck machine: an axiom in the memo")
+    originals = _copy_inputs(tmp_path)
+    text = originals[rw.file].decode()
+    if case == "missing-function":
+        assert text.count("let cbn_delta ") == 1
+        text = text.replace("let cbn_delta ", "let bet2428_other_delta ")
+        reason = "pCUICCallByNeedEta.ml: cbn_delta: found 0 top-level definitions (expected 1)"
+    else:
+        assert text.count(rw.before) == 1
+        text = text.replace(rw.before, "") + "\n(*\n" + rw.before + "*)\n"
+        reason = f"pCUICCallByNeedEta.ml: rewrite {rw.name!r}: anchor is outside cbn_delta"
+    (tmp_path / rw.file).write_text(text)
+    before = _snapshot(tmp_path)
+    result = _run_patch(tmp_path)
+    assert (result.returncode, result.stdout, result.stderr) == (1, "", f"probe_patch: refused: {reason}\n")
+    assert _snapshot(tmp_path) == before

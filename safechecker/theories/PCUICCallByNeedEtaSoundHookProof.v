@@ -24,6 +24,10 @@ From MetaRocq.PCUIC Require Import PCUICWellScopedCumulativity PCUICWellScopedCu
   statement of [PCUICCallByNeedSoundEta.CbnConvSoundE] (its instance [cbn_conv_soundE_proved] is
   there).
 
+  The budgeted entry has the same soundness statement at every budget:
+  [cbn_conv_budget_sound] and [convert_cbn_budget_sound]. Its proof uses the same root
+  codes and readings, transporting the start invariant with [cbn_minv_set_steps].
+
   The proof follows [cbn_run]'s first call. [cbn_run_eq] exposes it: [cbn_conv_term] at fuel
   [cbn_depth] and level [#|Γ|] on the two root codes [cbn_run_c1], [cbn_run_c2], in the start state
   [cbn_run_s2], with no roots. [cbn_run_gok_frame] gives the start state's [cbn_gok] (at
@@ -78,6 +82,30 @@ Section HookProof.
     = match cbn_run X_type X Γ #|Γ| le t u with CbnYes => true | _ => false end.
   Proof. reflexivity. Qed.
 
+  (** As for [cbn_conv_unfold], expose each entry by a reflexive equation before rewriting. *)
+  Lemma cbn_conv_budget_unfold (steps : N) (le : conv_pb) (Γ : context) (t u : term) :
+    cbn_conv_budget X_type X steps le Γ t u
+    = match cbn_run_budget X_type X Γ #|Γ| steps le t u with CbnYes => true | _ => false end.
+  Proof. reflexivity. Qed.
+
+  Lemma cbn_run_budget_eq (Γ : context) (nctx : nat) (steps : N) (le : conv_pb) (t u : term) :
+    cbn_run_budget X_type X Γ nctx steps le t u
+    = match cbn_conv_term X_type X Γ nctx cbn_depth nctx le
+              cbn_env_empty (cbn_run_c1 X_type X t) cbn_env_empty (cbn_run_c2 X_type X t u) []
+              (cbn_set_steps steps (cbn_run_s2 X_type X t u)) with
+      | CbnCOk (true, _, _) => CbnYes
+      | CbnCOk (false, _, _) => CbnNoRule
+      | CbnCFail w => CbnFail w
+      end.
+  Proof.
+    unfold cbn_run_budget, cbn_run_c1, cbn_run_c2, cbn_run_s1, cbn_run_s2.
+    rewrite (surjective_pairing (cbn_new_entry X_type X t [] cbn_init)).
+    cbv beta iota zeta.
+    rewrite (surjective_pairing (cbn_new_entry X_type X u []
+      (snd (cbn_new_entry X_type X t [] cbn_init)))).
+    cbv beta iota zeta. reflexivity.
+  Qed.
+
   (** [cbn_lift_conv] at [L = Q = #|Γ|], read at [Δ = []], for two terms scoped in [Γ]. *)
   Lemma cbn_lift_conv_hook (Σ : global_env_ext) (Γ : context) (le : conv_pb) (t u : term) :
     is_closed_context Γ -> closedn #|Γ| t -> closedn #|Γ| u ->
@@ -129,6 +157,50 @@ Section HookProof.
     intros Hcbn Σ wfΣ.
     destruct (abstract_env_ext_sq_wf X_type X Σ wfΣ) as [cbn_hwf].
     exact (cbn_conv_sound Σ Γ le t u cbn_hwf wfΣ (ht Σ wfΣ) (hu Σ wfΣ) (eq_sym Hcbn)).
+  Qed.
+
+  (** Budget exhaustion never enters this theorem: only the positive answer is soundness evidence. *)
+  Lemma cbn_conv_budget_sound (steps : N) (Σ : global_env_ext) (Γ : context)
+      (le : conv_pb) (t u : term) :
+    wfE Σ -> abstract_env_ext_rel X Σ -> welltypedE Σ Γ t -> welltypedE Σ Γ u ->
+    cbn_conv_budget X_type X steps le Γ t u = true -> ∥ Σ ;;; Γ ⊢E t ≤[le] u ∥.
+  Proof.
+    intros wfΣ hΣ hwt hwu hc.
+    pose proof hwt as [A htA]. pose proof hwu as [B huB].
+    destruct (cbn_run_gok_frame X_type X Σ Γ t u wfΣ hwt hwu)
+      as (_ & _ & hcio & hhyg & hok & hs1 & hc1 & hs2 & hc2).
+    assert (hΓ : is_closed_context Γ)
+      by exact (wf_local_closed_contextE (wfΣ := wfΣ) (typingE_wf_local htA)).
+    rewrite cbn_conv_budget_unfold, cbn_run_budget_eq in hc.
+    destruct (cbn_conv_term X_type X Γ #|Γ| cbn_depth #|Γ| le cbn_env_empty (cbn_run_c1 X_type X t)
+                cbn_env_empty (cbn_run_c2 X_type X t u) []
+                (cbn_set_steps steps (cbn_run_s2 X_type X t u)))
+      as [[[b rs'] s']|w] eqn:Ec; [|discriminate hc].
+    destruct b; [|discriminate hc].
+    destruct (cbn_spec_all_holds X_type X Γ #|Γ| Σ wfΣ hΣ eq_refl hΓ hhyg hcio
+                (cbn_rb_sound_holds X_type X Γ #|Γ| Σ wfΣ hΓ hhyg) cbn_depth)
+      as (_ & _ & _ & hT & _).
+    destruct (hT #|Γ| #|Γ| xH (cbn_run_ghost X_type X t u) le cbn_env_empty (cbn_run_c1 X_type X t)
+                cbn_env_empty (cbn_run_c2 X_type X t u) t u []
+                (cbn_set_steps steps (cbn_run_s2 X_type X t u)) true rs' s'
+                (cbn_minv_set_steps X_type X Γ #|Γ| Σ steps #|Γ| #|Γ| xH
+                  (cbn_run_ghost X_type X t u) (cbn_run_s2 X_type X t u)
+                  (cbn_r_minv_start X_type X Σ Γ #|Γ| t u eq_refl hok))
+                (Forall_nil _) hs1 hc1 hs2 hc2 Ec) as [_ hq].
+    exact (cbn_lift_conv_hook Σ Γ le t u hΓ (subject_closedE (wfΣ := wfΣ) htA)
+             (subject_closedE (wfΣ := wfΣ) huB) (hq eq_refl)).
+  Qed.
+
+  Lemma convert_cbn_budget_sound (steps : N) (le : conv_pb) (Γ : context) (t u : term)
+      (ht : forall Σ, abstract_env_ext_rel X Σ -> welltypedE Σ Γ t)
+      (hu : forall Σ, abstract_env_ext_rel X Σ -> welltypedE Σ Γ u) :
+    true = cbn_conv_budget X_type X steps le Γ t u ->
+    forall Σ, abstract_env_ext_rel X Σ -> ∥ Σ ;;; Γ ⊢E t ≤[le] u ∥.
+  Proof.
+    intros Hcbn Σ wfΣ.
+    destruct (abstract_env_ext_sq_wf X_type X Σ wfΣ) as [cbn_hwf].
+    exact (cbn_conv_budget_sound steps Σ Γ le t u cbn_hwf wfΣ
+      (ht Σ wfΣ) (hu Σ wfΣ) (eq_sym Hcbn)).
   Qed.
 
 End HookProof.

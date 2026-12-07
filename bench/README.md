@@ -181,6 +181,31 @@ for `TIMED=1`, else the build stops at exit 35), and the install loop keeps the 
 build's `build.json` names checker `F` (BET-1402's `build_record.py` takes only its checkers), and its `commit` is the
 commit built.
 
+**Probe-only schedule captures** (plan.md v25, G1; `PROBE.md`): add `--schedule-capture` to a build render.
+It refuses guard, workbench, report-TERM-test and planted modes. The renderer adds `SCHEDULE_CAPTURE=1` only for
+this mode and uses a separate destination, `<commit>[-test-suite]-schedule-capture/`; ordinary builds and the
+frozen format-2 F tarball are unchanged. After plugin install, build.sh runs
+`BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture`, with those variables on this command
+only. Missing target, harness link failure or a failed capture gives deterministic exit 38.
+
+The harness calls actual extracted `convert` on schedule_rows' synthetic inputs, for S1–S7 and Conv/Cumul, and
+checks the saved ordinary/nested-fuel diagnostic and full-machine rescue. It uses real phase/declaration hooks,
+compares verdict output with the probe off, and also captures a tiny synthetic SafeCheck. Raw output, exits,
+commands and hashes are included as `schedule-probe/` files in the selected immutable build attempt. They upload
+before that attempt's `build.json` and the final `complete.json` reference. A capture or publication failure retains
+partial raw files under `<output>/failed/<pod>/schedule-probe/`, without publishing a success marker. Shared
+`host_ops` build-path resolution recognizes both capture suffixes and checks their encoded commit, including
+legacy direct layouts. No compiler runs in the issue pod. The implementer runs H1 capture and preserves its raw
+files and provenance privately before any format-3 parser/valid-fixture work; no successful traces are fabricated.
+
+The S-row processes end before the writer's first 30-s `gc` line, so their captures hold no `gc` line. A separate
+target, `BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-gc GC_CAPTURE_DIR=<dir>`, run by
+an explicit command in the H1 Job (build.sh does not run it), captures actual writer `gc` lines inside an open
+short-machine, oracle and full-machine attempt. Its modes `gc-short`, `gc-oracle` and `gc-full` reuse S3's and S4's
+typed inputs, add only idle waits and runtime GC calls, and are labelled GC-only: no benchmark figure comes from
+them. Each runs to its end (exit 0) and under a cap inside its target attempt (exit 124); `PROBE.md`, "GC capture",
+gives the modes, the expected lines and the caps.
+
 **k3's build** (Verification document v4, k3; plan.md v25, T6; the architect's target set,
 dispatch://BET-2428/comment/38c670de-5bfb-492d-ac43-d1fc05db8500), build.sh's `k3_build`, after `configure.sh local`,
 in a subshell whose `OCAMLPATH` is this tree's `template-rocq/`, `safechecker-plugin/src` and `erasure-plugin/src`,
@@ -378,8 +403,13 @@ context `gke_theorem-agent-infra_us-central1_theorem-us-central1`), reads its lo
 the pipe (no signal: kubectl ends at its next write, the workbench prints a line at least once a minute and a poll),
 reads `<n>/exit.json` (which must agree with the line) and `<n>/log.txt` with `gcloud storage cat`, writes the log to
 `$TMPDIR/bet2428-impl/wb-logs/<id>-<n>.log` (never over a file), prints its last 150 lines, and exits with the
-request's exit code. Not one pod of the intent, or a log that ends without the line, is a refusal (exit 1) that still
-prints `exit.json` as read once. `stop` writes `stop` create-only.
+request's exit code. A read that ends with exit 0 before the line is no refusal: kubectl ended so while the pod still
+ran for request 23 of workbench 25932694c07f. `wait` prints a line, pauses `PAUSE_SECONDS` (10 s) or half the time
+left of `--timeout` if that is less, and reads the log again from its first line for all the time left (one timeout
+for all the reads; less than a second left is still a read). It reads again so until it finds the line or `--timeout`
+ends. Not one pod of the intent, a read that ends with another exit (124: the timeout passed), or the end of
+`--timeout` (at or after it) without the line, is a refusal (exit 1) that still prints `exit.json` as read once; it
+does not stop the workbench. `stop` writes `stop` create-only.
 
 Tests (the staged module run with `python3` on temporary trees; the requests made by send's
 writer and extracted by tar; workbench.sh's `request` and `loop` run in bash over a local folder as the bucket; fakes of
@@ -604,11 +634,12 @@ data from one tarball, `gs://theorem-build-io/results/BET-2428/bench/private-fix
 and object name `private_fixtures.lock` pins. It holds `f_rows.json` (F's 60 rows, `make_f_rows.py`), `f-runs/` (F's
 60 run directories), `f-jobs/` (their 60 Job records, the image repository replaced), `forged/` (F's reads of the 111
 forged cases on H1: `submit.py read`'s lines and each run's `record.json` and `pod.log`, which `x4_record.check_forged`
-reads), `probe/first-run/` (T2's first probe run, cut; `test_probe_read.py`) and `SOURCES.md` (the commands and sha256
-of each copy). Objects, requires and declarations in the tests are read from it, or from `objects.json` in
-`BET2428_GT_E68F`, never written as literals; `test_private_fixtures.py::test_no_task_data_in_repo` fails on any file
-that `jj file list` lists under `bench/` and that holds an r188 object's name, the answer's library or the checked
-roots' leading word, each read from `objects.json`.
+reads), `probe/first-run/` (T2's first probe run, cut; `test_probe_read.py`), `probe/schedule-v3/` (the real typed
+native S-row and GC captures, their commands and provenance) and `SOURCES.md` (the commands and sha256 of
+each copy). Objects, requires and declarations in the tests are read from it, or from `objects.json` in
+`BET2428_GT_E68F`, never written as literals. `test_private_fixtures.py::test_no_task_data_in_repo` rejects actual
+object names, answer libraries and qualified checked roots in tracked bench files. It does not reject generic
+fragments that also occur in the public checker API, such as the prefix of its `Checked_c` constructor.
 
 ```sh
 python3 bench/private_fixtures.py fetch      # BET2428_GT_E68F set: gcloud storage cp of the pinned object, sha256

@@ -34,32 +34,34 @@ val decl_step : step -> unit
    prints [decl-end], naming the current step when [ok] is false. *)
 val decl_end : bool -> unit
 
-(* A conversion of [PCUICTypeCheckerEta.convert]: [conv_begin t u] when it is called on [t] and
-   [u] (the syntactic test runs; on, it keeps [t] and [u] until the conversion ends, for the
-   heads of the [gc] line), [conv_to_machine] when the syntactic test said no and the machine
-   runs, [conv_to_oracle] when the machine said "don't know" and the oracle runs.  It ends with
-   one of: [conv_ok] (the current stage decided "convertible"), [conv_refused_fuel t u] (the
-   oracle refused for lack of fuel; [t] and [u] were compared), [conv_refused t u t' u'] (the
-   oracle refused, [t'] and [u'] being the weak-head normal forms of the message). *)
+(* The actual [convert] path opens syntactic, short-machine, oracle, and (on any oracle
+   error) full-machine attempts. Transitions close the preceding attempt; final hooks close
+   the deciding attempt. [oracle_end result fuel] saves accepted ([None]), error, or fuel
+   with the original site that [fuel] (the extracted [conv_error_fuel]) reads from the error.
+   [conv_abort] releases retained inputs when the checker raises; the caller re-raises with
+   the original backtrace. These hooks never choose the checker's branch. *)
 val conv_begin : PCUICAst.term -> PCUICAst.term -> unit
-val conv_to_machine : unit -> unit
+val conv_to_machine : BinNums.coq_N -> unit
 val conv_to_oracle : unit -> unit
+val conv_to_full_machine : BinNums.coq_N -> unit
+val oracle_end : 'e option -> ('e -> Bytestring.String.t option) -> unit
+val conv_abort : unit -> unit
 val conv_ok : unit -> unit
 val conv_refused_fuel : PCUICAst.term -> PCUICAst.term -> unit
 val conv_refused :
   PCUICAst.term -> PCUICAst.term -> PCUICAst.term -> PCUICAst.term -> unit
 
-(* The answer of one [PCUICCallByNeedEta.cbn_run].  [machine_ok yes budget left]: the machine
-   answered [CbnCOk (yes, _, s)], [budget] being [cbn_steps] and [left] [s.cbn_st_steps].
-   [machine_fail why steps]: it answered [CbnCFail w], [why] being the name of [w]'s
-   constructor and [steps] the steps used when they are known ([Some cbn_steps] for
-   [CbnWSteps], [None] otherwise). *)
+(* Each actual [cbn_run] or [cbn_run_budget] passes, after building both roots, the steps of
+   the state it gives [cbn_conv_term]: its actual N-valued starting budget. [machine_ok yes
+   budget left] records [budget - left]. A [CbnWSteps] failure supplies [Some budget]; other
+   failures supply [None], as they carry no state. *)
+val machine_begin : BinNums.coq_N -> unit
 val machine_ok : bool -> BinNums.coq_N -> BinNums.coq_N -> unit
 val machine_fail : string -> BinNums.coq_N option -> unit
 
 (* The machine steps of the running conversion so far.  The hook in
    [PCUICCallByNeedEta.cbn_tick] adds 1 for each step it allows, only when [on]: one test and
-   one increment, no allocation.  [conv_begin] sets it to 0. *)
+   one increment, no allocation. [machine_begin] resets it for each pass. *)
 val machine_ticks : int ref
 
 (* [machine_stuck kn]: [cbn_delta] answered that [kn] has no body. *)

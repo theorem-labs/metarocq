@@ -20,12 +20,14 @@ A refusal writes nothing, prints ``probe_patch: refused: <reason>`` and exits 1,
 build never runs without a hook. Exit 0 prints one line per rewrite, ``made`` or ``already made``. Each file is
 replaced through a temporary file in the same directory.
 
-The texts are F's extraction (commit 66799c56d6f7). Tested by ``bench/test_probe_patch.py`` over F's real files.
+Common anchors come from F's extraction (66799c56d6f7). The schedule anchors require the real candidate
+extraction; ``bench/test_probe_patch.py`` uses BET2428_CANDIDATE_EXTRACTED_SRC when that artifact is available.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 from typing import NamedTuple
@@ -117,130 +119,134 @@ _DECLS = Rewrite(
 """,
 )
 
+# Keep the extracted decision tree intact. Hook its entry, solver calls and result, rather
+# than copying the scheduler into the patch. Missing new entry points refuse the whole plan.
 _CONVERT = Rewrite(
     file="pCUICTypeCheckerEta.ml",
     function="convert",
-    name="conversion stages and outcome",
-    before="""\
-let convert cf x_type x cO le _UU0393_ t0 u =
-  if inspect
-       (eqb_term_upto_univ_napp
-         (abstract_env_compare_universe cf
-           (abstract_env_impl_abstract_env_struct cf x_type) x)
-         (abstract_env_compare_sort cf
-           (abstract_env_impl_abstract_env_struct cf x_type) x)
-         (abstract_env_compare_global_instance cf x_type x) le O t0 u)
-  then Checked_c __
-  else if inspect (cbn_conv cf x_type x le _UU0393_ t0 u)
-       then Checked_c __
-       else (match inspect (oracle_conv cf cO x_type x _UU0393_ le t0 u) with
-             | Some c ->
-               (match conv_error_fuel c with
-                | Some s -> Refused_c (NotEnoughFuel s)
-                | None ->
-                  let t' =
-                    match hnf cf x_type x _UU0393_ t0 with
-                    | Some t' -> t'
-                    | None -> t0
-                  in
-                  let u' =
-                    match hnf cf x_type x _UU0393_ u with
-                    | Some u' -> u'
-                    | None -> u
-                  in
-                  Refused_c (NotCumulSmaller (false, x, _UU0393_, t0, u, t',
-                  u', c)))
-             | None -> Checked_c __)
-""",
+    name="conversion entry",
+    before="let convert cf x_type x cO le _UU0393_ t0 u =\n",
     after="""\
 let convert cf x_type x cO le _UU0393_ t0 u =
   Bet2428_probe.conv_begin t0 u;
-  if inspect
-       (eqb_term_upto_univ_napp
-         (abstract_env_compare_universe cf
-           (abstract_env_impl_abstract_env_struct cf x_type) x)
-         (abstract_env_compare_sort cf
-           (abstract_env_impl_abstract_env_struct cf x_type) x)
-         (abstract_env_compare_global_instance cf x_type x) le O t0 u)
-  then (Bet2428_probe.conv_ok (); Checked_c __)
-  else if (Bet2428_probe.conv_to_machine ();
-           inspect (cbn_conv cf x_type x le _UU0393_ t0 u))
-       then (Bet2428_probe.conv_ok (); Checked_c __)
-       else (match (Bet2428_probe.conv_to_oracle ();
-                    inspect (oracle_conv cf cO x_type x _UU0393_ le t0 u)) with
-             | Some c ->
-               (match conv_error_fuel c with
-                | Some s ->
-                  Bet2428_probe.conv_refused_fuel t0 u;
-                  Refused_c (NotEnoughFuel s)
-                | None ->
-                  let t' =
-                    match hnf cf x_type x _UU0393_ t0 with
-                    | Some t' -> t'
-                    | None -> t0
-                  in
-                  let u' =
-                    match hnf cf x_type x _UU0393_ u with
-                    | Some u' -> u'
-                    | None -> u
-                  in
-                  Bet2428_probe.conv_refused t0 u t' u';
-                  Refused_c (NotCumulSmaller (false, x, _UU0393_, t0, u, t',
-                  u', c)))
-             | None -> Bet2428_probe.conv_ok (); Checked_c __)
+  match begin
 """,
 )
 
-# The CbnCFail arm lists every constructor of [cbn_why] by its name. [requires] pins the type to these ten, so an
-# extraction with another constructor refuses here instead of building a match that can fail at run time.
-_MACHINE = Rewrite(
-    file="pCUICCallByNeedEta.ml",
-    function="cbn_run",
-    name="machine answer, reason and steps",
-    before="""\
+_CONVERT_SHORT = Rewrite(
+    file="pCUICTypeCheckerEta.ml",
+    function="convert",
+    name="short-machine attempt",
+    before="cbn_conv_budget cf x_type x cbn_short_steps le _UU0393_ t0 u",
+    after="""\
+(Bet2428_probe.conv_to_machine cbn_short_steps;
+          cbn_conv_budget cf x_type x cbn_short_steps le _UU0393_ t0 u)""",
+)
+
+_CONVERT_ORACLE = Rewrite(
+    file="pCUICTypeCheckerEta.ml",
+    function="convert",
+    name="oracle attempt and original fuel site",
+    before="oracle_conv cf cO x_type x _UU0393_ le t0 u",
+    after="""\
+(Bet2428_probe.conv_to_oracle ();
+          let bet2428_oracle = oracle_conv cf cO x_type x _UU0393_ le t0 u in
+          Bet2428_probe.oracle_end bet2428_oracle conv_error_fuel;
+          bet2428_oracle)""",
+)
+
+_CONVERT_FULL = Rewrite(
+    file="pCUICTypeCheckerEta.ml",
+    function="convert",
+    name="full-machine attempt",
+    before="cbn_conv cf x_type x le _UU0393_ t0 u",
+    after="""\
+(Bet2428_probe.conv_to_full_machine cbn_init.cbn_st_steps;
+             cbn_conv cf x_type x le _UU0393_ t0 u)""",
+)
+
+# The last line of [convert]: its outer match's [None] arm. The entry rewrite opened [match begin].
+_CONVERT_END = Rewrite(
+    file="pCUICTypeCheckerEta.ml",
+    function="convert",
+    name="conversion result and exception backtrace",
+    before="             | None -> Checked_c __)\n",
+    after="""\
+             | None -> Checked_c __)
+  end with
+  | Checked_c _ as bet2428_r -> Bet2428_probe.conv_ok (); bet2428_r
+  | Refused_c (NotEnoughFuel _) as bet2428_r ->
+    Bet2428_probe.conv_refused_fuel t0 u; bet2428_r
+  | Refused_c (NotCumulSmaller (_, _, _, _, _, t', u', _)) as bet2428_r ->
+    Bet2428_probe.conv_refused t0 u t' u'; bet2428_r
+  | bet2428_r -> Bet2428_probe.conv_abort (); bet2428_r
+  | exception bet2428_e ->
+    let bet2428_bt = Printexc.get_raw_backtrace () in
+    Bet2428_probe.conv_abort ();
+    Printexc.raise_with_backtrace bet2428_e bet2428_bt
+""",
+)
+
+_CBN_WHY = ("CbnWDepth", "CbnWSteps", "CbnWDangling", "CbnWBusy", "CbnWShape", "CbnWCtx", "CbnWDelta",
+            "CbnWGcDangling", "CbnWGcFuel", "CbnWRoots")
+#: The failure arm lists every constructor of [cbn_why] by name. Each machine rewrite requires this exact type, so
+#: an extraction with another constructor refuses instead of building a match that can fail at run time.
+_CBN_WHY_TYPE = "type cbn_why =\n" + "".join(f"| {why}\n" for why in _CBN_WHY) + "\n"
+_ENTRIES = """\
+  let (c1, s) = cbn_new_entry cf x_type x t0 [] cbn_init in
+  let (c2, s0) = cbn_new_entry cf x_type x u [] s in
+"""
+_ORIGINAL_ANSWER = """\
    | CbnCOk x0 ->
      let (p, _) = x0 in let (b, _) = p in if b then CbnYes else CbnNoRule
    | CbnCFail w -> CbnFail w)
-""",
-    after="""\
-   | CbnCOk x0 ->
+"""
+
+
+def _machine_rewrite(function: str, name: str, header: str, state: str, budget: str) -> Rewrite:
+    """One machine entry: its starting budget is the steps of the state given to [cbn_conv_term] after both roots
+    are built; a success uses that budget minus the steps left, and only [CbnWSteps] among failures knows its steps."""
+    call = f"""\
+  (match cbn_conv_term cf x_type x _UU0393_ nctx cbn_depth nctx le
+           cbn_env_empty c1 cbn_env_empty c2 [] {state} with
+"""
+    failures = "\n".join(
+        f'        | {why} -> Bet2428_probe.machine_fail "{why}" {f"(Some {budget})" if why == "CbnWSteps" else "None"}'
+        for why in _CBN_WHY
+    )
+    return Rewrite(
+        file="pCUICCallByNeedEta.ml",
+        function=function,
+        name=name,
+        before=header + _ENTRIES + call + _ORIGINAL_ANSWER,
+        after=f"""\
+{header}{_ENTRIES}  Bet2428_probe.machine_begin {budget};
+{call}   | CbnCOk x0 ->
      let (p, bet2428_s) = x0 in let (b, _) = p in
-     Bet2428_probe.machine_ok b cbn_steps bet2428_s.cbn_st_steps;
+     Bet2428_probe.machine_ok b {budget} bet2428_s.cbn_st_steps;
      if b then CbnYes else CbnNoRule
    | CbnCFail w ->
      (if Bet2428_probe.on then
         match w with
-        | CbnWDepth -> Bet2428_probe.machine_fail "CbnWDepth" None
-        | CbnWSteps -> Bet2428_probe.machine_fail "CbnWSteps" (Some cbn_steps)
-        | CbnWDangling -> Bet2428_probe.machine_fail "CbnWDangling" None
-        | CbnWBusy -> Bet2428_probe.machine_fail "CbnWBusy" None
-        | CbnWShape -> Bet2428_probe.machine_fail "CbnWShape" None
-        | CbnWCtx -> Bet2428_probe.machine_fail "CbnWCtx" None
-        | CbnWDelta -> Bet2428_probe.machine_fail "CbnWDelta" None
-        | CbnWGcDangling -> Bet2428_probe.machine_fail "CbnWGcDangling" None
-        | CbnWGcFuel -> Bet2428_probe.machine_fail "CbnWGcFuel" None
-        | CbnWRoots -> Bet2428_probe.machine_fail "CbnWRoots" None);
+{failures});
      CbnFail w)
 """,
-    requires="""\
-type cbn_why =
-| CbnWDepth
-| CbnWSteps
-| CbnWDangling
-| CbnWBusy
-| CbnWShape
-| CbnWCtx
-| CbnWDelta
-| CbnWGcDangling
-| CbnWGcFuel
-| CbnWRoots
+        requires=_CBN_WHY_TYPE,
+    )
 
-""",
+
+_MACHINE = _machine_rewrite(
+    "cbn_run", "machine answer, reason and steps", "let cbn_run cf x_type x _UU0393_ nctx le t0 u =\n", "s0",
+    "s0.cbn_st_steps",
+)
+_MACHINE_BUDGET = _machine_rewrite(
+    "cbn_run_budget", "budgeted machine answer, reason and steps",
+    "let cbn_run_budget cf x_type x _UU0393_ nctx steps le t0 u =\n", "(cbn_set_steps steps s0)", "steps",
 )
 
 # The live count of the running conversion's machine steps: one test of a boolean and, when the probe is on, one
 # increment of an int ref for each step that [cbn_tick] allows (the [Npos] branch), no allocation. [cbn_run]'s
-# final steps (the rewrite above) are counted as before.
+# final steps (the rewrites above) are counted as before.
 _TICK = Rewrite(
     file="pCUICCallByNeedEta.ml",
     function="cbn_tick",
@@ -347,21 +353,31 @@ _REDUCER_AXIOM = Rewrite(
 """,
 )
 
+COMMON_REWRITES: tuple[Rewrite, ...] = (
+    _PHASES, _DECLS, _MACHINE, _TICK, _DELTA_MEMO, _DELTA_LOOKUP,
+    _REDUCER_NO_DENOTATION, _REDUCER_NOT_LITERAL, _REDUCER_PARTIAL, _REDUCER_AXIOM,
+)
+
 REWRITES: tuple[Rewrite, ...] = (
-    _PHASES,
-    _DECLS,
-    _CONVERT,
-    _MACHINE,
-    _TICK,
-    _DELTA_MEMO,
-    _DELTA_LOOKUP,
-    _REDUCER_NO_DENOTATION,
-    _REDUCER_NOT_LITERAL,
-    _REDUCER_PARTIAL,
-    _REDUCER_AXIOM,
+    *COMMON_REWRITES,
+    _CONVERT, _CONVERT_SHORT, _CONVERT_ORACLE, _CONVERT_FULL, _CONVERT_END,
+    _MACHINE_BUDGET,
 )
 
 # ---------------------------------------------------------------------------------------------------- the patch
+
+
+def _in_function(text: bytes, anchor: bytes, rw: Rewrite) -> None:
+    """Refuse an anchor outside the one extracted top-level definition it belongs to."""
+    starts = list(re.finditer(rb"^(?:let(?: rec)?|and) " + re.escape(rw.function.encode()) + rb"\b", text, re.M))
+    if len(starts) != 1:
+        raise Refused(f"{rw.file}: {rw.function}: found {len(starts)} top-level definitions (expected 1)")
+    start = starts[0]
+    end = re.search(rb"^(?:let|and|type|module|exception|open|include)\b", text[start.end():], re.M)
+    stop = start.end() + end.start() if end else len(text)
+    offset = text.index(anchor)
+    if offset < start.start() or offset + len(anchor) > stop:
+        raise Refused(f"{rw.file}: rewrite {rw.name!r}: anchor is outside {rw.function}")
 
 
 def _plan(text: bytes, rewrites: list[Rewrite]) -> tuple[bytes, list[str]]:
@@ -378,9 +394,11 @@ def _plan(text: bytes, rewrites: list[Rewrite]) -> tuple[bytes, list[str]]:
                 )
         n_before, n_after = text.count(before), text.count(after)
         if n_before == 1 and n_after == 0:
+            _in_function(text, before, rw)
             text = text.replace(before, after)
             states.append("made")
         elif n_after == 1 and n_before == after.count(before):
+            _in_function(text, after, rw)
             states.append("already made")
         else:
             raise Refused(

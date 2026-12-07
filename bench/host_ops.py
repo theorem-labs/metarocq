@@ -25,6 +25,7 @@ BENCH_INPUTS = "in/bet/bet2428/bench/"
 BUILD_OUTPUTS = ledger.ROOT + "bench/build-outputs/"
 GUARD_OUTPUTS = ledger.ROOT + "bench/guard-axioms/"
 TEST_SUITE_SUFFIX = "-test-suite"
+SCHEDULE_CAPTURE_SUFFIX = "-schedule-capture"
 GIT_SECONDS = 120
 GCS_BLOCK_START = "cat > /scratch/gcs.py <<'PY'\n"
 GCS_BLOCK_END = "\nPY\n"
@@ -104,7 +105,8 @@ def resolve_output(bucket, prefix: str, marker: str, *, commit: str | None = Non
         for root in (BUILD_OUTPUTS, GUARD_OUTPUTS):
             if prefix.startswith(root):
                 leaf = prefix[len(root):].split("/", 1)[0]
-                match = re.fullmatch(r"([0-9a-f]{40})(?:-test-suite|-diagnostic-plugin)?", leaf)
+                match = re.fullmatch(
+                    r"([0-9a-f]{40})(?:(?:-test-suite)?-schedule-capture|-test-suite|-diagnostic-plugin)?", leaf)
                 if match is not None:
                     commit = match[1]
                 break
@@ -115,9 +117,10 @@ def gs(name: str) -> str:
     return f"gs://{BUCKET}/{name}"
 
 
-def build_output(commit: str, with_test_suite: bool) -> str:
-    """The folder of a build's outputs (build.sh's ``DEST``; guard.sh's ``BUILD``), without its final slash."""
-    return BUILD_OUTPUTS + commit + (TEST_SUITE_SUFFIX if with_test_suite else "")
+def build_output(commit: str, with_test_suite: bool, *, schedule_capture: bool = False) -> str:
+    """Build outputs without the final slash; capture mode has its own completion reference."""
+    return (BUILD_OUTPUTS + commit + (TEST_SUITE_SUFFIX if with_test_suite else "")
+            + (SCHEDULE_CAPTURE_SUFFIX if schedule_capture else ""))
 
 
 def guard_output(commit: str, with_test_suite: bool) -> str:

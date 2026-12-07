@@ -22,14 +22,19 @@ compiles, one at a time, the requests this tool sends it, and returns each log.
   ``$TMPDIR/central-kubeconfig`` and context ``gke_theorem-agent-infra_us-central1_theorem-us-central1``, the
   builds-bet source of ``node_types.SOURCES``; ``gke-gcloud-auth-plugin`` must be on ``PATH``), reads its log with
   ``timeout --foreground SECONDS kubectl logs -f --tail=-1 <pod>`` and stops reading at the line
-  ``workbench N exit <rc> seconds <s>``; then reads ``gs://theorem-build-io/results/BET-2428/bench/workbench/<ID>/N/``
+  ``workbench N exit <rc> seconds <s>``. A read that ends with exit 0 before that line is made again, from the log's
+  first line, while time of ``--timeout`` is left (one timeout for all the reads): kubectl can end so while the pod
+  still runs (request 23 of workbench 25932694c07f), so the request may not have ended. Before each read made again,
+  wait pauses ``PAUSE_SECONDS`` or half the time left, if that is less; the read then gets all the time left, also
+  when that is less than a second. With that line, it reads
+  ``gs://theorem-build-io/results/BET-2428/bench/workbench/<ID>/N/``
   ``exit.json`` (which must agree with that line) and ``log.txt`` with ``gcloud storage cat``, writes the log to
   ``--log-out`` (default ``$TMPDIR/bet2428-impl/wb-logs/<ID>-<N>.log``, never over a file), prints its last 150 lines
-  and the exit, and exits with the request's own exit code. Not one pod of the intent, or a log that ends without the
-  line (the pod ended, the timeout passed; the refusal names the last line read), is a refusal, and ``exit.json`` is
-  still read once and printed.
+  and the exit, and exits with the request's own exit code. Not one pod of the intent, a read that ends with another
+  exit (124: the timeout passed), or the end of ``--timeout`` (at or after it) without that line, is a refusal that
+  names the last line read; ``exit.json`` is still read once and printed, and the workbench Job is not stopped.
   After the line, ``kubectl logs`` gets no signal from this tool: its pipe is closed, so it ends at its next
-  write (the workbench prints a line at least once a minute and a poll), or at ``--timeout``.
+  write (the workbench prints a line at least once a minute and a poll), or when its read's seconds end.
 - ``stop --intent ID``: writes ``.../workbench/<ID>/stop`` create-only; the workbench ends at its next poll.
 
 Every jj, gcloud and kubectl call has a timeout. Exit: ``send`` and ``stop``, 0 done, 1 refused (``refused: <reason>``),
@@ -50,6 +55,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import NamedTuple
@@ -78,6 +84,10 @@ KUBECTL_SECONDS = 60
 WAIT_SECONDS = 10_800
 #: After the end line, the seconds ``kubectl logs`` has to end at its next write before this tool goes on without it.
 END_SECONDS = 180
+#: After a read that ends with exit 0 before the end line, the seconds ``wait`` pauses before it reads the log again,
+#: or half the time left of ``--timeout`` if that is less, so that the read after the pause has time too. A container
+#: that has ended without the line ends each read at once: the pause keeps those reads apart.
+PAUSE_SECONDS = 10
 LOG_LINES = 150
 EXIT_KEYS = frozenset(("n", "exit", "seconds", "tarball_sha256", "cmd"))
 _COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -394,10 +404,12 @@ def find_pod(run: Callable, intent: str, kubeconfig: str, context: str) -> str:
     return names[0]
 
 
-def follow(popen: Callable, pod: str, n: int, seconds: int, kubeconfig: str, context: str,
+def follow(popen: Callable, pod: str, n: int, seconds: float, kubeconfig: str, context: str,
            say: Callable) -> tuple[End | None, str | None, int | None]:
     """The pod's log read up to request ``n``'s end line: (the line or None, the last line read, the exit of
     ``timeout``, or None when it still runs). No signal is sent: the pipe is closed after the line."""
+    # H1 request 26 accepted `timeout --foreground 1e-05 true` (exit 124).
+    # Keep the positive fractional remainder instead of rounding it down to zero.
     argv = ["timeout", "--foreground", str(seconds), "kubectl", "--kubeconfig", kubeconfig, "--context", context,
             "-n", WORKER.namespace, "logs", "-f", "--tail=-1", pod]
     try:
@@ -414,6 +426,35 @@ def follow(popen: Callable, pod: str, n: int, seconds: int, kubeconfig: str, con
         say(f"kubectl logs (pid {stream.pid}) still runs {END_SECONDS} s after its pipe was closed: it ends at its "
             f"next write, or after {seconds} s")
     return end, last, code
+
+
+def follow_to_end(popen: Callable, clock: Callable[[], float], sleep: Callable[[float], None], pod: str, n: int,
+                  timeout: int, kubeconfig: str, context: str, say: Callable) -> End:
+    """Request ``n``'s end line, read from the pod's log within ``timeout`` seconds in all. A read that ends with exit 0
+    before the line (kubectl ended; the request may still run) is made again from the log's first line while time is
+    left: after a pause of ``PAUSE_SECONDS`` or half the time left, if that is less, for all the time left then. The
+    end of ``timeout`` (at or after it) without the line and any other end of a read are refusals."""
+    line = f"'workbench {n} exit <rc> seconds <s>'"
+    deadline = clock() + timeout
+    seconds: float = timeout
+    while True:
+        end, last, code = follow(popen, pod, n, seconds, kubeconfig, context, say)
+        if end is not None:
+            return end
+        if code != 0:
+            raise Refused(f"the log of pod {pod} ended without the line {line} (timeout --foreground {seconds} kubectl "
+                          f"logs ended with {code}; 124: the timeout passed); its last line: {last!r}")
+        seconds = deadline - clock()
+        if seconds > 0:
+            pause = min(PAUSE_SECONDS, seconds / 2)
+            say(f"the log of pod {pod} ended with exit 0 before the line {line} (its last line: {last!r}); the request "
+                f"may still run: reading the log again from its first line in {pause:g} s, within --timeout "
+                f"{timeout} s")
+            sleep(pause)
+            seconds = deadline - clock()
+        if seconds <= 0:
+            raise Refused(f"--timeout {timeout} s passed: the log of pod {pod} ended with exit 0 before the line "
+                          f"{line}; its last line: {last!r}")
 
 
 def check_exit(raw: bytes | None, url: str, end: End) -> dict:
@@ -463,7 +504,8 @@ def _report_exit(run: Callable, url: str, say: Callable) -> None:
     say(f"{url}: absent" if raw is None else f"{url}: {' '.join(raw.decode('utf-8', 'replace').split())}")
 
 
-def wait(args: argparse.Namespace, *, run: Callable, popen: Callable, environ: Mapping[str, str], say: Callable) -> int:
+def wait(args: argparse.Namespace, *, run: Callable, popen: Callable, environ: Mapping[str, str], say: Callable,
+         clock: Callable[[], float], sleep: Callable[[float], None]) -> int:
     ledger.check_intent_id(args.intent)
     if args.n < 1:
         raise Refused(f"--n {args.n} is not a request number (1, 2, ...)")
@@ -479,11 +521,7 @@ def wait(args: argparse.Namespace, *, run: Callable, popen: Callable, environ: M
     folder = gs(f"{output_folder(args.intent)}{args.n}/")
     try:
         pod = find_pod(run, args.intent, kubeconfig, args.context)
-        end, last, code = follow(popen, pod, args.n, args.timeout, kubeconfig, args.context, say)
-        if end is None:
-            raise Refused(f"the log of pod {pod} ended without the line 'workbench {args.n} exit <rc> seconds <s>' "
-                          f"(timeout --foreground {args.timeout} kubectl logs ended with {code}; 124: the timeout "
-                          f"passed); its last line: {last!r}")
+        end = follow_to_end(popen, clock, sleep, pod, args.n, args.timeout, kubeconfig, args.context, say)
     except Refused as refusal:
         say(f"refused: {refusal}")
         _report_exit(run, folder + "exit.json", say)
@@ -529,7 +567,8 @@ def _parser() -> argparse.ArgumentParser:
     two.set_defaults(func=wait)
     two.add_argument("--intent", required=True)
     two.add_argument("--n", type=int, required=True)
-    two.add_argument("--timeout", type=int, default=WAIT_SECONDS, help=f"seconds (default {WAIT_SECONDS})")
+    two.add_argument("--timeout", type=int, default=WAIT_SECONDS,
+                     help=f"seconds for all the reads of the log (default {WAIT_SECONDS})")
     two.add_argument("--log-out", help="the log's file (default $TMPDIR/bet2428-impl/wb-logs/<ID>-<N>.log)")
     two.add_argument("--kubeconfig", help=f"the worker's kubeconfig (default $TMPDIR/{WORKER.kubeconfig})")
     two.add_argument("--context", default=WORKER.context, help=f"the worker's context (default {WORKER.context})")
@@ -546,6 +585,8 @@ def main(
     popen: Callable = subprocess.Popen,
     environ: Mapping[str, str] | None = None,
     out=None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     args = _parser().parse_args(argv)
     environ = os.environ if environ is None else environ
@@ -555,7 +596,7 @@ def main(
         print(line, file=out, flush=True)
 
     try:
-        return args.func(args, run=run, popen=popen, environ=environ, say=say)
+        return args.func(args, run=run, popen=popen, environ=environ, say=say, clock=clock, sleep=sleep)
     except (Refused, ledger.Refused) as refusal:
         say(f"refused: {refusal}")
         return 1

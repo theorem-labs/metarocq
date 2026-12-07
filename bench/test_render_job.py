@@ -733,25 +733,37 @@ def test_check_cli_renders_without_sibling_renderers(tmp_path):
     assert _config(job)["build"]["object"] == BUILD_OBJECT
 
 
-def test_build_reader_resolves_one_complete_attempt(tmp_path, bucket, store):
+@pytest.mark.parametrize("suite,capture", [(False, False), (True, False), (False, True), (True, True)])
+def test_build_reader_resolves_one_complete_attempt(tmp_path, bucket, store, suite, capture):
     import publication
-    from test_publication import COMMIT, PREFIX, Store, files
+    from test_publication import COMMIT, Store, files
 
+    prefix = host_ops.build_output(COMMIT, suite, schedule_capture=capture)
     artifacts = files(tmp_path, "build")
-    winner = publication.publish(Store(bucket), PREFIX, "build.json", COMMIT, artifacts, attempt="winner")
-    store[PREFIX + "/metarocq.tar.gz"] = b"historical partial tarball"
+    winner = publication.publish(Store(bucket), prefix, "build.json", COMMIT, artifacts, attempt="winner")
+    store[prefix + "/metarocq.tar.gz"] = b"historical partial tarball"
     sha = hashlib.sha256(artifacts["metarocq.tar.gz"].read_bytes()).hexdigest()
-    read = rj.read_build(bucket, PREFIX + "/metarocq.tar.gz", sha)
+    read = rj.read_build(bucket, prefix + "/metarocq.tar.gz", sha)
     assert read == rj.read_build(bucket, winner + "/metarocq.tar.gz", sha)
     assert (read.object, read.build_json_object, read.commit) == (
         winner + "/metarocq.tar.gz", winner + "/build.json", COMMIT)
 
 
-def test_build_reader_refuses_other_commit_reference(tmp_path, bucket):
+@pytest.mark.parametrize("suite,capture", [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("layout", ["legacy", "reference"])
+def test_build_reader_refuses_other_commit(tmp_path, bucket, store, suite, capture, layout):
     import publication
     from test_publication import COMMIT, Store, files
 
-    prefix = host_ops.build_output("2" * 40, False)
-    publication.publish(Store(bucket), prefix, "build.json", COMMIT, files(tmp_path, "build"), attempt="winner")
-    with pytest.raises(publication.Refused, match="reference is of commit"):
+    expected = "2" * 40
+    prefix = host_ops.build_output(expected, suite, schedule_capture=capture)
+    artifacts = files(tmp_path, "build")
+    if layout == "legacy":
+        store[prefix + "/build.json"] = artifacts["build.json"].read_bytes()
+        reason = f"build.json: completion record is not of commit {expected}"
+    else:
+        publication.publish(Store(bucket), prefix, "build.json", COMMIT, artifacts, attempt="winner")
+        reason = f"{prefix}/complete.json: reference is of commit {COMMIT}, not {expected}"
+    with pytest.raises(publication.Refused) as refused:
         rj.read_build(bucket, prefix + "/metarocq.tar.gz", "a" * 64)
+    assert str(refused.value) == reason

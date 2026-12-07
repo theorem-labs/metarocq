@@ -2,6 +2,24 @@
    field's unit and source is in PROBE.md; this file follows its tables in their order. *)
 
 let on = match Sys.getenv_opt "BET2428_PROBE" with Some "1" -> true | _ -> false
+let all = on && Sys.getenv_opt "BET2428_PROBE_ALL" = Some "1"
+
+(* Probe errors stay inside the observer. Critical runtime/control exceptions, as defined
+   by [CErrors.noncritical], propagate with their backtrace. [observing] keeps the GC alarm
+   from writing a line inside a hook. *)
+let observing = ref false
+let observe f =
+  let previous = !observing in
+  observing := true;
+  match f () with
+  | () -> observing := previous
+  | exception e when CErrors.noncritical e -> observing := previous
+  | exception e ->
+    let bt = Printexc.get_raw_backtrace () in
+    observing := previous;
+    Printexc.raise_with_backtrace e bt
+
+let elapsed now start = max 0.0 (now -. start)
 
 (* The clocks of PROBE.md: wall is [Tm_util.time]'s clock; CPU is the process's user plus
    system seconds. *)
@@ -57,14 +75,16 @@ let f_obj w k f = key w k; obj w f
    flushed.  A write that fails with [Sys_error] loses the line and keeps its [seq], so the
    reader sees a gap. *)
 let line ~t ev fields =
+  observe (fun () ->
   writing := true;
   Fun.protect ~finally:(fun () -> writing := false) @@ fun () ->
+  let current_seq = !seq in
+  incr seq;
   let w = { b = Buffer.create 512; first = true } in
   Buffer.add_string w.b "BET2428-PROBE ";
-  obj w (fun () -> f_str w "ev" ev; f_int w "seq" !seq; f_secs w "t" t; fields w);
+  obj w (fun () -> f_str w "ev" ev; f_int w "seq" current_seq; f_secs w "t" t; fields w);
   Buffer.add_char w.b '\n';
-  incr seq;
-  try output_string stderr (Buffer.contents w.b); flush stderr with Sys_error _ -> ()
+  output_string stderr (Buffer.contents w.b); flush stderr)
 
 (* ---------------------------------------------------------------- what the lines read *)
 
@@ -151,7 +171,7 @@ let places =
   [| "machine"; "reducer-axiom"; "reducer-prim-partial"; "reducer-prim-no-denotation";
      "reducer-prim-not-literal" |]
 
-let stage_names = [| "syntactic"; "machine"; "oracle" |]
+let stage_names = [| "syntactic"; "short-machine"; "oracle"; "full-machine" |]
 let answer_names = [| "CbnYes"; "CbnNoRule"; "CbnFail" |]
 
 (* The counts of one declaration, or of the time no declaration is open. *)
@@ -176,7 +196,7 @@ type acc = {
 
 let new_acc () = {
   stuck = KnTbl.create 64; last = None; n = 0;
-  dec_n = Array.make 3 0; dec_s = Array.make 3 0.0; stage_s = Array.make 3 0.0;
+  dec_n = Array.make 4 0; dec_s = Array.make 4 0.0; stage_s = Array.make 4 0.0;
   refused = 0; refused_fuel = 0; runs = 0; answers = Array.make 3 0; why = [];
   steps_sum = 0; steps_max = -1; steps_unknown = 0;
   longest_s = Array.make 1 0.0; longest_stage = -1;
@@ -184,7 +204,7 @@ let new_acc () = {
 
 let reset a =
   KnTbl.reset a.stuck; a.last <- None; a.n <- 0;
-  Array.fill a.dec_n 0 3 0; Array.fill a.dec_s 0 3 0.0; Array.fill a.stage_s 0 3 0.0;
+  Array.fill a.dec_n 0 4 0; Array.fill a.dec_s 0 4 0.0; Array.fill a.stage_s 0 4 0.0;
   a.refused <- 0; a.refused_fuel <- 0; a.runs <- 0; Array.fill a.answers 0 3 0; a.why <- [];
   a.steps_sum <- 0; a.steps_max <- -1; a.steps_unknown <- 0;
   a.longest_s.(0) <- 0.0; a.longest_stage <- -1
@@ -313,21 +333,59 @@ let alarm : Gc.alarm option ref = ref None
 (* The wall time of the last [gc] line, or of the alarm's creation. *)
 let last_gc = Array.make 1 0.0
 
-(* The running conversion: its start and its current stage's start (wall), the seconds of its
-   stages so far, and its stage (-1: none running). *)
-let conv_times = Array.make 2 0.0
-let conv_stage_dur = Array.make 3 0.0
+(* Four reusable attempt slots, in schedule order. A negative budget or step count means
+   unknown; only machine attempts have budgets. No event records are built per tick. *)
+type attempt = {
+  mutable budget : int;
+  mutable answer : string;
+  mutable reason : string;
+  mutable seconds : float;
+  mutable steps : int;
+}
+
+let attempts = Array.init 4 (fun _ ->
+    { budget = -1; answer = ""; reason = ""; seconds = 0.0; steps = -1 })
+let attempt_started = Array.make 1 0.0
 let conv_stage = ref (-1)
-
-(* The machine steps of the running conversion: the hook in [cbn_tick] adds one for each step
-   it allows, and [conv_begin] sets it to 0. *)
 let machine_ticks = ref 0
-
-(* The machine's answer in the running conversion: [m_ran] is false until [cbn_run] answers. *)
 let m_ran = ref false
-let m_answer = ref ""
-let m_why = ref ""
-let m_steps = ref (-1)
+
+let is_machine stage = stage = 1 || stage = 3
+
+let attempt_obj w stage ~active ~now =
+  let a = attempts.(stage) in
+  obj w (fun () ->
+      f_str w "stage" stage_names.(stage);
+      if a.budget < 0 then f_null w "budget" else f_int w "budget" a.budget;
+      if active then begin f_null w "answer"; f_null w "why" end
+      else begin
+        f_str w "answer" a.answer;
+        if a.reason = "" then f_null w "why" else f_str w "why" a.reason
+      end;
+      f_secs w "seconds" (if active then elapsed now attempt_started.(0) else a.seconds);
+      let steps = if active && is_machine stage && not !m_ran then !machine_ticks else a.steps in
+      if steps < 0 then f_null w "steps" else f_int w "steps" steps)
+
+let add_attempts w count now =
+  key w "attempts";
+  Buffer.add_char w.b '['; w.first <- true;
+  for stage = 0 to count - 1 do
+    sep w; attempt_obj w stage ~active:false ~now
+  done;
+  Buffer.add_char w.b ']'; w.first <- false
+
+let conversion_seconds completed =
+  let seconds = ref 0.0 in
+  for stage = 0 to completed - 1 do seconds := !seconds +. attempts.(stage).seconds done;
+  !seconds
+
+let conversion_steps completed =
+  let steps = ref 0 in
+  for stage = 0 to completed - 1 do
+    if is_machine stage && attempts.(stage).steps >= 0 then
+      steps := !steps + attempts.(stage).steps
+  done;
+  !steps
 
 (* The two terms of the running conversion, for the heads of the [gc] line; [no_term] when none
    runs, so that the probe keeps no term alive after its conversion. *)
@@ -343,22 +401,29 @@ let gc_line now =
    | Some d ->
      f_secs w "decl_s" (now -. d.t0);
      add_conv w "decl_conv" decl_acc;
-     (* Once [cbn_run] has answered ([m_ran]), its steps are in [steps_sum]. *)
+     (* Completed machine answers are already in the declaration accumulator. *)
      f_int w "decl_steps"
-       (decl_acc.steps_sum + (if !conv_stage = 1 && not !m_ran then !machine_ticks else 0));
+       (decl_acc.steps_sum + (if is_machine !conv_stage && not !m_ran then !machine_ticks else 0));
      add_stuck w "decl_stuck" decl_acc
    | None ->
      f_null w "decl_s"; f_null w "decl_conv"; f_null w "decl_steps"; f_null w "decl_stuck");
   let st = !conv_stage in
   if st >= 0 then begin
     f_str w "conv_stage" stage_names.(st);
-    f_secs w "conv_s" (now -. conv_times.(0));
-    f_secs w "conv_stage_s" (now -. conv_times.(1));
-    if st >= 1 then f_int w "conv_steps" !machine_ticks else f_null w "conv_steps";
+    f_secs w "conv_s" (conversion_seconds st +. elapsed now attempt_started.(0));
+    f_secs w "conv_stage_s" (elapsed now attempt_started.(0));
+    f_int w "conv_steps"
+      (conversion_steps st +
+       (if is_machine st then
+          if !m_ran then max 0 attempts.(st).steps else !machine_ticks
+        else 0));
+    add_attempts w st now;
+    key w "active_attempt"; attempt_obj w st ~active:true ~now;
     head_obj w "conv_lhs_head" !conv_lhs;
     head_obj w "conv_rhs_head" !conv_rhs
   end else begin
     f_null w "conv_stage"; f_null w "conv_s"; f_null w "conv_stage_s"; f_null w "conv_steps";
+    add_attempts w 0 now; f_null w "active_attempt";
     f_null w "conv_lhs_head"; f_null w "conv_rhs_head"
   end;
   let g = Gc.quick_stat () in
@@ -370,15 +435,13 @@ let gc_line now =
   f_int w "top_heap_words" g.Gc.top_heap_words;
   add_proc w
 
-(* Called at the end of each major cycle.  It catches every exception: one raised from an alarm
-   would come out of the checker's code at an allocation and change its run. *)
+(* Called at the end of each major cycle, outside a line or a hook. Probe errors stay here;
+   a critical exception comes out at this allocation as it would without the probe. *)
 let on_alarm () =
-  try
-    if not !writing then begin
+  if not !writing && not !observing then
+    observe (fun () ->
       let now = wall () in
-      if now -. last_gc.(0) >= 30.0 then begin last_gc.(0) <- now; gc_line now end
-    end
-  with _ -> ()
+      if now -. last_gc.(0) >= 30.0 then begin last_gc.(0) <- now; gc_line now end)
 
 let start_alarm t0 =
   last_gc.(0) <- t0;
@@ -393,10 +456,11 @@ let phase name f =
   if not on then f ()
   else begin
     let t0 = wall () and c0 = cpu () in
-    if !phases = [] then start_alarm t0;
-    phases := name :: !phases;
-    line ~t:t0 "phase" (fun w -> f_str w "phase" name; f_str w "edge" "start"; f_secs w "cpu" c0);
-    let finish exn =
+    observe (fun () ->
+      if !phases = [] then start_alarm t0;
+      phases := name :: !phases;
+      line ~t:t0 "phase" (fun w -> f_str w "phase" name; f_str w "edge" "start"; f_secs w "cpu" c0));
+    let finish exn = observe (fun () ->
       let t1 = wall () and c1 = cpu () in
       (match !phases with _ :: rest -> phases := rest | [] -> ());
       line ~t:t1 "phase" (fun w ->
@@ -405,7 +469,7 @@ let phase name f =
           (match exn with None -> f_null w "exn" | Some e -> f_str w "exn" (Printexc.to_string e));
           f_obj w "outside" (fun () -> add_stuck w "stuck" outside_acc; add_conv w "conv" outside_acc));
       reset outside_acc;
-      if !phases = [] then stop_alarm ()
+      if !phases = [] then stop_alarm ())
     in
     match f () with
     | v -> finish None; v
@@ -418,23 +482,23 @@ let phase name f =
 (* ---------------------------------------------------------------- declarations *)
 
 let decl_start kn decls =
-  if on then begin
+  if on then observe (fun () ->
     let name = kn_name kn and pos = List.length decls in
     let t0 = wall () and c0 = cpu () in
     reset decl_acc;
     line ~t:t0 "decl-start" (fun w -> f_str w "name" name; f_int w "pos" pos; f_secs w "cpu" c0);
     cur_decl :=
       Some { name; pos; t0; c0; gc0 = Gc.quick_stat (); fresh_t = Float.nan; step = Check_fresh }
-  end
+  )
 
 let fresh_done r =
-  if on then (match !cur_decl with Some d -> d.fresh_t <- wall () | None -> ());
+  if on then observe (fun () -> match !cur_decl with Some d -> d.fresh_t <- wall () | None -> ());
   r
 
 let decl_step s = if on then match !cur_decl with Some d -> d.step <- s | None -> ()
 
 let decl_end ok =
-  if on then
+  if on then observe (fun () ->
     match !cur_decl with
     | None -> ()
     | Some d ->
@@ -457,51 +521,71 @@ let decl_end ok =
           add_proc w;
           add_stuck w "stuck" decl_acc;
           add_conv w "conv" decl_acc);
-      reset decl_acc
+      reset decl_acc)
 
 (* ---------------------------------------------------------------- conversions and the machine *)
 
 let conv_begin t u =
+  if on then observe (fun () ->
+    let now = wall () in
+    attempt_started.(0) <- now;
+    Array.iter (fun a ->
+        a.budget <- -1; a.answer <- ""; a.reason <- ""; a.seconds <- 0.0; a.steps <- -1)
+      attempts;
+    conv_stage := 0; m_ran := false; machine_ticks := 0;
+    conv_lhs := t; conv_rhs := u)
+
+let conv_abort () =
   if on then begin
-    let now = wall () in
-    conv_times.(0) <- now; conv_times.(1) <- now;
-    Array.fill conv_stage_dur 0 3 0.0;
-    conv_stage := 0;
-    m_ran := false;
-    machine_ticks := 0;
-    conv_lhs := t; conv_rhs := u
+    conv_stage := -1; conv_lhs := no_term; conv_rhs := no_term
   end
 
-(* The stage before [stage] said no: [stage] starts. *)
 let conv_next stage =
-  if on && !conv_stage = stage - 1 then begin
-    let now = wall () in
-    conv_stage_dur.(stage - 1) <- now -. conv_times.(1);
-    conv_times.(1) <- now;
-    conv_stage := stage
-  end
+  let now = wall () in
+  let previous = !conv_stage in
+  if previous >= 0 then attempts.(previous).seconds <- elapsed now attempt_started.(0);
+  attempt_started.(0) <- now; conv_stage := stage;
+  m_ran := false; machine_ticks := 0
 
-let conv_to_machine () = conv_next 1
-let conv_to_oracle () = conv_next 2
+let conv_to_machine budget =
+  if on then observe (fun () ->
+    attempts.(0).answer <- "different"; attempts.(1).budget <- int_of_n budget; conv_next 1)
+
+let conv_to_oracle () = if on then observe (fun () -> conv_next 2)
+let conv_to_full_machine budget =
+  if on then observe (fun () -> attempts.(3).budget <- int_of_n budget; conv_next 3)
+
+let oracle_end result fuel =
+  if on then observe (fun () ->
+    let a = attempts.(2) in
+    match result with
+    | None -> a.answer <- "accepted"; a.reason <- ""
+    | Some e ->
+      match fuel e with
+      | None -> a.answer <- "error"; a.reason <- ""
+      | Some site -> a.answer <- "fuel"; a.reason <- Caml_bytestring.caml_string_of_bytestring site)
+
+let machine_begin budget =
+  if on then observe (fun () ->
+    machine_ticks := 0; m_ran := false;
+    if is_machine !conv_stage then attempts.(!conv_stage).budget <- int_of_n budget)
 
 let no_heads w =
   f_null w "lhs_head"; f_null w "rhs_head"; f_null w "lhs_whnf_head"; f_null w "rhs_whnf_head"
 
-(* The running conversion ends: [refused] and [fuel] say how, [heads] writes the four head
-   fields of its [convert] line. *)
 let conv_end ~refused ~fuel heads =
   let stage = !conv_stage in
   if stage >= 0 then begin
     let now = wall () in
-    conv_stage_dur.(stage) <- now -. conv_times.(1);
-    let s = now -. conv_times.(0) in
-    conv_stage := -1;
-    conv_lhs := no_term; conv_rhs := no_term;
+    if stage = 0 then attempts.(0).answer <- "equal";
+    attempts.(stage).seconds <- elapsed now attempt_started.(0);
+    let s = conversion_seconds (stage + 1) in
+    conv_abort ();
     let a = cur_acc () in
     a.n <- a.n + 1;
     a.dec_n.(stage) <- a.dec_n.(stage) + 1;
     a.dec_s.(stage) <- a.dec_s.(stage) +. s;
-    for i = 0 to stage do a.stage_s.(i) <- a.stage_s.(i) +. conv_stage_dur.(i) done;
+    for i = 0 to stage do a.stage_s.(i) <- a.stage_s.(i) +. attempts.(i).seconds done;
     if refused then begin
       a.refused <- a.refused + 1;
       if fuel then a.refused_fuel <- a.refused_fuel + 1
@@ -509,83 +593,76 @@ let conv_end ~refused ~fuel heads =
     if a.longest_stage < 0 || s > a.longest_s.(0) then begin
       a.longest_s.(0) <- s; a.longest_stage <- stage
     end;
-    if refused || s >= 1.0 then
+    if all || refused || s >= 1.0 then
       line ~t:now "convert" (fun w ->
           add_decl_ref w;
           f_str w "stage" stage_names.(stage);
           f_str w "result" (if refused then "refused" else "ok");
-          f_bool w "fuel" fuel;
-          f_secs w "s" s;
-          f_secs w "syntactic_s" conv_stage_dur.(0);
-          if stage >= 1 then f_secs w "machine_s" conv_stage_dur.(1) else f_null w "machine_s";
-          if stage >= 2 then f_secs w "oracle_s" conv_stage_dur.(2) else f_null w "oracle_s";
-          if !m_ran then begin
-            f_str w "machine_answer" !m_answer;
-            if String.equal !m_why "" then f_null w "machine_why" else f_str w "machine_why" !m_why;
-            if !m_steps < 0 then f_null w "steps" else f_int w "steps" !m_steps
-          end else begin
-            f_null w "machine_answer"; f_null w "machine_why"; f_null w "steps"
-          end;
+          f_bool w "fuel" fuel; f_secs w "s" s;
+          add_attempts w (stage + 1) now;
+          f_secs w "syntactic_s" attempts.(0).seconds;
+          if stage >= 1 then
+            f_secs w "machine_s" (attempts.(1).seconds +. attempts.(3).seconds)
+          else f_null w "machine_s";
+          if stage >= 2 then f_secs w "oracle_s" attempts.(2).seconds else f_null w "oracle_s";
           heads w)
   end
 
-let conv_ok () = if on then conv_end ~refused:false ~fuel:false no_heads
+let conv_ok () = if on then observe (fun () -> conv_end ~refused:false ~fuel:false no_heads)
 
 let conv_refused_fuel t u =
-  if on then
+  if on then observe (fun () ->
     conv_end ~refused:true ~fuel:true (fun w ->
         head_obj w "lhs_head" t; head_obj w "rhs_head" u;
-        f_null w "lhs_whnf_head"; f_null w "rhs_whnf_head")
+        f_null w "lhs_whnf_head"; f_null w "rhs_whnf_head"))
 
 let conv_refused t u t' u' =
-  if on then
+  if on then observe (fun () ->
     conv_end ~refused:true ~fuel:false (fun w ->
         head_obj w "lhs_head" t; head_obj w "rhs_head" u;
-        head_obj w "lhs_whnf_head" t'; head_obj w "rhs_whnf_head" u')
+        head_obj w "lhs_whnf_head" t'; head_obj w "rhs_whnf_head" u'))
 
 let add_steps a s =
   a.steps_sum <- a.steps_sum + s;
   if s > a.steps_max then a.steps_max <- s
 
-let machine_ok yes budget left =
-  if on then begin
-    let steps = int_of_n budget - int_of_n left in
-    let i = if yes then 0 else 1 in
-    let a = cur_acc () in
-    a.runs <- a.runs + 1;
-    a.answers.(i) <- a.answers.(i) + 1;
-    add_steps a steps;
-    m_ran := true; m_answer := answer_names.(i); m_why := ""; m_steps := steps
-  end
-
-let machine_fail why steps =
-  if on then begin
-    let a = cur_acc () in
-    a.runs <- a.runs + 1;
-    a.answers.(2) <- a.answers.(2) + 1;
+let machine_answer answer why steps =
+  let a = cur_acc () in
+  a.runs <- a.runs + 1;
+  a.answers.(answer) <- a.answers.(answer) + 1;
+  if why <> "" then
     (match List.find_opt (fun (name, _) -> String.equal name why) a.why with
      | Some (_, n) -> incr n
      | None -> a.why <- (why, ref 1) :: a.why);
-    (match steps with
-     | Some budget -> let s = int_of_n budget in add_steps a s; m_steps := s
-     | None -> a.steps_unknown <- a.steps_unknown + 1; m_steps := -1);
-    m_ran := true; m_answer := answer_names.(2); m_why := why
+  if steps < 0 then a.steps_unknown <- a.steps_unknown + 1 else add_steps a steps;
+  m_ran := true;
+  if is_machine !conv_stage then begin
+    let current = attempts.(!conv_stage) in
+    current.answer <- answer_names.(answer); current.reason <- why; current.steps <- steps
   end
 
-let machine_stuck kn = if on then stuck_add (cur_acc ()) 0 kn
+let machine_ok yes budget left =
+  if on then observe (fun () ->
+    machine_answer (if yes then 0 else 1) "" (int_of_n budget - int_of_n left))
+
+let machine_fail why steps =
+  if on then observe (fun () ->
+    machine_answer 2 why (match steps with Some n -> int_of_n n | None -> -1))
+
+let machine_stuck kn = if on then observe (fun () -> stuck_add (cur_acc ()) 0 kn)
 
 type reducer_stop = Axiom | Prim_partial | Prim_no_denotation | Prim_not_literal
 
 let reducer_stuck why kn =
-  if on then
+  if on then observe (fun () ->
     stuck_add (cur_acc ())
       (match why with
        | Axiom -> 1 | Prim_partial -> 2 | Prim_no_denotation -> 3 | Prim_not_literal -> 4)
-      kn
+      kn)
 
 (* ---------------------------------------------------------------- the first line *)
 
 let () =
-  if on then
+  if on then observe (fun () ->
     line ~t:(wall ()) "probe" (fun w ->
-        f_int w "format" 2; f_int w "pid" (Unix.getpid ()); f_str w "ocaml" Sys.ocaml_version)
+        f_int w "format" 3; f_int w "pid" (Unix.getpid ()); f_str w "ocaml" Sys.ocaml_version))
