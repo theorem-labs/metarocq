@@ -11,20 +11,26 @@ Import CanonicalTries.
 (** * ETA-COPY (wip/etak-port1-ship-2026-10-30): the η environment's copy of [PCUICCallByNeed]
 
   Byte-for-byte the text of integ-all8's [safechecker/theories/PCUICCallByNeed.v] (1a92b56c),
-  except the import line above: [PCUICWfEnvEta] in place of [PCUICWfEnv].  The machine uses
-  only the computational operations of the abstract environment ([abstract_env_lookup],
-  [abstract_env_compare_universe], [abstract_env_compare_sort],
+  except the import line above ([PCUICWfEnvEta] in place of [PCUICWfEnv]) and one rule that base
+  does not have: the same-suspension guard [cbn_susp_same] (with its walk [cbn_slots_same_addrs])
+  and its test in the unequal-address arm of [cbn_conv_slot] (the bullet "Same code" below).  The
+  machine uses only the computational operations of the abstract environment
+  ([abstract_env_lookup], [abstract_env_compare_universe], [abstract_env_compare_sort],
   [abstract_env_ext_wf_universeb], [abstract_env_ext_wf_sortb], and for the primitive-operation
   rule [abstract_prim_op_of] and [abstract_primitive_bool]), which [PCUICWfEnvEta] defines with
   the same names and the same text over its own class.  The copy exists because
   [PCUICTypeCheckerEta.convert] runs over a [PCUICWfEnvEta.abstract_env_impl], a different type
-  from base's, so base [cbn_conv] cannot be applied there; behaviour is unchanged: the same
-  machine, the same answers.
+  from base's, so base [cbn_conv] cannot be applied there.  A run in which the guard never
+  answers [true] computes what base's computes; at a pair of addresses where it answers [true],
+  base forces both cells and compares their values, and this machine answers [true] without
+  forcing either.
 
   Its soundness over [welltypedE] is [PCUICCallByNeedSoundEta.cbn_conv_soundE_proved], from the η
-  copies of base's proof files ([PCUICCallByNeedEtaSoundHookProof.convert_cbn_sound]).  Check that
-  this file is still the copy: lanes/check-time/eta-recopy/eta-recopy-check.sh; the proof copies:
-  their header (ETA-COPY) and [PCUICCallByNeedEtaSoundHookProof]'s list of what they change. *)
+  copies of base's proof files ([PCUICCallByNeedEtaSoundHookProof.convert_cbn_sound]); the guard's
+  case is [PCUICCallByNeedEtaSoundConv.cbn_susp_same_sound].  Check that this file is still the
+  copy, apart from the import line and the rule above:
+  lanes/check-time/eta-recopy/eta-recopy-check.sh; the proof copies: their header (ETA-COPY) and
+  [PCUICCallByNeedEtaSoundHookProof]'s list of what they change. *)
 
 (** * Call-by-need conversion fast path
 
@@ -65,7 +71,12 @@ Import CanonicalTries.
     occurs at most once in it.
   - Same code: equal identifiers, or (when both entries passed their [wf_universeb] check at
     creation) equal hashes and [eqb_term_upto_univ] at [Conv]; the result of that equality is
-    cached by the ordered pair of identifiers for the rest of the call.
+    cached by the ordered pair of identifiers for the rest of the call. Same suspension
+    ([cbn_susp_same]): when [cbn_conv_slot] compares two different addresses whose cells are
+    suspensions with equal identifiers ([cbn_same_id]), equal [nvals] and [goff], and
+    environments that hold the same addresses position by position, it answers [true] without
+    forcing either cell; it spends no step, allocates nothing and returns its roots and state
+    unchanged. Any other pair of different addresses is forced and compared as before.
   - Bounds: every function is a structural [Fixpoint] on a lazily generated [cbn_fuel] (the
     recursion depth, in effect unbounded), and every machine, read-back and comparison step
     takes one unit of an [N] step budget. Out of budget means "don't know".
@@ -1733,6 +1744,27 @@ Definition cbn_tick (s : cbn_state) : option cbn_state :=
 Definition cbn_heap_get (a : cbn_haddr) (s : cbn_state) : option cbn_cell :=
   cbn_bh_get a s.(cbn_st_heap).
 
+(** Same suspension: two suspensions with the same code ID, equal [nvals] and [goff], and
+  environments that hold the same addresses position by position. In its unequal-address arm,
+  [cbn_conv_slot] answers [true] for such a pair without forcing either cell. *)
+Fixpoint cbn_slots_same_addrs (l1 l2 : list cbn_slot) : bool :=
+  match l1, l2 with
+  | [], [] => true
+  | CbnSAddr a1 :: l1, CbnSAddr a2 :: l2 => cbn_haddr_eqb a1 a2 && cbn_slots_same_addrs l1 l2
+  | _, _ => false
+  end.
+
+Definition cbn_susp_same (a1 a2 : cbn_haddr) (s : cbn_state) : bool :=
+  match cbn_heap_get a1 s with
+  | Some (CbnCSusp vs1 n1 o1 c1) =>
+    match cbn_heap_get a2 s with
+    | Some (CbnCSusp vs2 n2 o2 c2) =>
+      Nat.eqb n1 n2 && Nat.eqb o1 o2 && cbn_same_id c1 c2 && cbn_slots_same_addrs vs1 vs2
+    | _ => false
+    end
+  | _ => false
+  end.
+
 Definition cbn_heap_upd (a : cbn_haddr) (c : cbn_cell) (s : cbn_state) : option cbn_state :=
   option_map (fun h => cbn_mkState h s.(cbn_st_next) s.(cbn_st_room) s.(cbn_st_steps) s.(cbn_st_gam)
     s.(cbn_st_memo))
@@ -2602,7 +2634,9 @@ Section CallByNeed.
       let d := k tt in
       match x1, x2 with
       | CbnSAddr a1, CbnSAddr a2 =>
-        if cbn_haddr_eqb a1 a2 then CbnCOk (true, rs, s) else cbn_conv_eval d lvl le x1 x2 rs s
+        if cbn_haddr_eqb a1 a2 then CbnCOk (true, rs, s)
+        else if cbn_susp_same a1 a2 s then CbnCOk (true, rs, s)
+        else cbn_conv_eval d lvl le x1 x2 rs s
       | CbnSInl vs1 n1 o1 c1, CbnSInl vs2 n2 o2 c2 =>
         cbnlet (b, rs, s) := cbn_conv_same_code d lvl (cbn_mkEnv vs1 n1 o1) c1
           (cbn_mkEnv vs2 n2 o2) c2

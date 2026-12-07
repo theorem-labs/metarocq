@@ -1009,6 +1009,41 @@ Section Eval.
   Lemma cbn_haddr_eqb_refl a : cbn_haddr_eqb a a = true.
   Proof. destruct a as [p]. unfold cbn_haddr_eqb. cbn. apply Pos.eqb_refl. Qed.
 
+  (** The walk of the same-suspension guard ([PCUICCallByNeedEta.cbn_slots_same_addrs]): [true]
+    means one list, every slot of which is an address. *)
+  Lemma cbn_slots_same_addrs_true l1 l2 :
+    cbn_slots_same_addrs l1 l2 = true ->
+    l1 = l2 /\ Forall (fun x => exists a, x = CbnSAddr a) l1.
+  Proof.
+    revert l2. induction l1 as [|x1 l1 ih]; intros l2 h.
+    - destruct l2 as [|x2 l2]; [|discriminate h]. split; [reflexivity|constructor].
+    - destruct x1 as [a1|vs1 n1 o1 c1]; destruct l2 as [|[a2|vs2 n2 o2 c2] l2];
+        try discriminate h.
+      cbn [cbn_slots_same_addrs] in h. apply andb_true_iff in h as [ha hl].
+      apply cbn_haddr_eqb_eq in ha. subst a2.
+      destruct (ih l2 hl) as [<- hf].
+      split; [reflexivity|]. constructor; [exists a1; reflexivity|exact hf].
+  Qed.
+
+  (** L1, the same-suspension guard ([PCUICCallByNeedEta.cbn_susp_same]) reflected: [true] means
+    that both cells are suspensions with one environment, all of whose slots are addresses, equal
+    [nvals] and [goff], and code IDs that [cbn_same_id] accepts. *)
+  Lemma cbn_susp_same_true a1 a2 s :
+    cbn_susp_same a1 a2 s = true ->
+    exists vs n o c1 c2, cbn_heap_get a1 s = Some (CbnCSusp vs n o c1)
+      /\ cbn_heap_get a2 s = Some (CbnCSusp vs n o c2) /\ cbn_same_id c1 c2 = true
+      /\ Forall (fun x => exists a, x = CbnSAddr a) vs.
+  Proof.
+    unfold cbn_susp_same.
+    destruct (cbn_heap_get a1 s) as [[vs1 n1 o1 c1| | |]|]; try (intros h; discriminate h).
+    destruct (cbn_heap_get a2 s) as [[vs2 n2 o2 c2| | |]|]; try (intros h; discriminate h).
+    intros h. apply andb_true_iff in h as [h hvs]. apply andb_true_iff in h as [h hid].
+    apply andb_true_iff in h as [hn ho]. apply Nat.eqb_eq in hn. apply Nat.eqb_eq in ho.
+    subst n2 o2. destruct (cbn_slots_same_addrs_true vs1 vs2 hvs) as [<- hf].
+    exists vs1, n1, o1, c1, c2.
+    split; [reflexivity|]. split; [reflexivity|]. split; [exact hid|exact hf].
+  Qed.
+
   Lemma cbn_gdom_addrs_in lo G s l :
     (forall a t, G a = Some t -> (lo <= cbn_ha_p a)%positive /\
       (cbn_ha_p a < s.(cbn_st_next))%positive) ->
@@ -1304,6 +1339,21 @@ Section Eval.
 
   Lemma cbn_g_slot_addr_inv G a t : cbn_g_slot G (CbnSAddr a) t -> G a = Some t.
   Proof. intros h; inversion h; subst; assumption. Qed.
+
+  (** L2: a list of address slots has one reading, the terms [G] gives its addresses. *)
+  Lemma cbn_g_slots_addr_only_eq G l ts1 ts2 :
+    cbn_g_slots G l ts1 -> cbn_g_slots G l ts2 -> Forall (fun x => exists a, x = CbnSAddr a) l ->
+    ts1 = ts2.
+  Proof.
+    intros h1 h2 hf. revert ts1 ts2 h1 h2.
+    induction hf as [|x l hx hf ih]; intros ts1 ts2 h1 h2.
+    - inversion h1; subst. inversion h2; subst. reflexivity.
+    - destruct hx as [a ->].
+      inversion h1 as [|y1 m1 u1 us1 hx1 hm1]; subst.
+      inversion h2 as [|y2 m2 u2 us2 hx2 hm2]; subst.
+      apply cbn_g_slot_addr_inv in hx1. apply cbn_g_slot_addr_inv in hx2.
+      rewrite hx1 in hx2. injection hx2 as <-. f_equal. exact (ih _ _ hm1 hm2).
+  Qed.
 
   Lemma cbn_g_slot_inl_inv G vs n o c t :
     cbn_g_slot G (CbnSInl vs n o c) t -> cbn_g_susp G (cbn_mkEnv vs n o) c.(cbn_c_term) t.

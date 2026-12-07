@@ -43,9 +43,9 @@ From MetaRocq.PCUIC Require Import PCUICWellScopedCumulativity PCUICWellScopedCu
 
   The thirteen files [PCUICCallByNeedEtaSound*.v] are base's [PCUICCallByNeedSound*.v] (integ-all8
   1a92b56c) with the module names renamed (PCUICCallByNeedSound* to PCUICCallByNeedEtaSound*,
-  PCUICCallByNeed to PCUICCallByNeedEta, PCUICWfEnv to PCUICWfEnvEta) and these premises threaded;
-  no base file is changed, no step needs new metatheory, and none uses subject reduction, validity
-  or inversion.
+  PCUICCallByNeed to PCUICCallByNeedEta, PCUICWfEnv to PCUICWfEnvEta), these premises threaded,
+  and the lemmas of the machine's same-suspension rule (the last item) added; no base file is
+  changed, no step needs new metatheory, and none uses subject reduction, validity or inversion.
   - The syntactic comparison's soundness [PCUICSafeConversion.cmpb_term_correct] is a local copy
     ([PCUICCallByNeedEtaSoundConv.cbn_cmpb_term_correct]) over the η environment, so that
     [PCUICTypeCheckerEta] still builds without the conversion file.
@@ -62,7 +62,18 @@ From MetaRocq.PCUIC Require Import PCUICWellScopedCumulativity PCUICWellScopedCu
     [subject_closedE], [wf_local_closed_contextE]; the constant-body facts read
     [on_declared_constantE], [typing_wf_universesE] and [wf_universes_closeduE]; the instance-length
     property [cbn_consts_okb] of E-typed terms is base's proof by [typingE_ind_env]
-    ([PCUICCallByNeedEtaSoundHook.cbn_typing_consts_okb]). *)
+    ([PCUICCallByNeedEtaSoundHook.cbn_typing_consts_okb]).
+  - The η machine's one rule that base's lacks, the same-suspension guard
+    [PCUICCallByNeedEta.cbn_susp_same] in the unequal-address arm of [cbn_conv_slot], has four
+    lemmas. L1 [PCUICCallByNeedEtaSoundEval.cbn_susp_same_true] (with its walk
+    [cbn_slots_same_addrs_true]): a [true] guard means two suspension cells with one environment
+    of address slots, equal [nvals] and [goff], and code IDs that [cbn_same_id] accepts. L2
+    [PCUICCallByNeedEtaSoundEval.cbn_g_slots_addr_only_eq]: a list of address slots has one
+    reading. L3 [PCUICCallByNeedEtaSoundConv.cbn_susp_same_sound]: under [cbn_minv], a [true]
+    guard makes the ghost terms of the two addresses convertible at every [conv_pb]. L4:
+    [PCUICCallByNeedEtaSoundConv.cbn_conv_slot_eq] states the arm with the guard, and
+    [cbn_conv_slot_sound_g] proves the guard's case by L3; [cbn_spec_slot] and the assembly
+    [cbn_spec_all_step] keep their statements. *)
 
 Section HookProof.
   Context {cf : checker_flags} (X_type : abstract_env_impl) (X : X_type.π2.π1).
