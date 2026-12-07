@@ -689,16 +689,25 @@ test fails; it never skips.
 Its inputs are `output.txt`, the samples, and `record.json`, through `check_run.read_record`.
 Samples can be `samples.jsonl` or the `samples-<n>.jsonl` parts joined in order.
 The reader accepts historical probe wire format 2 and the schedule's wire format 3 (plan.md v27, `PROBE.md`).
-The first probe header binds the format once. Every event must match that format's keys and values.
+`_fold` binds the format of the first probe header once. Every event must match that format's keys and values.
 Unsupported headers and mixed-format streams refuse with a line reason.
+`_num` accepts numeric values that a float can hold as finite values.
+It checks timestamps, CPU clocks, durations in both formats, and sample `seconds`.
+A JSON integer beyond that range is refused with its line.
+For an open declaration, the reader can compute elapsed time from a later `t` and `decl-start.t`.
+It refuses an unrepresentable result and names both lines. It ignores a representable negative result.
+`read_probe` also checks the slowest declaration's share of process wall time.
+If that ratio is not finite, the refusal names the declaration's timing line.
+`profile_md` refuses an unrepresentable percentage and names the run and declaration.
+A zero run wall gives a null share.
 **Probe wire format and check_run record format are separate numbers.**
 The existing record formats 1, 2 and 3 keep their sample and identity rules.
 
 Refusal precedence remains:
 
 1. `_record` refuses diagnostic captures and absent or invalid records, including records where `rocq` did not run.
-2. `read_probe` checks output text, probe-line presence, and the record's probe flag.
-3. The shared parser and event fold check the wire header, event fields, sequence numbers, and declaration/phase framing.
+2. `read_probe` checks output text and probe-line presence (`_probe_lines`, shared with `read_native_capture`), then the record's probe flag.
+3. `_fold` binds the wire header's format, then checks each event's fields against it, the sequence numbers, and declaration/phase framing.
 
 `_fold` is record-free and shared with `read_native_capture(stderr_text)`.
 The standalone reader returns `format`, `declarations`, `phases`, `open_phases`, `gc_lines` and `lost_lines`.
@@ -720,7 +729,7 @@ Final result, fuel, heads and deciding stage must agree with the attempts.
 The oracle attempt retains its original fuel site even when the full pass rescues it.
 Known machine steps cannot exceed budget. `CbnWSteps` reports that budget.
 Successful and NoRule attempts have known steps. Other machine failures have unknown steps.
-Durations are finite and nonnegative.
+Durations are finite and nonnegative: `_secs` adds the nonnegative rule to `_num`'s finite-number rule.
 Total conversion seconds include every attempt, and machine seconds include both passes.
 For a sum of `n` independently six-decimal-rounded terms, the tolerance is `(n + 1) * 0.5` microseconds plus 1 ns.
 Copied syntactic/oracle and active-stage seconds must match their attempt exactly.
@@ -749,8 +758,8 @@ The cells use each aggregate's validated stage keys and the format's fixed execu
 Format 3 keeps short/full stages distinct and labels machine reasons and steps `(both machine passes)`.
 An open conversion's format-3 sentence lists completed attempts and the active attempt's own budget, seconds and steps.
 Wire-2 profile cells retain their historical labels and measurements.
-There is no record-bound wire-3 r188 probe fixture yet.
-The mixed-format cell tests use real standalone declarations rather than manufacture candidate grade identity.
+A record-bound wire-3 read needs an actual candidate probe run with its own `record.json` in the private fixture store.
+No test makes one. The mixed-format cell tests read real standalone wire-3 declarations, with no candidate grade identity.
 
 ### Schedule fixture and contract tests
 
@@ -770,6 +779,7 @@ GC captures contain idle waits and runtime collections. Their durations are not 
 | S1–S7 decisions/order, observed budgets, original direct/nested fuel sites, rescues, all attempt seconds and both machine passes | `test_schedule_probe_table` |
 | Complete/capped short/oracle/full snapshots, active attempts without invented answers, totals counted once | `test_schedule_probe_table_gc` |
 | Unsupported/mixed versions, malformed fields/types/numbers/answers, impossible paths and contradictory totals/results/fuel/accounting | `test_schedule_probe_table_refuses_malformed_input` |
+| A time, CPU clock, duration or sample `seconds` beyond the float range refuses with its line through both readers, never as an `OverflowError` | `test_schedule_probe_table_refuses_malformed_input`, `test_read_probe_refuses_a_number_beyond_the_float_range`, `test_read_samples_refuses_seconds_beyond_the_float_range` |
 | Record and diagnostic refusal precede wire checks | `test_read_probe_refuses_its_record_before_reading_format_3_lines`, `test_diagnostic_capture_read_probe_refuses_before_format_3_checks` |
 | Native folds cannot supply row-17 identity evidence | `test_row17_evidence_gives_no_evidence_for_a_standalone_native_fold` |
 | Unchanged declaration admission reads real wire-3 decl-start lines | `test_schedule_probe_admission_reads_real_format_3_decl_start_lines` |
@@ -778,7 +788,8 @@ GC captures contain idle waits and runtime collections. Their durations are not 
 Malformed wire-3 tests mutate copies of real raw captures in memory. They do not alter the private originals.
 The historical `ProbeLines`, record/sample factories, and `test_schedule_record_evidence` sample tests remain separate compatibility cases.
 `test_read_probe_on_the_first_real_probe_run` still reads T2's real wire-2 record, samples and cut output.
-Main compares regenerated t4/t4d reads and reader markdown with the corrected historical baseline.
+After a reader change, use "Rebuilding profile inputs from local raw runs" below.
+Compare the rebuilt t4/t4d reads and markdown with an earlier rebuild from identical raw runs.
 
 ### Evidence and timing failure rules
 
@@ -859,7 +870,7 @@ Source searches for `check_forged`, `check_record`, `outcome_inputs`, `_fake_out
 | Nullable open `wall_s`, declaration `timing_basis`/`timing_line`/`timing_t` | `probe_read.read_probe` ranks only measured declarations; `profile_md` handles unknown values and labels captured bounds; `test_probe_read.py` covers both; completed `slowest` output retains its old fields |
 | `stopped_in.timing_basis` | emitted by `read_probe`; `profile_md` reads declaration timing; `x4_record.row17_evidence` consumes only the unchanged stopped declaration/stuck/quoted fields; `test_x4_record.py` and `test_capture_diagnostics.py` retain those contracts |
 | Unchanged raw records and probe bytes | `check_run.probe_declarations` and `CheckJob.probe_names` parse declaration names independently, not normalized times; `test_check_run.py` and `test_capture_diagnostics.py` also call `read_probe`, with no changed signature |
-| Wire-3 attempt/event keys and four-stage aggregates | `probe_read.parse_line` binds validation to the stream's header. `_fold` is shared by `read_probe` and `read_native_capture`; only the former adds record identity/verdict/censoring |
+| Wire-3 attempt/event keys and four-stage aggregates | `probe_read._fold` binds the stream's format from its header and validates each event against it (`_parse_event`). `_fold` is shared by `read_probe` and `read_native_capture`; only the former adds record identity/verdict/censoring |
 | Wire-2 versus wire-3 summary fields | `_stages`, `_stage_of`, `_whys`, `_steps_text` and `_in_progress` normalize summary access without inventing legacy attempts or budgets. `profile_md` uses those cells |
 | Native wire-3 evidence | `x4_record.row17_evidence` stays unchanged: identity checks reject record-free folds. `object_outcome` remains in grading-tools |
 | Real wire-3 declaration starts | `check_run.probe_declarations`, `CheckJob.probe_names` and `declaration_refusal` stay unchanged. They read declaration names and record identity, not conversion stages or probe versions |

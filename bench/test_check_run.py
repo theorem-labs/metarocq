@@ -31,7 +31,7 @@ import h1
 import podreport
 import private_fixtures
 import render_job
-from test_probe_read import historical
+from test_probe_read import historical, schedule_captures
 
 BENCH = Path(__file__).resolve().parent
 STORE = private_fixtures.root()
@@ -1507,7 +1507,7 @@ def test_schedule_probe_admission_reads_real_format_3_decl_start_lines():
     the admission gate: unchanged, it names exactly the declarations of the ``decl-start`` lines of every real format-3
     capture, whatever the conversion and gc lines between them hold, and it still refuses a probe line that is not
     JSON. A native capture has no record: its standard error is read directly, and no record is made for it."""
-    folder = STORE / "probe" / "schedule-v3"
+    folder = schedule_captures()
     stderrs = sorted(path for request in SCHEDULE_CAPTURES for path in (folder / request).glob("*.stderr")
                      if not path.name.endswith(".off.stderr"))
     assert len(stderrs) == 2 * 19 + 12 + 4  # 18 S-row variants and the tiny SafeCheck twice; 12 and 4 GC captures

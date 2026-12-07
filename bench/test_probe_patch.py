@@ -244,7 +244,7 @@ def _top_level_count(text: str) -> int:
 
 
 def test_the_inputs_are_fs_extraction():
-    assert sorted(F_SHA256) == sorted({rw.file for rw in pp.REWRITES})
+    assert sorted(F_SHA256) == FILES
     assert {name: _sha256((F_SRC / name).read_bytes()) for name in F_SHA256} == F_SHA256
 
 
@@ -313,7 +313,7 @@ def test_the_scanner_counts_brackets_of_code_only(text, balance, lowest, untermi
     )
 
 
-@pytest.mark.parametrize("rw", pp.REWRITES, ids=lambda rw: f"{rw.file}:{rw.name}")
+@pytest.mark.parametrize("rw", REWRITES, ids=lambda rw: f"{rw.file}:{rw.name}")
 def test_each_rewrite_keeps_the_bracket_balance(rw):
     """Each result opens and closes the brackets its text opens and closes, per kind, and closes none further out."""
     assert _rewrite_bracket_errors(rw.before, rw.after) == []
@@ -459,7 +459,7 @@ def _plugin_tree(tmp_path: Path, src: Path) -> Path:
     shutil.copy2(REPO / "template-rocq" / "_PluginProject.in", tmp_path / "template-rocq" / "_PluginProject.in")
     shutil.copy2(PLUGIN / "clean_extraction.sh", plugin / "clean_extraction.sh")
     shutil.copy2(PATCH, plugin / "probe_patch.py")
-    for name in sorted(F_SHA256):
+    for name in FILES:
         extracted = name[0].upper() + name[1:]
         shutil.copy2(src / name, plugin / "src" / extracted)
     return plugin

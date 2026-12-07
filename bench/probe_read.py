@@ -3,16 +3,16 @@
 capture, which has no record; :func:`profile_md`, the ``profile.md`` table of T4 from a list of reads.
 
 The probe lines are ``bench/PROBE.md``'s: ``BET2428-PROBE `` and one JSON object. A run's first probe line declares
-its probe format, 2 (the historical runs) or 3 (the conversion schedule's ordered attempts), and every probe line is
-read against that format alone (:func:`parse_line`). The reader refuses every line the format does not describe: an
-event of another name, a key absent or extra (so a line of the other format), a value of another type or out of its
-list, ``null`` where the table allows none, and in format 3 an attempt path, total, fuel flag, result or step count
-that the line's own attempts contradict. Format 2's events, values and reads are unchanged, and no budget is invented
-for its single machine. The probe format is not the format of ``check_run``'s record, a separate number. Lines of Rocq
-(any line that does not start with the prefix) are the base's output: the verdict is BET-1402's T1
-(``outcome.run_verdict``) over them and the record. The samples are ``check_run``'s sampler's (``samples.jsonl``, or
-the parts ``samples-<n>.jsonl`` joined in order); the record is ``check_run``'s ``record.json``, read by
-``check_run.read_record``, its one reader.
+its probe format, 2 (the historical runs) or 3 (the conversion schedule's ordered attempts); :func:`_fold` binds that
+format, and every probe line is read against it alone. The reader refuses every line the format does not describe: an
+event of another name, a key absent or extra (so a line of the other format), a value of another type, out of its
+list or beyond the float range, ``null`` where the table allows none, and in format 3 an attempt path, total, fuel
+flag, result or step count that the line's own attempts contradict. Format 2's events, values and reads are
+unchanged, and no budget is invented for its single machine. The probe format is not the format of ``check_run``'s
+record, a separate number. Lines of Rocq (any line that does not start with the prefix) are the base's output: the
+verdict is BET-1402's T1 (``outcome.run_verdict``) over them and the record. The samples are ``check_run``'s
+sampler's (``samples.jsonl``, or the parts ``samples-<n>.jsonl`` joined in order); the record is ``check_run``'s
+``record.json``, read by ``check_run.read_record``, its one reader.
 
 Both readers share the fold of the probe lines (:func:`_fold`), which needs no record: each declaration that
 ``check_wf_decls`` started (its seconds, words, collections, heap, stack, stuck constants and conversions; an open one
@@ -93,18 +93,24 @@ def _int(value: object, *, null: bool = False, positive: bool = False) -> None:
 
 
 def _num(value: object, *, null: bool = False) -> None:
+    """A number of seconds: an int or a float, not a bool, that a float holds as a finite value. Each probe-line field
+    that PROBE.md types ``number`` is one, and so are a sample's ``seconds`` and an open declaration's elapsed time
+    (:func:`_fold`). An integer beyond the float range is refused, not raised."""
     if value is None and null:
         return
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _Bad(f"{value!r} is not a number")
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:
+        raise _Bad("seconds is outside the finite numeric range") from None
+    if not finite:
         raise _Bad(f"{value!r} is not a number")
 
 
 def _secs(value: object, *, null: bool = False) -> None:
-    """Format 3's seconds: a finite number, 0 or more."""
-    try:
-        _num(value, null=null)
-    except OverflowError:
-        raise _Bad("seconds is outside the finite numeric range") from None
+    """Format 3's seconds: :func:`_num`'s, and 0 or more."""
+    _num(value, null=null)
     if value is not None and value < 0:
         raise _Bad(f"{value!r} is not a nonnegative number")
 
@@ -409,7 +415,8 @@ EVENT_KEYS = {
 
 
 def _decode_line(text: str) -> dict:
-    """Decode one probe line. Event validation uses the format bound by the stream header."""
+    """Decode one probe line: a JSON object with a text ``ev``. :func:`_fold` validates it against the format that the
+    stream's header binds."""
     try:
         doc = json.loads(text[len(PREFIX) :])
     except ValueError as error:
@@ -417,11 +424,6 @@ def _decode_line(text: str) -> dict:
     if not isinstance(doc, dict) or not isinstance(doc.get("ev"), str):
         raise _Bad("not an object with an ev")
     return doc
-
-
-def parse_line(text: str, fmt: int) -> dict:
-    """Decode and validate one event against the stream's already-bound probe format."""
-    return _parse_event(_decode_line(text), fmt)
 
 
 def _parse_event(doc: dict, fmt: int) -> dict:
@@ -482,29 +484,22 @@ def _parse_event(doc: dict, fmt: int) -> dict:
         _str(doc["result"], among=("ok", "refused"))
         if not isinstance(doc["fuel"], bool):
             raise _Bad("fuel is not a bool")
+        seconds(doc["s"])
+        seconds(doc["syntactic_s"])
+        seconds(doc["machine_s"], null=True)
+        seconds(doc["oracle_s"], null=True)
         if fmt == 2:
-            _num(doc["s"])
-            _num(doc["syntactic_s"])
-            _num(doc["machine_s"], null=True)
-            _num(doc["oracle_s"], null=True)
             _str(doc["machine_answer"], null=True, among=ANSWERS)
             _str(doc["machine_why"], null=True, among=WHYS)
             if doc["machine_why"] is not None and doc["machine_answer"] != "CbnFail":
                 raise _Bad("machine_why is set for an answer other than CbnFail")
             _int(doc["steps"], null=True)
-            refused = doc["result"] == "refused"
-            for side in _HEADS:
-                _head(doc[side], null=True)
-            if refused != (doc["lhs_head"] is not None and doc["rhs_head"] is not None):
-                raise _Bad("lhs_head and rhs_head are not set exactly for a refusal")
-        else:
-            _secs(doc["s"])
-            _secs(doc["syntactic_s"])
-            _secs(doc["machine_s"], null=True)
-            _secs(doc["oracle_s"], null=True)
-            for side in _HEADS:
-                _head(doc[side], null=True)
+        for side in _HEADS:
+            _head(doc[side], null=True)
+        if fmt == 3:
             _conversion(doc)
+        elif (doc["result"] == "refused") != (doc["lhs_head"] is not None and doc["rhs_head"] is not None):
+            raise _Bad("lhs_head and rhs_head are not set exactly for a refusal")
     else:  # gc
         _str(doc["phase"], null=True, among=PHASES)
         _str(doc["decl"], null=True)
@@ -635,34 +630,39 @@ class _Fold(NamedTuple):
     lost_lines: int
 
 
-def _probe_lines(lines: list[str]) -> list[tuple[int, str]]:
-    return [(number, line) for number, line in enumerate(lines, 1) if line.startswith(PREFIX)]
-
-
-def _header_refusal(number: int) -> Refused:
-    return Refused(f"probe line {number} is not the probe line of format {' or '.join(map(str, FORMATS))} at seq 0")
+def _probe_lines(output_text: object) -> tuple[list[str], list[tuple[int, str]]]:
+    """The output's lines, and its probe lines with their line numbers. :class:`Refused` for output that is not text
+    and for output with no probe line (``not a probe run``, 5.4 row 3)."""
+    if not isinstance(output_text, str):
+        raise Refused("the output is not text")
+    lines = output_text.split("\n")
+    probe_lines = [(number, line) for number, line in enumerate(lines, 1) if line.startswith(PREFIX)]
+    if not probe_lines:
+        raise Refused("not a probe run")
+    return lines, probe_lines
 
 
 def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
-    """The fold of a run's probe lines, given with their line numbers in order; no record takes part. :class:`Refused`
-    for a first probe line that is not the probe line of a read format at seq 0, a probe line that does not parse
-    against that format (5.4 row 4, naming its line number), a ``seq`` that does not rise, a second probe line, an end
-    line with no start line or a second start line while one is open (row 5, naming both lines), a conversion line
-    before any declaration's start line (row 9) or of another declaration, and a ``gc`` line of another
-    declaration."""
-    first_number, first_line = probe_lines[0]
-    try:
-        first = _decode_line(first_line)
-        fmt = first.get("format")
-        if first["ev"] != "probe" or type(fmt) is not int or fmt not in FORMATS or first.get("seq") != 0:
-            raise _header_refusal(first_number)
-        first = _parse_event(first, fmt)
-    except _Bad as error:
-        raise Refused(f"probe line {first_number} does not parse: {error}") from None
-    events = [(first_number, first)]
-    for number, line in probe_lines[1:]:
+    """The fold of a run's probe lines, given with their line numbers in order; no record takes part. The first probe
+    line binds the run's probe format, and every probe line is checked against that format alone
+    (:func:`_parse_event`). At each later line but its end line, an open declaration's elapsed time is the ``decl_s``
+    of its own gc line, else the line's ``t`` minus the start line's, kept only when 0 or more. :class:`Refused` for a
+    first probe line that is not the probe line of a read format at seq 0, a probe line that does not parse against
+    that format (5.4 row 4, naming its line number), a ``seq`` that does not rise, an elapsed time that is not
+    :func:`_num`'s finite number (naming its line and the start line), a second probe line, an end line with no start
+    line or a second start line while one is open (row 5, naming both lines), a conversion line before any
+    declaration's start line (row 9) or of another declaration, and a ``gc`` line of another declaration."""
+    first_number = probe_lines[0][0]
+    events = []
+    for number, line in probe_lines:
         try:
-            events.append((number, parse_line(line, fmt)))
+            doc = _decode_line(line)
+            if number == first_number:
+                fmt = doc.get("format")
+                if doc["ev"] != "probe" or type(fmt) is not int or fmt not in FORMATS or doc.get("seq") != 0:
+                    raise Refused(f"probe line {number} is not the probe line of format "
+                                  f"{' or '.join(map(str, FORMATS))} at seq 0")
+            events.append((number, _parse_event(doc, fmt)))
         except _Bad as error:
             raise Refused(f"probe line {number} does not parse: {error}") from None
     keys = EVENT_KEYS[fmt]
@@ -677,9 +677,16 @@ def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
         lost += event["seq"] - previous_seq - 1
         previous_seq = event["seq"]
         ev = event["ev"]
-        if open_decl is not None and ev not in ("probe", "decl-start"):
-            elapsed = event["decl_s"] if ev == "gc" and event["decl"] is not None else round(
-                event["t"] - open_decl["start_t"], 6)
+        if open_decl is not None and ev not in ("probe", "decl-start", "decl-end"):
+            if ev == "gc" and event["decl"] is not None:
+                elapsed = event["decl_s"]
+            else:
+                elapsed = round(event["t"] - open_decl["start_t"], 6)
+                try:
+                    _num(elapsed)
+                except _Bad as error:
+                    raise Refused(f"probe line {number}: the elapsed time since start line {open_decl['start_line']}: "
+                                  f"{error}") from None
             if elapsed >= 0:
                 open_decl.update(wall_s=elapsed, timing_basis="through last captured event",
                                  timing_line=number, timing_t=event["t"])
@@ -742,14 +749,11 @@ def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
 def read_probe(output_text: object, samples_text: object, record: object) -> dict:
     """5.4: the read of one probe run (the module docstring). :class:`Refused` for 5.4's refusals, in this order: a
     diagnostic capture (5.10) and ``no record`` (row 10); output that is not text, ``not a probe run`` (row 3) and probe
-    lines in a run whose record says it is no probe build; then :func:`_fold`'s refusals, the probe header first."""
+    lines in a run whose record says it is no probe build; then :func:`_fold`'s refusals, the probe header first; then a
+    slowest declaration's share of the run's wall that is not :func:`_num`'s finite number, naming its timing line; then
+    :func:`read_samples`'s refusals."""
     doc = _record(record)
-    if not isinstance(output_text, str):
-        raise Refused("the output is not text")
-    lines = output_text.split("\n")
-    probe_lines = _probe_lines(lines)
-    if not probe_lines:
-        raise Refused("not a probe run")
+    lines, probe_lines = _probe_lines(output_text)
     if doc["probe"] is not True:
         raise Refused("probe lines in a run whose record says it is no probe build")
     rocq_lines = [line for line in lines if not line.startswith(PREFIX)]
@@ -773,6 +777,14 @@ def read_probe(output_text: object, samples_text: object, record: object) -> dic
     run_wall = doc["wall_seconds"]
     measured = [d for d in declarations if d["wall_s"] is not None]
     slowest = max(measured, key=lambda d: (d["wall_s"], -d["start_line"])) if measured else None
+    share = None
+    if slowest is not None and run_wall:
+        share = round(slowest["wall_s"] / run_wall, 6)
+        try:
+            _num(share)
+        except _Bad as error:
+            raise Refused(f"probe line {slowest['timing_line']}: the share of {slowest['name']} at {slowest['pos']} in "
+                          f"the run's wall {run_wall}: {error}") from None
     output_bytes = output_text.encode("utf-8")
     run_dir = check_run.run_dir(doc["run_id"]) + doc["pod"] + "/"
     return {
@@ -787,7 +799,7 @@ def read_probe(output_text: object, samples_text: object, record: object) -> dic
         "declarations": declarations,
         "slowest": None if slowest is None else {
             "name": slowest["name"], "pos": slowest["pos"], "wall_s": slowest["wall_s"], "censored": slowest["censored"],
-            "share": None if not run_wall else round(slowest["wall_s"] / run_wall, 6),
+            "share": share,
         },
         "stopped_in": None if stopped is None else {
             "name": stopped["name"], "pos": stopped["pos"], "stuck": stopped["stuck"] or [],
@@ -807,11 +819,7 @@ def read_native_capture(output_text: object) -> dict:
     id, sample, verdict, run directory or censoring, and no declaration is ``censored`` or ``ended by``: the capture's
     stdout and exit status are separate facts that its caller keeps, and ``x4_record.row17_evidence`` gives it no
     evidence. :class:`Refused` for output that is not text, ``not a probe run``, and :func:`_fold`'s refusals."""
-    if not isinstance(output_text, str):
-        raise Refused("the output is not text")
-    probe_lines = _probe_lines(output_text.split("\n"))
-    if not probe_lines:
-        raise Refused("not a probe run")
+    _lines, probe_lines = _probe_lines(output_text)
     fold = _fold(probe_lines)
     return {"format": fold.format, "declarations": fold.declarations, "phases": fold.phases,
             "open_phases": fold.open_phases, "gc_lines": fold.gc_lines, "lost_lines": fold.lost_lines}
@@ -840,6 +848,16 @@ def _s(value: object) -> str:
 
 def _n(value: object) -> str:
     return "-" if value is None else f"{value:,}"
+
+
+def _percent(share: float, what: str) -> str:
+    """``share`` as a percentage with one decimal. :class:`Refused`, naming ``what``, when the percentage is not
+    :func:`_num`'s finite number (a share above about 1.8e306)."""
+    try:
+        _num(share * 100)
+    except _Bad as error:
+        raise Refused(f"{what}: the share {share} as a percentage: {error}") from None
+    return f"{share:.1%}"
 
 
 def _stages(conv: Mapping) -> tuple:
@@ -942,7 +960,8 @@ def profile_md(reads: Sequence[Mapping], *, top: int = 10) -> str:
             _n(len(read["declarations"])), "-" if slow is None else slow["name"] + (" (censored)" if slow["censored"] else ""),
             "-" if slow is None else _s(slow["wall_s"]) + (
                 f" ({decl['timing_basis']})" if decl["timing_basis"] != "decl-end" else ""),
-            "-" if slow is None or slow["share"] is None else f"{slow['share']:.1%}" + (
+            "-" if slow is None or slow["share"] is None else _percent(
+                slow["share"], f"{read['run_id']}, {slow['name']} at {slow['pos']}") + (
                 f" ({decl['timing_basis']})" if decl["timing_basis"] != "decl-end" else ""),
             progress, _stage_of(decl["conv"] if decl else None), _whys(decl["conv"] if decl else None), gc,
             _n(read["memory_peak_bytes"]), _n(stack), _stuck_text(decl["stuck"] if decl else None) + " |",

@@ -25,7 +25,7 @@ import check_run
 import private_fixtures
 import probe_read
 import x4_record as xr
-from test_probe_read import ProbeLines, record_bytes as _record_bytes
+from test_probe_read import ProbeLines, record_bytes as _record_bytes, schedule_captures
 
 BENCH = Path(__file__).resolve().parent
 RECORD_FIXTURES = BENCH / "fixtures" / "record"
@@ -625,7 +625,7 @@ def test_row17_evidence_gives_no_evidence_for_a_standalone_native_fold(capture):
     result names no run id, sample, run directory, output location or verdict, and ``row17_evidence`` gives it no
     evidence (5.5 row 7), even with the object added. The fold still keeps the oracle's original fuel site. The
     captures are the private store's real ones (``probe/schedule-v3/``); no record is made for them."""
-    fold = probe_read.read_native_capture((STORE / "probe" / "schedule-v3" / capture).read_text(encoding="utf-8"))
+    fold = probe_read.read_native_capture((schedule_captures() / capture).read_text(encoding="utf-8"))
     assert set(fold) == {"format", "declarations", "phases", "open_phases", "gc_lines", "lost_lines"}
     assert _evidence(read=fold) == xr.Row17(None, "no evidence")
     assert _evidence(read={**fold, "object": FORM}) == xr.Row17(None, "no evidence")

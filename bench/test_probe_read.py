@@ -519,6 +519,75 @@ def test_read_probe_on_the_first_real_probe_run():
     assert (doc["format"], "sample" in doc, read["sample"], check_run.read_run_id(doc["run_id"]).sample) == (1, False, 1, 1)
 
 
+def _first_line(lines, ev):
+    """The number of the first probe line of the event ``ev`` in ``lines``."""
+    return next(number for number, line in enumerate(lines, 1)
+                if line.startswith(pr.PREFIX) and json.loads(line[len(pr.PREFIX):])["ev"] == ev)
+
+
+@pytest.mark.parametrize(("ev", "field", "value"), [("probe", "t", 10 ** 400), ("decl-start", "cpu", -10 ** 400),
+                                                    ("decl-end", "wall_s", 10 ** 400)],
+                         ids=["header-time", "declaration-cpu-clock", "format-2-duration"])
+def test_read_probe_refuses_a_number_beyond_the_float_range(ev, field, value):
+    """``read_probe`` refuses a JSON integer that no float holds, as ``read_native_capture`` does, in a time, a CPU
+    clock or a format-2 duration: the refusal names its probe line, and no ``OverflowError`` escapes. The input is T2's
+    first real probe run (format 2) and its record; the first line of the event ``ev`` changes in memory."""
+    folder = private_fixtures.root() / pr.REAL_FIXTURE
+    output, record = (folder / "output.txt").read_text(encoding="utf-8"), (folder / "record.json").read_bytes()
+    pr.read_probe(output, "", record)  # the unchanged run reads
+    lines = output.split("\n")
+    number = _first_line(lines, ev)
+    _line(number, _put(field, value=value))(lines)
+    with pytest.raises(pr.Refused,
+                       match=f"^probe line {number} does not parse: seconds is outside the finite numeric range$"):
+        pr.read_probe("\n".join(lines), "", record)
+
+
+def test_read_samples_refuses_seconds_beyond_the_float_range():
+    """A sample's ``seconds`` that no float holds is refused with its line, not raised. The input is T2's real samples,
+    their first line changed in memory."""
+    lines = (private_fixtures.root() / pr.REAL_FIXTURE / "samples.jsonl").read_text(encoding="utf-8").split("\n")
+    lines[0] = json.dumps({**json.loads(lines[0]), "seconds": 10 ** 400})
+    with pytest.raises(pr.Refused, match="^samples line 1 does not read: seconds is outside the finite numeric range$"):
+        pr.read_samples("\n".join(lines))
+
+
+def _first_run_share(wall_s, run_wall):
+    """T2's first real probe run and its record, changed in memory: the first ``decl-end`` line's ``wall_s`` and the
+    record's ``wall_seconds``. Gives the output, the record, that line's number and its declaration's name and
+    position."""
+    folder = private_fixtures.root() / pr.REAL_FIXTURE
+    lines = (folder / "output.txt").read_text(encoding="utf-8").split("\n")
+    number = _first_line(lines, "decl-end")
+    _line(number, _put("wall_s", value=wall_s))(lines)
+    end = json.loads(lines[number - 1][len(pr.PREFIX):])
+    record = json.loads((folder / "record.json").read_bytes())
+    return ("\n".join(lines), json.dumps({**record, "wall_seconds": run_wall}).encode(), number,
+            f"{end['name']} at {end['pos']}")
+
+
+@pytest.mark.parametrize("wall_s", [1e308, 10 ** 308], ids=["float", "integer"])
+def test_read_probe_refuses_a_share_beyond_the_float_range(wall_s):
+    """The slowest declaration's share of the run's wall takes ``_num``'s rule: a finite wall over a finite run wall
+    whose quotient no float holds is refused, naming the declaration's timing line, never read as ``inf``."""
+    output, record, number, decl = _first_run_share(wall_s, 1e-308)
+    with pytest.raises(pr.Refused, match="^" + re.escape(
+            f"probe line {number}: the share of {decl} in the run's wall 1e-308: inf is not a number") + "$"):
+        pr.read_probe(output, "", record)
+
+
+def test_profile_md_refuses_a_share_with_no_finite_percentage():
+    """``profile_md`` writes the share as a percentage, which takes ``_num``'s rule too: the read keeps a finite share
+    above 1, and a percentage of it that no float holds is refused, naming the run and the declaration, never written
+    as ``inf%``."""
+    output, record, _, decl = _first_run_share(1e308, 1.0)
+    read = pr.read_probe(output, "", record)
+    assert read["slowest"]["share"] == 1e308
+    with pytest.raises(pr.Refused, match="^" + re.escape(
+            f"{read['run_id']}, {decl}: the share 1e+308 as a percentage: inf is not a number") + "$"):
+        pr.profile_md([read])
+
+
 # --- format 3: the real schedule captures (plan.md v27, "Probe changes and reader/writer contract") -------------------
 
 SCHEDULE = "probe/schedule-v3/"
@@ -590,7 +659,9 @@ class Capture(NamedTuple):
     events: list
 
 
-def _schedule() -> Path:
+def schedule_captures() -> Path:
+    """The private fixture store's folder of the real format-3 captures, ``probe/schedule-v3/``. A store without it
+    fails the calling test, which names the folder."""
     folder = private_fixtures.root() / SCHEDULE
     if not folder.is_dir():
         pytest.fail(f"the real format-3 captures are not in the private fixture store: add {SCHEDULE} in a new store "
@@ -755,7 +826,7 @@ def test_schedule_fixture_inventory():
     first_run = (private_fixtures.root() / pr.REAL_FIXTURE / "output.txt").read_text(encoding="utf-8")
     header = next(line for line in first_run.splitlines() if line.startswith(pr.PREFIX))
     assert json.loads(header[len(pr.PREFIX):])["format"] == 2
-    folder = _schedule()
+    folder = schedule_captures()
     for request in ROW_REQUESTS:
         rows = folder / request
         listed = _hashes(rows)
@@ -822,7 +893,7 @@ UNUSABLE = {
 def test_schedule_fixture_inventory_refuses_unusable_captures(tmp_path, case):
     """A capture file that is absent, empty, unreadable or of another shape is refused by name, never read as a
     capture. Each case changes a copy, in a temporary folder, of a real S-row capture's files."""
-    source = _schedule() / "rows-request25"
+    source = schedule_captures() / "rows-request25"
     for part in _ROW_FILES:
         (tmp_path / f"S3-Conv{part}").write_bytes((source / f"S3-Conv{part}").read_bytes())
     assert _row(tmp_path, "S3", "Conv").events[0]["format"] == 3  # the unchanged copy reads
@@ -841,7 +912,7 @@ def test_schedule_probe_table(folder, row, side):
     nested fuel site, the full machine's rescue of an ordinary or a fuel error, and the refusals the harness printed.
     The declaration's own counters (its decl-end line, written apart from the convert line) hold every attempt's
     seconds and both machine passes. A native capture has no record: the read has no run, verdict or censoring."""
-    capture = _row(_schedule() / folder, row, side)
+    capture = _row(schedule_captures() / folder, row, side)
     read = pr.read_native_capture(capture.stderr)
     stage, result, fuel, attempts, outcome = S_ROWS[row]
     assert set(read) == {"format", "declarations", "phases", "open_phases", "gc_lines", "lost_lines"}
@@ -902,7 +973,7 @@ def test_schedule_probe_table_gc(mode, side, variant):
     writer's ``decl_steps`` without adding ``conv_steps`` to it. A capped run's open declaration takes the gc line's
     counters, and no conversion is made up for the open attempt."""
     spec = GC_MODES[mode]
-    capture = _gc(_schedule() / spec.request, mode, side, variant)
+    capture = _gc(schedule_captures() / spec.request, mode, side, variant)
     raw = capture.events[3]
     read = pr.read_native_capture(capture.stderr)
     (decl,) = read["declarations"]
@@ -999,6 +1070,17 @@ def _no_conversion(doc):
                conv_lhs_head=None, conv_rhs_head=None)
 
 
+def _times(start, later, *, cut=False):
+    """An edit of an S-row capture: the ``t`` of its decl-start line (3) is ``start`` and that of its convert line (4)
+    is ``later``. With ``cut``, the lines after the convert line are removed, so the declaration stays open."""
+    def edit(lines):
+        _line(3, _put("t", value=start))(lines)
+        _line(4, _put("t", value=later))(lines)
+        if cut:
+            del lines[4:-1]
+    return edit
+
+
 _S1, _S3, _S4, _S5, _S6, _S7 = (f"rows-request25/{row}-Conv.stderr"
                                 for row in ("S1", "S3", "S4", "S5", "S6-direct", "S7-direct"))
 _FULL_CAP, _SHORT_CAP = "gc-request25/gc-full-Conv.cap.stderr", "gc-request25/gc-short-Conv.cap.stderr"
@@ -1067,6 +1149,35 @@ MALFORMED = {
     "an overflowing sum of finite durations": (
         _S4, _line(4, _both(*(_put("attempts", index, "seconds", value=1e308) for index in range(4)))),
         _P4 + "attempt seconds sum is outside the finite numeric range"),
+    "a header time beyond the float range": (_S4, _line(1, _put("t", value=10 ** 400)),
+                                             "probe line 1 does not parse: seconds is outside the finite numeric range"),
+    "a phase CPU clock beyond the float range": (_S4, _line(2, _put("cpu", value=10 ** 400)),
+                                                 "probe line 2 does not parse: seconds is outside the finite numeric "
+                                                 "range"),
+    "a declaration CPU clock below the float range": (_S4, _line(3, _put("cpu", value=-10 ** 400)),
+                                                      "probe line 3 does not parse: seconds is outside the finite "
+                                                      "numeric range"),
+    "a gc line time beyond the float range": (_FULL_CAP, _line(4, _put("t", value=10 ** 400)),
+                                              _P4 + "seconds is outside the finite numeric range"),
+    "a time that is a bool": (_S4, _line(3, _put("t", value=True)), "probe line 3 does not parse: True is not a number"),
+    "a CPU clock as text": (_S4, _line(2, _put("cpu", value="0.5")), "probe line 2 does not parse: '0.5' is not a number"),
+    "a time that is NaN": (_S4, _line(4, _put("t", value=math.nan)), _P4 + "nan is not a number"),
+    "an infinite CPU clock": (_S4, _line(3, _put("cpu", value=-math.inf)),
+                              "probe line 3 does not parse: -inf is not a number"),
+    "an elapsed time beyond the float range, of integer times": (
+        _S4, _times(-10 ** 308, 10 ** 308),
+        "probe line 4: the elapsed time since start line 3: seconds is outside the finite numeric range"),
+    "an elapsed time beyond the float range, of float times": (
+        _S4, _times(-1.7e308, 1.7e308), "probe line 4: the elapsed time since start line 3: inf is not a number"),
+    "a negative elapsed time beyond the float range": (
+        _S4, _times(10 ** 308, -10 ** 308),
+        "probe line 4: the elapsed time since start line 3: seconds is outside the finite numeric range"),
+    "an open declaration's elapsed time beyond the float range, of integer times": (
+        _S4, _times(-10 ** 308, 10 ** 308, cut=True),
+        "probe line 4: the elapsed time since start line 3: seconds is outside the finite numeric range"),
+    "an open declaration's elapsed time beyond the float range, of float times": (
+        _S4, _times(-1.7e308, 1.7e308, cut=True),
+        "probe line 4: the elapsed time since start line 3: inf is not a number"),
     "attempts of another type": (_S4, _line(4, _put("attempts", value=None)), _P4 + "attempts is not a list"),
     "an attempt of another type": (_S4, _line(4, _put("attempts", 1, value=None)), _P4 + "attempt 2 has the keys"),
     "a success without known steps": (_S4, _line(4, _put("attempts", 3, "steps", value=None)),
@@ -1121,12 +1232,14 @@ MALFORMED = {
 @pytest.mark.parametrize("case", list(MALFORMED))
 def test_schedule_probe_table_refuses_malformed_input(case):
     """plan.md v27, ``test_schedule_probe_table``'s failure rows: an unsupported or mixed format, a missing or empty
-    attempt list, a missing or extra field, an unknown stage, a value of another type or below 0, an answer or why out
-    of its list, a skipped, reordered or continued path, and a total, fuel flag, result or step count that the attempts
-    contradict. Each case changes one line of a real capture in memory: the read refuses it, naming the line and the
-    reason, never a zero cost or a result. The unchanged capture reads, and its stored bytes stay unchanged."""
+    attempt list, a missing or extra field, an unknown stage, a value of another type, below 0 or beyond the float
+    range (a time, a CPU clock, a duration, or the elapsed time from a declaration's start line to a later line), an
+    answer or why out of its list, a skipped, reordered or continued path, and a total, fuel flag, result or step count
+    that the attempts contradict. Each case changes lines of a real capture in memory: the read refuses it, naming the
+    line and the reason, never a zero cost, a result or an exception of another type. The unchanged capture reads, and
+    its stored bytes stay unchanged."""
     name, edit, reason = MALFORMED[case]
-    path = _schedule() / name
+    path = schedule_captures() / name
     original = path.read_bytes()
     pr.read_native_capture(original.decode("utf-8"))
     lines = original.decode("utf-8").split("\n")
@@ -1139,7 +1252,7 @@ def test_schedule_probe_table_refuses_malformed_input(case):
 @pytest.mark.parametrize("output", ["absent", "empty", "the harness's stdout"])
 def test_read_native_capture_refuses_an_output_with_no_probe_line(output):
     text = {"absent": None, "empty": "",
-            "the harness's stdout": _file(_schedule() / "rows-request25" / "S4-Conv.stdout")}[output]
+            "the harness's stdout": _file(schedule_captures() / "rows-request25" / "S4-Conv.stdout")}[output]
     reason = "the output is not text" if text is None else "not a probe run"
     with pytest.raises(pr.Refused, match=f"^{reason}$"):
         pr.read_native_capture(text)
@@ -1151,7 +1264,7 @@ def test_read_native_capture_refuses_an_output_with_no_probe_line(output):
 def test_read_probe_refuses_its_record_before_reading_format_3_lines(record, reason):
     """5.4 row 10 comes before every probe-line check: a real format-3 capture, unchanged or with an unsupported
     header, gives the record's refusal. A native capture has no record, and none is made for it here."""
-    text = _file(_schedule() / "rows-request25" / "S7-direct-Conv.stderr")
+    text = _file(schedule_captures() / "rows-request25" / "S7-direct-Conv.stderr")
     for output in (text, text.replace('"format":3', '"format":4', 1)):
         with pytest.raises(pr.Refused, match=f"^{re.escape(reason)}$"):
             pr.read_probe(output, "", record)
@@ -1171,7 +1284,7 @@ def test_profile_cells_of_real_format_2_and_format_3_declarations():
         assert not any("both machine passes" in cell for cell in cells)
 
     def native(name):
-        (decl,) = pr.read_native_capture(_file(_schedule() / name))["declarations"]
+        (decl,) = pr.read_native_capture(_file(schedule_captures() / name))["declarations"]
         return decl
 
     s3 = native("rows-request25/S3-Conv.stderr")
