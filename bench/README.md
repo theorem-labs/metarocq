@@ -806,11 +806,11 @@ test fails; it never skips.
 `read_probe(output_text, samples_text, record)` reads a record-bound probe run (plan.md v20, 5.4, T4 and k1).
 Its inputs are `output.txt`, the samples, and `record.json`, through `check_run.read_record`.
 Samples can be `samples.jsonl` or the `samples-<n>.jsonl` parts joined in order.
-The reader accepts historical probe wire format 2 and the schedule's wire format 3 (plan.md v27, `PROBE.md`).
+The reader accepts wire formats 2/3, the frozen format-4 pre-force census and P1's format-5 shadow diagnostics (`PROBE.md`).
 `_fold` binds the format of the first probe header once. Every event must match that format's keys and values.
 Unsupported headers and mixed-format streams refuse with a line reason.
 `_num` accepts numeric values that a float can hold as finite values.
-It checks timestamps, CPU clocks, durations in both formats, and sample `seconds`.
+It checks timestamps, CPU clocks, historical durations and sample `seconds`; format 5 also requires nonnegative measurements.
 A JSON integer beyond that range is refused with its line.
 For an open declaration, the reader can compute elapsed time from a later `t` and `decl-start.t`.
 It refuses an unrepresentable result and names both lines. It ignores a representable negative result.
@@ -835,6 +835,11 @@ It returns no run id, sample, grade verdict, run directory, output location, or 
 Native stdout and exits 0/124 remain separate capture facts.
 Do not create a check_run record for native captures. `row17_evidence` rejects their folds as `no evidence`.
 `read_or_refusal` remains the record-bound reader's read or `{"refused": <reason>}`.
+Formats 2/3 keep their exact historical result shapes. Format 4 adds only its frozen census fields.
+Format 5 retains effective header controls as `probe`, completed/outside conversions, live GC work,
+allocation/depth counters and capture-only fuel samples. `PROBE.md`, “P1C reader result and refusal boundary”,
+lists every added normalized field. A format-5 fault or sequence gap refuses diagnostic evidence.
+Capture-mode observations stay marked and cannot enter candidate selection.
 BET-1402's `outcome.run_verdict` still owns verdict classification.
 
 Wire format 2 retains its three stages, `machine_answer`, `machine_why`, `steps`, and historical read shape.
@@ -879,6 +884,38 @@ An open conversion's format-3 sentence lists completed attempts and the active a
 Wire-2 profile cells retain their historical labels and measurements.
 A record-bound wire-3 read needs an actual candidate probe run with its own `record.json` in the private fixture store.
 No test makes one. The mixed-format cell tests read real standalone wire-3 declarations, with no candidate grade identity.
+
+### P1 candidate selection: `m2_shadow.py`
+
+P1 is exploratory evidence for choosing a direct bounded measurement, not an R2 exclusion or a
+performance pass. `m2_shadow.decide` is pure; its only valid outcomes are `candidate` and `not measured`.
+Its common grid uses both six-form objects' successful-shadow CPU-weighted 90/99/100% depths,
+crossed with all four approved short budgets. Coverage must reach 2,500 paired machine CPU seconds
+per nomination object. M1 means actual step exhaustion, and unknown M1 preservation blocks nomination.
+The score is only the approved short-cost estimate; omitted calls and alternate fuel paths stay unknown.
+
+```sh
+prlimit --as=2147483648 python3 bench/m2_shadow.py --index "$NORMALIZED_INDEX" --out "$REPORT"
+```
+
+The index names all four real sources, pinned inventory/build/build-Job files, each benchmark Job,
+record/output hashes, optional samples, declared exclusions and the wave's reserved-rerun status.
+The CLI verifies hashes before decoding and uses record-bound `read_probe`; it never invents native
+grade records. Full object names come from the pinned private inventory, not source literals.
+Native controls are rejected rather than sanitized. The existing renderer's explicit pod environment
+does not copy the caller's capture overrides, so no renderer/runner change is needed.
+
+The report retains all grid rows/reasons, raw milestone timing/progress, M1 depths, unknown calls,
+actual allocations and upper-bound equal-key repeat counts. Shadow overhead is measured separately;
+other observer overhead and a milestone speed factor remain unmeasured. A missing record keeps its
+identity and the single-reserved-slot status. A further rerun needs a revised reservation.
+
+See `PROBE.md`, “P1C selection and hash-bound index”, for the exact index/semantic APIs, A1-A18
+test mapping, fixture prerequisites and safe historical versus H1-only commands.
+`test_format5_capture_rows` and `test_decision_rows` were written before their implementations.
+They require real H1 captures and fail explicitly when those inputs are absent; no successful
+format-5 capture is synthesized or added to the historical fixture store.
+
 
 ### Schedule fixture and contract tests
 

@@ -21,6 +21,7 @@ import hashlib
 import json
 import math
 import re
+import os
 from collections import Counter
 from pathlib import Path
 from typing import NamedTuple
@@ -260,7 +261,7 @@ def test_read_probe_row4_a_probe_line_of_format_1():
     w = ProbeLines()
     w.probe(fmt=1)
     w.decl_start("Diag.example.a", 0)
-    with pytest.raises(pr.Refused, match="^probe line 1 is not the probe line of format 2 or 3 at seq 0$"):
+    with pytest.raises(pr.Refused, match="^probe line 1 is not the probe line of format 2 or 3 or 4 or 5 at seq 0$"):
         pr.read_probe(w.text(), "", record_bytes())
 
 
@@ -1101,8 +1102,8 @@ _P4, _P5 = "probe line 4 does not parse: ", "probe line 5 does not parse: "
 #: Each case: a real capture, an edit of its lines, and the start of the refusal. The S4 capture's lines are 1 probe,
 #: 2 phase start, 3 decl-start, 4 convert, 5 decl-end, 6 phase end; a capped GC capture's line 4 is its gc line.
 MALFORMED = {
-    "unsupported header": (_S4, _line(1, _put("format", value=4)),
-                           "probe line 1 is not the probe line of format 2 or 3 at seq 0"),
+    "unsupported header": (_S4, _line(1, _put("format", value=6)),
+                           "probe line 1 is not the probe line of format 2 or 3 or 4 or 5 at seq 0"),
     "a format-2 header over format-3 lines": (_S4, _line(1, _put("format", value=2)), _P4 + "a convert line has the keys"),
     "a format-2 convert line in a format-3 run": (_S4, _line(4, _historical_convert), _P4 + "a convert line has the keys"),
     "a format-2 aggregate in a format-3 run": (_S4, _line(5, _historical_stages),
@@ -1329,3 +1330,296 @@ def test_profile_cells_refuse_an_unknown_aggregate_stage_set():
     malformed["stage_s"] = {"syntactic": 0.0, "unknown": 0.0, "oracle": 0.0}
     with pytest.raises(pr.Refused, match=r"^conversion aggregate has unknown stages: \['oracle', 'syntactic', 'unknown'\]$"):
         pr._stage_of(malformed)
+
+
+# P1C tests precede the reader/selector implementation. No successful wire is made here.
+def format5_folder(*, gc=False):
+    variable = "BET2428_FORMAT5_GC_CAPTURE" if gc else "BET2428_FORMAT5_CAPTURE"
+    value = os.environ.get(variable)
+    if not value or not Path(value).is_dir():
+        target = "capture-gc GC_CAPTURE_DIR=/scratch/out/schedule-probe-gc" if gc else (
+            "capture CAPTURE_DIR=/scratch/out/schedule-probe")
+        pytest.fail(f"Missing real format-5 captures: in the exact P1 H1 build after installation run "
+                    f"BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe {target}; "
+                    f"retain stdout/stderr/exits, commands.txt, source-sha256.txt and raw-sha256.txt; "
+                    f"set {variable} to that downloaded directory. Do not synthesize captures.")
+    return Path(value)
+
+
+def format5_read(stem, *, gc=False):
+    folder = format5_folder(gc=gc)
+    try:
+        return pr.read_native_capture(_file(folder / f"{stem}.stderr"))
+    except Unusable as error:
+        variable = "BET2428_FORMAT5_GC_CAPTURE" if gc else "BET2428_FORMAT5_CAPTURE"
+        pytest.fail(f"{error}; retrieve the exact P1 H1 build's complete retained native capture folder "
+                    f"and set {variable}. Do not synthesize captures.")
+
+
+def _format5_mutate(text, ev, change):
+    """A labelled synthetic malformed event, made only from retained real writer output."""
+    lines = text.splitlines()
+    number = _first_line(lines, ev)
+    doc = json.loads(lines[number - 1][len(pr.PREFIX):])
+    change(doc)
+    lines[number - 1] = pr.PREFIX + json.dumps(doc, separators=(",", ":"))
+    return "\n".join(lines) + "\n"
+
+
+def _historical_exact_reads():
+    root = private_fixtures.root()
+    first = root / pr.REAL_FIXTURE
+    read = pr.read_probe(_file(first / "output.txt"), _file(first / "samples.jsonl"),
+                         _bytes(first / "record.json"))
+    digest = lambda value: hashlib.sha256(value.encode()).hexdigest()
+    assert digest(json.dumps(read, sort_keys=True)) == "51340d9ec0ba9aad5c13e13e2db08959d871840183b406560cafe49fbfe5496d"
+    assert digest(pr.profile_md([read])) == "5fe8dffdcdcd4d1d059463d7dd8bc8f0f0946ab86e4b00996818095db528911f"
+    folder = root / SCHEDULE
+    reads = {str(p.relative_to(folder)): pr.read_native_capture(_file(p))
+             for p in sorted(folder.glob("*/*.stderr")) if not p.name.endswith(".off.stderr")}
+    assert len(reads) == 54
+    assert digest(json.dumps(reads, sort_keys=True)) == "7082bb7eb110e1f2a36950afddafb2c7e4f1919416a4333294986b5479c22cfb"
+    # Format 4 is the frozen PTOOLS reader's exact format-2 fold plus retained envelopes.
+    # Project the real bytes, not a fabricated successful run, to check every normalized field.
+    paths = sorted((root / "probe/preforce-v4").glob("*.stderr"))
+    assert len(paths) > 20
+    for path in paths:
+        if path.name.endswith(".off.stderr"):
+            continue
+        events = [json.loads(line[len(pr.PREFIX):]) for line in _file(path).splitlines()
+                  if line.startswith(pr.PREFIX)]
+        projected = []
+        for event in events:
+            event = dict(event)
+            event.pop("preforce", None)
+            for key in ("preforce_schema", "preforce_env_limit", "preforce_counter_max"):
+                event.pop(key, None)
+            if event["ev"] == "probe":
+                event["format"] = 2
+            projected.append(pr.PREFIX + json.dumps(event))
+        # Format 2 cannot frame a pre-declaration outside conversion. Such lines
+        # have no retained format-2 fold field, so omit them only in this reference
+        # projection, preserve line numbers, and account for the projected seq gaps.
+        removed = 0
+        for i, event in enumerate(events):
+            if event["ev"] == "convert" and event["decl"] is None:
+                projected[i] = ""
+                removed += 1
+        expected = pr.read_native_capture("\n".join(projected))
+        expected["lost_lines"] -= removed
+        expected["format"] = 4
+        expected["preforce"] = {"schema": 1, "env_limit": 256,
+                               "counter_max": events[0]["preforce_counter_max"], "outside": None}
+        for declaration in expected["declarations"]:
+            relevant = [(n, e) for n, e in enumerate(events, 1)
+                        if declaration["start_line"] < n <= (declaration["end_line"] or len(events))
+                        and "preforce" in e and e["ev"] in ("convert", "gc", "decl-end")
+                        and (e.get("decl", e.get("name")), e.get("pos")) ==
+                        (declaration["name"], declaration["pos"])]
+            declaration.update(preforce=relevant[-1][1]["preforce"] if relevant else None,
+                               preforce_line=relevant[-1][0] if relevant else None)
+            for conversion in declaration["conversions"]:
+                conversion["preforce"] = events[conversion["line"] - 1]["preforce"]
+            if declaration["last_gc"] is not None:
+                gc = declaration["last_gc"]
+                gc["preforce"] = events[gc["line"] - 1]["preforce"]
+        for phase in expected["phases"]:
+            phase["preforce"] = events[phase["end_line"] - 1]["preforce"]
+        for n, event in enumerate(events, 1):
+            if "preforce" in event and (event["ev"] == "phase" or event.get("decl") is None
+                                       and event["ev"] != "decl-end"):
+                expected["preforce"]["outside"] = {"line": n, "envelope": event["preforce"]}
+        assert pr.read_native_capture(_file(path)) == expected, path.name
+    # Supplemental malformed census envelopes still use real frozen bytes.
+    text = _file(root / "probe/preforce-v4/P5.stderr")
+    for change, reason in ((_put("preforce", "declaration", "visits", value=True), "whole number"),
+                           (_put("preforce", "pending", value=True), "only a gc"),
+                           (_drop("preforce", "conversion_index"), "keys")):
+        with pytest.raises(pr.Refused, match=reason):
+            pr.read_native_capture(_format5_mutate(text, "decl-end", change))
+
+
+def test_historical_exact_reads():
+    """Safe record/native-file replay only: exact formats 2/3 and frozen format-4 fields."""
+    _historical_exact_reads()
+
+
+def test_format5_capture_rows():
+    """F1-F7, identities, live work, malformed fields and exact historical reads; H1's approved node."""
+    _historical_exact_reads()
+    folder, gc_folder = format5_folder(), format5_folder(gc=True)
+    for directory in (folder, gc_folder):
+        listed = _hashes(directory)
+        assert {"commands.txt", "source-sha256.txt"} <= listed
+    assert _exit(folder / "tiny.exit") == 0
+    tiny = pr.read_native_capture(_file(folder / "tiny.stderr"))
+    assert tiny["format"] == 5 and tiny["probe"]["capture"] is False
+    assert tiny["probe"]["short_steps"] is None and tiny["probe"]["oracle_cut_s"] == 1800
+    assert tiny["probe"]["shadow_threshold_s"] == 1 and tiny["probe"]["shadow_cut_s"] is None
+    for side in SIDES:
+        for row, (stage, result, fuel, attempts, outcome) in S_ROWS.items():
+            stem = f"{row}-{side}"
+            read = format5_read(stem)
+            (call,) = read["declarations"][0]["conversions"]
+            assert (call["stage"], call["result"], call["fuel"]) == (stage, result, fuel)
+            assert tuple((a["stage"], a["answer"], a["why"]) for a in call["attempts"]) == attempts
+            assert _file(folder / f"{stem}.stdout") == f"{row} {side} {outcome}\n"
+            assert read["probe"]["short_steps"] == 1_000_000
+            for a in call["attempts"]:
+                if a["stage"] in pr.MACHINE_STAGES:
+                    assert a["budget"] == OBSERVED_BUDGETS[a["stage"]]
+        for row, answer in (("F1", "accepted"), ("F2", "error"), ("F3", "cut"), ("F4", "cut")):
+            stem = f"{row}-{side}"
+            assert _exit(folder / f"{stem}.exit") == 0
+            assert _file(folder / f"{stem}.stdout") == f"{row} {side} Checked\n"
+            read = format5_read(stem)
+            assert read["format"] == 5 and read["probe"]["capture"] is True
+            assert not {"run_id", "sample", "object", "ended", "run_dir"} & set(read)
+            (declaration,) = read["declarations"]
+            (call,) = declaration["conversions"]
+            assert (call["idx"], type(call["key"]), call["result"], call["fuel"]) == (0, int, "ok", False)
+            assert call["attempts"][0]["cpu_s"] is None
+            assert call["attempts"][0]["minor_words"] is call["attempts"][0]["major_words"] is None
+            if row == "F4":
+                assert [a["answer"] for a in call["attempts"]] == ["different", "CbnFail", "cut", "CbnYes"]
+                assert call["attempts"][1]["why"] == "CbnWSteps"
+                assert call["attempts"][1]["budget"] == call["attempts"][1]["steps"] == 0
+                assert call["stage"] == "full-machine" and call["shadow"] is None
+                oracle = call["attempts"][2]
+                assert declaration["conv"]["machine"]["runs"] == 2
+            else:
+                assert [a["answer"] for a in call["attempts"]] == ["different", "CbnYes"]
+                assert call["attempts"][1]["budget"] == 2_000_000_000
+                assert call["stage"] == "short-machine"
+                oracle = call["shadow"]
+                assert declaration["conv"]["machine"]["runs"] == 1
+                assert declaration["conv"]["decided"]["oracle"] == {"n": 0, "s": 0}
+                assert declaration["conv"]["stage_s"]["oracle"] == 0
+            assert (oracle["answer"], oracle["cut"], oracle["why"]) == (
+                answer, answer == "cut", "cpu-limit" if answer == "cut" else None)
+            assert pr._sums_to(call["s"], [a["seconds"] for a in call["attempts"]])
+            for a in call["attempts"][1:] + ([call["shadow"]] if call["shadow"] else []):
+                assert a["cpu_s"] >= 0 and type(a["minor_words"]) is type(a["major_words"]) is int
+            if answer == "cut":
+                assert [oracle[k] for k in ("conversion_depth", "reduction_depth", "conversion_units",
+                                            "reduction_units", "timer_checks")] == [0, 0, 0, 0, 1]
+            if row == "F1":
+                assert oracle["conversion_depth"] > 0 and oracle["conversion_units"] > 0
+            # F6: the very same checker outcome, without any diagnostic event.
+            assert _bytes(folder / f"{stem}.off.stdout") == _bytes(folder / f"{stem}.stdout")
+            assert _exit(folder / f"{stem}.off.exit") == 0
+            assert _bytes(folder / f"{stem}.off.stderr", empty=True) == b""
+        fuel = format5_read(f"F5-{side}")
+        assert fuel["declarations"] == [] and fuel["outside_conversions"] == []
+        samples = {e["sample"]: e["oracle"] for e in fuel["fuel_samples"]}
+        assert len(samples) == 18
+        for dimension in ("conversion", "reduction"):
+            other = "reduction" if dimension == "conversion" else "conversion"
+            for n in (7, 8, 9, 4095, 4096, 4097):
+                a = samples[f"{dimension}-{n}"]
+                assert (a["answer"], a["cut"], a[f"{dimension}_depth"], a[f"{dimension}_units"],
+                        a[f"{other}_depth"], a[f"{other}_units"], a["timer_checks"]) == (
+                            "accepted", False, n, n, 0, 0, 1 + n // 4096)
+        assert (samples["siblings"]["conversion_depth"], samples["siblings"]["conversion_units"]) == (2, 3)
+        assert [samples["nested-reducer"][k] for k in ("conversion_depth", "conversion_units",
+                                                      "reduction_depth", "reduction_units")] == [8, 8, 9, 16]
+        for name in ("after-exception", "after-critical"):
+            assert (samples[name]["answer"], samples[name]["conversion_units"]) == ("accepted", 7)
+        assert [samples["entry-cut"][k] for k in ("answer", "cut", "conversion_depth", "conversion_units",
+                                                 "reduction_units", "timer_checks")] == ["cut", True, 0, 0, 0, 1]
+        assert [samples["caught-cut"][k] for k in ("answer", "cut", "conversion_depth", "conversion_units",
+                                                  "reduction_units", "timer_checks")] == ["cut", True, 4095, 4096, 0, 2]
+        for setting, limit in (("unset", 1800), ("zero", 0), ("positive", 2.5)):
+            stem = f"F7-{setting}-{side}"
+            assert _exit(folder / f"{stem}.exit") == 0
+            assert _file(folder / f"{stem}.stdout") == f"F7 {side} Checked\n"
+            assert format5_read(stem)["probe"]["oracle_cut_s"] == limit
+        for setting in ("empty", "negative", "nan", "infinite", "malformed"):
+            stem = f"F7-{setting}-{side}"
+            assert _exit(folder / f"{stem}.exit") != 0
+            assert _bytes(folder / f"{stem}.stdout", empty=True) == b""
+            with pytest.raises(pr.Refused, match="not a probe run"):
+                format5_read(stem)
+        expected = [tuple(map(int, line.split())) for line in _file(folder / f"identity-{side}.stdout").splitlines()]
+        identity = format5_read(f"identity-{side}")
+        calls = identity["declarations"][0]["conversions"]
+        assert [idx for idx, _ in expected] == list(range(6))
+        assert {1, 2, 3, 4} <= {c["idx"] for c in calls}
+        assert [(c["idx"], c["key"]) for c in calls] == [expected[c["idx"]] for c in calls]
+        assert expected[1][1] == expected[2][1]
+        for row in ("sampling-ok", "sampling-fail"):
+            stem = f"{row}-{side}"
+            assert _exit(folder / f"{stem}.exit") == 0
+            assert _file(folder / f"{stem}.stdout").splitlines() == [
+                "begin propagated cleaned", "machine propagated cleaned", "final propagated cleaned"]
+            with pytest.raises(pr.Refused, match="observer_fault"):
+                format5_read(stem)
+        for mode in ("gc-short", "gc-oracle", "gc-full", "gc-shadow"):
+            for variant, status in (("cap", 124), ("end", 0)):
+                stem = f"{mode}-{side}.{variant}"
+                assert _exit(gc_folder / f"{stem}.exit") == status
+                read = format5_read(stem, gc=True)
+                (d,) = read["declarations"]
+                gc = d["last_gc"]
+                assert gc["conv_stage"] == {"gc-short": "short-machine", "gc-oracle": "oracle",
+                                            "gc-full": "full-machine", "gc-shadow": "short-machine"}[mode]
+                assert (d["end_line"] is None, len(d["conversions"])) == (variant == "cap", int(variant == "end"))
+                if mode == "gc-shadow":
+                    assert gc["active_attempt"] is None and gc["shadow"]["answer"] is None
+                    assert gc["shadow"]["why"] is None and gc["conv_stage_s"] == 0
+                    assert gc["attempts"][1]["answer"] == "CbnYes"
+                    assert gc["idx"] == 0 and type(gc["key"]) is int
+                    assert gc["decl_conv"]["machine"]["runs"] == 1
+                    assert gc["conv_steps"] == gc["attempts"][1]["steps"]
+                    assert pr._sums_to(gc["conv_s"], [a["seconds"] for a in gc["attempts"]])
+                    # The profile must not mistake the closed machine for an active one.
+                    assert "shadow" in pr._in_progress(gc)
+                else:
+                    assert gc["active_attempt"]["answer"] is gc["active_attempt"]["why"] is None
+                    assert gc["shadow"] is None
+    real = _file(folder / "F1-Conv.stderr")
+    malformed = [
+        ("probe", _put("capture", value=1), "capture"),
+        ("probe", _put("timer_interval", value=4095), "timer_interval"),
+        ("convert", _drop("key"), "keys"),
+        ("convert", _put("key", value=None), "key"),
+        ("convert", _put("idx", value=True), "whole number"),
+        ("convert", _put("idx", value=10 ** 400), "integer range"),
+        ("convert", _put("unexpected", value=0), "keys"),
+        ("convert", _put("decl", value="another.declaration"), "open declaration"),
+        ("convert", _put("attempts", 0, "cpu_s", value=0), "syntactic"),
+        ("convert", _put("attempts", 1, "cpu_s", value=None), "number"),
+        ("convert", _put("attempts", 1, "cpu_s", value=10 ** 400), "finite"),
+        ("convert", _put("attempts", 1, "minor_words", value=-1), "whole number"),
+        ("convert", _put("attempts", 1, "major_words", value=False), "whole number"),
+        ("convert", _put("attempts", 1, "minor_words", value=10 ** 400), "finite"),
+        ("convert", _put("shadow", "conversion_depth", value=None), "whole number"),
+        ("convert", _put("shadow", "conversion_units", value=-1), "whole number"),
+        ("convert", _put("shadow", "conversion_depth", value=True), "whole number"),
+        ("convert", _put("shadow", "timer_checks", value=0), "timer_checks"),
+        ("convert", _put("shadow", "cut", value=True), "cut"),
+        ("convert", _put("shadow", "answer", value=None), "answer"),
+        ("convert", _put("shadow", "seconds", value=math.nan), "number"),
+        ("convert", _put("s", value=1000000), "sum"),
+        ("convert", _put("shadow", value=None), "key"),
+        ("convert", _put("observer_fault", value=True), "observer_fault"),
+        ("convert", _put("seq", value=50), "lost"),
+    ]
+    for event, change, reason in malformed:
+        with pytest.raises(pr.Refused, match=reason):
+            pr.read_native_capture(_format5_mutate(real, event, change))
+    for text in (None, "", "not output", pr.PREFIX + "{"):
+        with pytest.raises(pr.Refused):
+            pr.read_native_capture(text)
+    # A6: a second completed line reusing an index (not just a repeated seq).
+    lines = real.splitlines()
+    number = _first_line(lines, "convert")
+    duplicate = json.loads(lines[number - 1][len(pr.PREFIX):])
+    duplicate["seq"] += 1
+    for i in range(number, len(lines)):
+        event = json.loads(lines[i][len(pr.PREFIX):])
+        event["seq"] += 1
+        lines[i] = pr.PREFIX + json.dumps(event)
+    lines.insert(number, pr.PREFIX + json.dumps(duplicate))
+    with pytest.raises(pr.Refused, match="idx"):
+        pr.read_native_capture("\n".join(lines))

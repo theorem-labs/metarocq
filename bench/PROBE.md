@@ -426,7 +426,7 @@ uv run --with pytest --no-project pytest -p no:cacheprovider \
   bench/test_extraction_compare.py::test_clean_comparison_rows
 ```
 
-The reader/selector slice must be present before submission. The build never skips its required nodes.
+The reader/selector slice is required before submission. The build never skips its required nodes.
 Run the existing patch/native checks below with F's retained clean extraction available as well.
 Source-level checks do not establish native interface, type or link correctness.
 
@@ -449,13 +449,172 @@ The reader/selector and clean-comparison/publication slices are separate from P1
 | Actual native conversion and F5 factory callers | `bench/schedule_probe/schedule_probe.ml` |
 | Phase callers | `g_metarocq_safechecker.mlg`, extracted `safeTemplateCheckerEta` |
 | Patch CLI caller | `clean_extraction.sh`, including `BET2428_CLEAN_SNAPSHOT` after cleanup |
-| Format-5 validation/normalization | P1B: `bench/probe_read.py`, `test_probe_read.py::test_format5_capture_rows` |
-| Candidate selection (capture mode refused) | P1B: `bench/m2_shadow.py`, `test_m2_shadow.py::test_decision_rows` |
+| Format-5 validation/normalization | P1C: `bench/probe_read.py`, `test_probe_read.py::test_format5_capture_rows` |
+| Candidate selection (capture mode refused) | P1C: `bench/m2_shadow.py`, `test_m2_shadow.py::test_decision_rows` |
 | Clean recovery/snapshot/comparison and immutable publication | `extraction_compare.py`, `probe_patch.py`, `build/build.sh`, and their focused tests |
 
 Stored formats 2, 3 and 4 retain their bytes and decoding. Historical format-2 semantics are
 in [8bb102f3's protocol](https://github.com/theorem-labs/metarocq/blob/8bb102f33bdd89d3b0aebd301e3f484cac7c705d/bench/PROBE.md);
 format-3 semantics and its frozen native captures are in
 [925fb26e's protocol](https://github.com/theorem-labs/metarocq/blob/925fb26e8372e84045fdc78f6b4c0547503b3595/bench/PROBE.md).
-Format 4 is the separate pre-force census. A format-5 writer is not evidence that any current
-reader accepts it: the later reader slice must add that support without reinterpreting history.
+Format 4 is the separate pre-force census, decoded by the frozen PTOOLS reader slice
+`bccb14560d8d1cee77e5645824df06884d870f63`. Format 5 adds diagnostics without changing those
+historical normalized result shapes. Native execution and compilation still require the real H1 evidence.
+
+## P1C reader result and refusal boundary
+
+`read_probe(output_text, samples_text, record)` and `read_native_capture(output_text)` keep their
+signatures. The former still validates the actual `check_run.read_record` bytes and applies T1 to
+non-probe output. The latter has no record, run/sample/object identity, verdict, locations or censoring.
+Do not attach a manufactured grade record to a native fold. Capture mode is separate from record
+identity: even the tiny non-capture native fold is not a grade observation.
+
+Formats 2/3 keep every historical normalized field. Format 4 adds only its frozen `preforce` object,
+per-declaration envelope/line, conversion/GC envelopes and phase-end envelopes. Its faults, pending
+updates and overflows retain their original meanings. The lock now names the existing historical
+store `6d5a05aad6bdc2b1a956f6eeb07c4068af8a55d93796cc3a555ce1594bd20d39`; all older members
+remain in that store. No new native capture is claimed to exist in it.
+
+For format 5, both readers additionally return:
+
+| Normalized field | Exact source |
+| --- | --- |
+| `format:5`, `probe` | Header fields except `ev`, `seq`, `t`; effective controls and writer identity retained |
+| `declarations[].conversions[]` | Completed conversion fields unchanged, plus original input line |
+| `declarations[].last_gc` | Last actual snapshot, including completed `attempts`, nullable `active_attempt`, separate `shadow`, `idx` and `key` |
+| `outside_conversions[]`, `outside_gc` | Corresponding outside-declaration observations; `outside_epoch` separates indices reset at each phase-end flush |
+| `phases[].outside`, `phases[].outside_epoch` | Actual normal aggregate of that flush and its index namespace |
+| `fuel_samples[]` | Capture-only `{sample, oracle, line}`; not conversions, machine pairs or grade observations |
+
+Attempts keep the wire fields, seconds, CPU seconds, integer words, depths, units, reasons and cut
+status; the reader invents none. Syntactic CPU/words remain null. Keys remain null until an oracle
+was reached. Closed machines stay completed while a shadow is active; `active_attempt` is then null.
+Open shadow and normal work remain unknown, even when a later declaration has not been reached.
+
+Every key/type/null, stage path, normal sum and cut flag is checked. Format-5 integer counters must
+fit H1's OCaml integer range; word totals must be finite integers. Sequence gaps or observer faults
+refuse diagnostic evidence. Reused declaration-local indices, inconsistent keys/completed attempts,
+missing paired machines and contradictory normal aggregates refuse too. With `all:true`, normal
+aggregates must match all printed completed calls; otherwise they must cover the observed subset.
+Shadow work never enters those sums. Historical lost-line handling is unchanged.
+
+The two live wall readings on a GC line are independent: `conv_stage_s` is sampled before rendering
+`active_attempt.seconds`. They are not copied aliases and need not be equal. `conv_s` sums completed
+normal seconds plus `conv_stage_s`, not the later sample and not the shadow. Six-decimal rounding
+allows one microsecond of ambiguity when comparing independently rounded CPU and threshold values.
+This wire-rounding allowance is not a selection-score tolerance. Oracle cut checks do not bound the
+time between requests or the time needed to return after a cut.
+
+## P1C selection and hash-bound index
+
+```sh
+prlimit --as=2147483648 python3 bench/m2_shadow.py --index "$NORMALIZED_INDEX" --out "$REPORT"
+```
+
+`REPORT` is a new JSON file. Exit 0 means the report was written, not a performance pass.
+Exit 1 names a refusal on stderr. An absent/unreadable/hash-mismatched/malformed input never becomes
+a zero score. Input-size and execution-placement rules apply externally; the helper adds no size gate.
+
+The format-1 index has exactly these keys:
+
+```text
+format: 1
+objects: {path, sha256}
+build: {path, sha256}
+build_manifest: {path, sha256}
+runs: [{object, run_id, sample, status, record, output, samples, manifest}, ...]
+exclusions: [{object, reason}, ...]
+reserved_rerun_used: boolean
+```
+
+Every file reference is `{path, sha256}` with a full 64-hex digest. Relative paths resolve beside the
+index. `objects` is the real pinned r188 `objects.json`, not a copied task inventory in source.
+The four approved plan labels are resolved to their unique actual inventory names by suffix.
+`runs[].object` is that full real name; the report retains it with record/run/sample identity.
+The semantic decision uses the plan labels `directed_both_ca_total`, `fuzzdecoder_both_cb_total`,
+`fuzzdecoder_both` and `json_fuzzer_both_ca_total`. No raw record or object name is rewritten.
+
+`build` is the selected immutable attempt's actual `build.json`. `build_manifest` is its exact rendered
+P1 build Job, with the same commit/image, no patch and schedule capture enabled. Each `manifest` is
+the actual one-object benchmark Job: sample 1, full object, no profile/declaration/planted control,
+19,780-second cap and 21,580-second deadline. Its pinned `BET2428_CONFIG` supplies build, tree,
+inventory, driver and child-environment identity. All four entries must share those inputs. Record
+fields, Job/intent, full output hash and build.json hash must agree with those manifests.
+These are trusted provenance inputs, not cryptographic proof that a remote machine ran the code.
+
+`status` is `finished`, `lost`, `no finished record` or `excluded`. `finished` requires real `record`
+and `output` references. `samples` is null when absent, otherwise one pinned file (join real sampler
+parts in order and pin the joined bytes). Absent samples keep `no samples`; they are not zero memory.
+Other statuses require a null record, retain the planned identity and any available pinned
+output/samples, and cannot contribute scores. Declared exclusions must exactly match the entries
+whose status is `excluded`; their reasons stay in the report. All four sources must be listed.
+
+The CLI uses `read_probe`, never the native reader, for finished runs. It refuses capture headers,
+capture-only controls in benchmark Jobs, unverified inherited `envFrom`, non-default limits and
+an evaluated short budget other than 2e9. The existing renderer emits explicit pod variables and
+does not forward the caller's capture variables. Its opam child inherits that pod environment.
+No renderer/runner sanitization or new retry is added. A deterministic input/probe defect needs
+repair, not another attempt hidden by a default.
+
+`decide(runs, reserved_rerun_used=False)` accepts only semantic observations: `object` (plan label),
+opaque `identity`, `status`, `capture`, `calls`, `open_calls`, `unknown` and `milestone`. Calls are
+parsed completed conversions; open calls are last GC snapshots not already completed. Unknown
+entries name `cause` and `savings:"unknown"`. Tests explicitly label semantic perturbations as
+synthetic; the CLI does not accept that representation in place of raw record-bound input.
+
+Only the first two objects nominate. Each contributes CPU-weighted successful-shadow 90/99/100%
+depths to a common union in each dimension. The full Cartesian grid crosses those dimensions with
+budgets 1e6/3e6/1e7/2.6e7. An empty dimension gives no rows. Each object needs at least 2,500 observed
+paired machine CPU seconds. Route only `n>b`; estimate its short cost as `m*b/n`. Successful shadows
+fitting both `K<=D` depths contribute `m-o-m*b/n`; other observed routed calls contribute `-m*b/n`.
+Divide by observed paired machine CPU. Decimal wire values use exact rational arithmetic for the
+43.9%/37.2% comparisons and tie ordering; no score tolerance is added.
+
+M1 means actual `CbnWSteps`, not every machine failure. Every observed M1 success across all four
+objects must fit both candidate depths. M1 cut/error/fuel/open preservation is unknown and blocks
+nomination. A common eligible row with greatest minimum score wins; ties prefer smaller conversion
+depth, smaller reduction depth, then larger short budget. Valid evidence returns only `candidate`
+or `not measured`. Neither excludes alternate fuel paths, unsampled settings, omitted/censored
+work or a short pass cheaper than the estimate. Both `exclusion` and `performance_pass` are false.
+
+The report keeps every grid row/reason, all sources, M1 depths, unknown calls, actual allocation
+counters and equal-key candidate-repeat pair counts within/across declarations. Raw milestone
+declaration progress/timing and completed shadow overhead are labelled diagnostic measurements.
+Other observer overhead and a milestone speed factor remain null; there is no fabricated measured
+factor from a shadow-perturbed run. A lost run retains its identity and the wave's single reserved
+rerun-slot status. Using that slot does not authorize a further rerun.
+
+### Acceptance rows and prerequisites
+
+`test_format5_capture_rows` checks F1-F7 through the reader at Conv and Cumul, F5's 7/8/9 and
+4095/4096/4097 depths/units/timer cadence, entry/sticky cuts, exception cleanup observations,
+identity indexing/keys, all four end/cap GC modes and negative sampling captures. It also checks
+historical normalized output and malformed copies of real events. It imports no patch-test module.
+
+`test_decision_rows[A1]` covers missing/invalid input and CLI file/control refusals; `[A2]` lost
+identity/reservation; `[A3]` capped prefixes; `[A4]` cut/error/fuel and short-cost deduction;
+`[A5]` open/unreached work; `[A6]` paired machine/index/fault/capture/identity defects; `[A7]`
+2499/2500/2501; `[A8]` N-.001/N/N+.001; `[A9]` K=D-1/D/D+1; `[A10]` M1 depth and actual
+exhaustion reason; `[A11]` M1 cut/open; `[A12]` common nomination, all tie breaks and weighted
+quantiles; `[A13]` finite-grid failure; `[A14]` incompleteness; `[A15]` omitted savings;
+`[A16]` alternate paths; `[A17]` out-of-grid settings/common Cartesian union; `[A18]` cost
+uncertainty and at/below-budget routing. No row can produce exclusion or a performance pass.
+
+The two new nodes require `BET2428_FORMAT5_CAPTURE` and `BET2428_FORMAT5_GC_CAPTURE` from the
+same real H1 build; missing artifacts fail with retrieval instructions, never skip. Historical
+fixtures need the final locked store through `BET2428_PRIVATE_FIXTURES`. Record-bound historical
+verdicts need `BET2428_GT_E68F`. The approved four-node H1 command above additionally needs
+`BET2428_BASE_ARCHIVE`, `BET2428_BASE_PATCH`, `BET2428_BASE_CLEAN` and
+`BET2428_CANDIDATE_EXTRACTED_SRC` as build.sh already supplies. It needs no
+`BET2428_EXTRACTED_SRC`, because it does not import `test_probe_patch.py`.
+
+Safe focused historical check for the parent (one process, no native execution):
+
+```sh
+BET2428_PRIVATE_FIXTURES="$HISTORICAL_STORE" BET2428_GT_E68F="$GT_E68F" \
+prlimit --as=2147483648 uv run --with pytest --no-project pytest -p no:cacheprovider \
+  bench/test_probe_read.py::test_historical_exact_reads
+```
+
+Native capture, the approved four-node command and all extraction/Rocq/OCaml work remain H1-only.
+Real reader/selector success is unverified until those retained captures exist and the parent runs it.
