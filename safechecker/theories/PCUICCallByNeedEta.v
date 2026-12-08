@@ -10,9 +10,10 @@ Import CanonicalTries.
 
 (** * ETA-COPY (wip/etak-port1-ship-2026-10-30): the η environment's copy of [PCUICCallByNeed]
 
-  The text of integ-all8's [safechecker/theories/PCUICCallByNeed.v] (1a92b56c) with one rule that
-  base does not have, the same-suspension guard [cbn_susp_same].  Apart from this header, the file
-  differs from that text in exactly four places, which a re-copy from base must apply again:
+  The text of this tree's [safechecker/theories/PCUICCallByNeed.v] (integ-all8's, 1a92b56c, with the
+  [cbn_bind] fix of 4f609792) with one rule that base does not have, the same-suspension guard
+  [cbn_susp_same].  Apart from this header, the file differs from that text in exactly four places,
+  which a re-copy from base must apply again:
   - the import line above: [PCUICWfEnvEta] in place of [PCUICWfEnv];
   - the machine comment below: the sentence "Same suspension: ..." that ends its bullet "Same
     code";
@@ -36,8 +37,8 @@ Import CanonicalTries.
   Its soundness over [welltypedE] is [PCUICCallByNeedSoundEta.cbn_conv_soundE_proved], from the η
   copies of base's proof files ([PCUICCallByNeedEtaSoundHookProof.convert_cbn_sound]); the guard's
   case is [PCUICCallByNeedEtaSoundConv.cbn_susp_same_sound].  Check that this file is still the
-  copy: lanes/check-time/eta-recopy/eta-recopy-check.sh, which, where it runs, must allow the four
-  differences above; the proof copies: their header (ETA-COPY) and
+  copy: [diff safechecker/theories/PCUICCallByNeed.v safechecker/theories/PCUICCallByNeedEta.v]
+  shows only this header and the four places above; the proof copies: their header (ETA-COPY) and
   [PCUICCallByNeedEtaSoundHookProof]'s list of what they change. *)
 
 (** * Call-by-need conversion fast path

@@ -205,13 +205,14 @@ Definition s11_miss1 : cbn_haddr := CbnHAddr s11_s.(cbn_st_next).
 Definition s11_miss2 : cbn_haddr := CbnHAddr (Pos.succ s11_s.(cbn_st_next)).
 Definition s11 (a1 a2 : cbn_haddr) : ss_in := (a1, a2, s11_s).
 
-(** S13, S14, S15 and S16: a pair on which the guard is true, environment [[ss_x0]]. S13 sets the
-  steps left, S14 the collector's room; S16 renames the pair. *)
+(** S13, S14 and S16: the pair [s13_base] on which the guard is true, environment [[ss_x0]]. S13
+  sets the steps left, S14 the collector's room; S16 renames the pair. *)
 Definition s13_base : ss_in :=
   ss_pair (CbnCSusp [CbnSAddr ss_x0] 1 0 (ss_code 0)) (CbnCSusp [CbnSAddr ss_x0] 1 0 (ss_code 0)).
 Definition s13 (n : N) : ss_in :=
   (ss_a1 s13_base, ss_a2 s13_base, ss_with_steps n (ss_st s13_base)).
 Definition s14 : ss_in := (ss_a1 s13_base, ss_a2 s13_base, ss_with_room 0%N (ss_st s13_base)).
+(** S15: a pair on which the guard is true, environment [[ss_x0; ss_x1]]. *)
 Definition s15 : ss_in :=
   ss_pair (CbnCSusp [CbnSAddr ss_x0; CbnSAddr ss_x1] 2 0 (ss_code 0))
     (CbnCSusp [CbnSAddr ss_x0; CbnSAddr ss_x1] 2 0 (ss_code 0)).
