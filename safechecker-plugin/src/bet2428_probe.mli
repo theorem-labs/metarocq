@@ -1,12 +1,10 @@
-(* BET-2428's probe (branch bet-2428/probe, never merged; plan.md v20, T2).  It prints one line
-   for each event to standard error, in the format of bench/PROBE.md, and only when the variable
-   BET2428_PROBE is exactly "1" when the plugin is loaded.  Every function here returns unit or
-   its argument, and changes no value of the checker.  When the probe is off, each one tests
-   [on] and returns.
-
-   Callers: the glue (g_metarocq_safechecker.mlg) and the hooks that probe_patch.py writes into
-   the extracted OCaml (safeTemplateCheckerEta.ml, pCUICSafeCheckerEta.ml,
-   pCUICTypeCheckerEta.ml, pCUICCallByNeedEta.ml, pCUICSafeReduceEta.ml). *)
+(* BET-2428 P1 format-5 diagnostic on m2-shadow; never merged.
+   Observation is enabled only by BET2428_PROBE=1 at module initialization.
+   Configuration is validated before any checker attempt, even with observation off.
+   The shadow result is discarded. A verdict-oracle CPU cut alone forces the existing
+   full-machine fallback, via the caller's ConvNotEnoughFuel value.
+   Callers: g_metarocq_safechecker.mlg, probe_patch.py's extracted hooks and the native
+   bench/schedule_probe harness. Wire fields and units: bench/PROBE.md. *)
 
 (* [true] when BET2428_PROBE was "1" when this module was loaded. *)
 val on : bool
@@ -34,17 +32,34 @@ val decl_step : step -> unit
    prints [decl-end], naming the current step when [ok] is false. *)
 val decl_end : bool -> unit
 
-(* The actual [convert] path opens syntactic, short-machine, oracle, and (on any oracle
-   error) full-machine attempts. Transitions close the preceding attempt; final hooks close
-   the deciding attempt. [oracle_end result fuel] saves accepted ([None]), error, or fuel
-   with the original site that [fuel] (the extracted [conv_error_fuel]) reads from the error.
-   [conv_abort] releases retained inputs when the checker raises; the caller re-raises with
-   the original backtrace. These hooks never choose the checker's branch. *)
-val conv_begin : PCUICAst.term -> PCUICAst.term -> unit
+(* The declaration-local index counts ALL conversion entries, starting at zero.
+   Hash (le, gamma, t, u) with bounded traversal before starting any attempt clock.
+   A bounded hash match is a candidate repeat, never proof of equal inputs. *)
+val conv_begin : 'le -> 'gamma -> PCUICAst.term -> PCUICAst.term -> unit
+(* Capture-only override, also used with observation off for verdict parity. Otherwise
+   returns the very same extracted budget. It does not change the full-machine budget. *)
+val short_budget : BinNums.coq_N -> BinNums.coq_N
 val conv_to_machine : BinNums.coq_N -> unit
-val conv_to_oracle : unit -> unit
 val conv_to_full_machine : BinNums.coq_N -> unit
-val oracle_end : 'e option -> ('e -> Bytestring.String.t option) -> unit
+(* True only after a successful short machine whose measured CPU meets the threshold.
+   The caller runs a shadow on the same original inputs and discards its result. *)
+val shadow_due : unit -> bool
+(* Opens/closes the shared counting-fuel scope, preserving checker exceptions/backtraces.
+   A cut dominates even a caught-fuel success. On the verdict path the returned error
+   forces the ACTUAL full-machine fallback; off, just calls f and returns its value. *)
+val run_oracle :
+  shadow:bool -> (unit -> 'e option) -> ('e -> Bytestring.String.t option) -> 'e -> 'e option
+(* Only open oracle scopes replace default_fuel. All other type-checker reductions,
+   including observation-off calls, receive the original extracted fuel unchanged. *)
+val counting_fuel_active : unit -> bool
+(* Called by the two extracted typed fuel factories: true = conversion, false = reducer.
+   Root depth is one; inactive calls record nothing and never cut. No PCUICFuelEta
+   dependency is permitted in this observer (the mlpack orders it earlier). *)
+val fuel_request : bool -> int -> bool
+(* Native F5 only: the same counting scope/timer/writer as run_oracle, but no deciding
+   conversion or machine aggregates. Requires explicit capture mode and observation. *)
+val capture_fuel :
+  ?limit:float -> string -> (unit -> 'e option) -> ('e -> Bytestring.String.t option) -> 'e -> unit
 val conv_abort : unit -> unit
 val conv_ok : unit -> unit
 val conv_refused_fuel : PCUICAst.term -> PCUICAst.term -> unit

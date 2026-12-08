@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""BET-2428's probe hooks in the extracted OCaml (branch bet-2428/probe only; plan.md v20, T2).
+"""BET-2428 P1 diagnostic hooks in extracted OCaml (m2-shadow; never merged).
 
-``python3 probe_patch.py <src dir>`` rewrites the extracted modules of ``<src dir>`` so that they call
-``Bet2428_probe`` (``src/bet2428_probe.ml``), which prints the lines of ``bench/PROBE.md``. Every hook prints and
-returns: it changes no value of the checker. ``clean_extraction.sh`` runs it after each extraction and on each later
-build.
+``python3 probe_patch.py <src dir>`` installs the format-5 writer's hooks.
+The shadow answer is discarded. Only a verdict-oracle CPU cut changes the schedule:
+it returns ConvNotEnoughFuel so the existing full-machine fallback actually runs.
+With observation off the original oracle and default_fuel are used unchanged.
 
 Each rewrite replaces one text by another in one file. Before anything is written, every rewrite of every file is
 checked on the files as they are:
@@ -29,6 +29,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import NamedTuple
 
@@ -128,7 +129,7 @@ _CONVERT = Rewrite(
     before="let convert cf x_type x cO le _UU0393_ t0 u =\n",
     after="""\
 let convert cf x_type x cO le _UU0393_ t0 u =
-  Bet2428_probe.conv_begin t0 u;
+  Bet2428_probe.conv_begin le _UU0393_ t0 u;
   match begin
 """,
 )
@@ -139,8 +140,19 @@ _CONVERT_SHORT = Rewrite(
     name="short-machine attempt",
     before="cbn_conv_budget cf x_type x cbn_short_steps le _UU0393_ t0 u",
     after="""\
-(Bet2428_probe.conv_to_machine cbn_short_steps;
-          cbn_conv_budget cf x_type x cbn_short_steps le _UU0393_ t0 u)""",
+(let bet2428_budget = Bet2428_probe.short_budget cbn_short_steps in
+          Bet2428_probe.conv_to_machine bet2428_budget;
+          let bet2428_answer =
+            cbn_conv_budget cf x_type x bet2428_budget le _UU0393_ t0 u in
+          if bet2428_answer && Bet2428_probe.shadow_due () then begin
+            let bet2428_cut = ConvNotEnoughFuel
+              (Caml_bytestring.bytestring_of_caml_string "bet2428-oracle-cpu-cut") in
+            ignore (Bet2428_probe.run_oracle ~shadow:true
+              (fun () -> oracle_conv cf cO
+                x_type x _UU0393_ le t0 u)
+              conv_error_fuel bet2428_cut)
+          end;
+          bet2428_answer)""",
 )
 
 _CONVERT_ORACLE = Rewrite(
@@ -149,10 +161,13 @@ _CONVERT_ORACLE = Rewrite(
     name="oracle attempt and original fuel site",
     before="oracle_conv cf cO x_type x _UU0393_ le t0 u",
     after="""\
-(Bet2428_probe.conv_to_oracle ();
-          let bet2428_oracle = oracle_conv cf cO x_type x _UU0393_ le t0 u in
-          Bet2428_probe.oracle_end bet2428_oracle conv_error_fuel;
-          bet2428_oracle)""",
+(if not Bet2428_probe.on then oracle_conv cf cO x_type x _UU0393_ le t0 u
+          else
+            let bet2428_cut = ConvNotEnoughFuel
+              (Caml_bytestring.bytestring_of_caml_string "bet2428-oracle-cpu-cut") in
+            Bet2428_probe.run_oracle ~shadow:false
+              (fun () -> oracle_conv cf cO x_type x _UU0393_ le t0 u)
+              conv_error_fuel bet2428_cut)""",
 )
 
 _CONVERT_FULL = Rewrite(
@@ -353,11 +368,61 @@ _REDUCER_AXIOM = Rewrite(
 """,
 )
 
+def _fuel_factory(file: str, function: str, header: str, conversion: bool) -> Rewrite:
+    return Rewrite(
+        file=file, function=function, name="counting fuel factory",
+        before=header,
+        after=f"""\
+let bet2428_counting_fuel () =
+  let rec bet2428_at_depth depth =
+    if Bet2428_probe.fuel_request {str(conversion).lower()} depth
+    then FuelS (fun _ -> bet2428_at_depth (depth + 1))
+    else FuelO
+  in bet2428_at_depth 1
+
+{header}""",
+    )
+
+
+_CONVERSION_FACTORY = _fuel_factory(
+    "pCUICSafeConversionEta.ml", "isconv_full",
+    "let isconv_full cf x_type x s _UU0393_ t1 _UU03c0_1 t2 _UU03c0_2 leq =\n", True,
+)
+_REDUCTION_FACTORY = _fuel_factory(
+    "pCUICSafeReduceEta.ml", "reduce_stack_full",
+    "let reduce_stack_full cf flags x_type x _UU0393_ t0 _UU03c0_ =\n", False,
+)
+_CONVERSION_FUEL = Rewrite(
+    "pCUICSafeConversionEta.ml", "isconv_full", "counting conversion default fuel",
+    "isconv_full_fuel cf x_type x default_fuel",
+    "isconv_full_fuel cf x_type x\n"
+    "    (if Bet2428_probe.counting_fuel_active () then bet2428_counting_fuel () else default_fuel)",
+)
+_REDUCTION_FUEL = Rewrite(
+    "pCUICSafeReduceEta.ml", "reduce_stack_full", "counting reduction default fuel",
+    "reduce_stack_fuel cf flags x_type x _UU0393_ default_fuel",
+    "reduce_stack_fuel cf flags x_type x _UU0393_\n"
+    "    (if Bet2428_probe.counting_fuel_active () then bet2428_counting_fuel () else default_fuel)",
+)
+_CONVERSION_FUEL_API = Rewrite(
+    "pCUICSafeConversionEta.mli", "isconv_full", "native counting fuel API",
+    "val isconv_full :\n",
+    "val bet2428_counting_fuel : unit -> PCUICFuelEta.fuel\n\nval isconv_full :\n",
+)
+_REDUCTION_FUEL_API = Rewrite(
+    "pCUICSafeReduceEta.mli", "reduce_stack_full", "native counting fuel API",
+    "val reduce_stack_full :\n",
+    "val bet2428_counting_fuel : unit -> PCUICFuelEta.fuel\n\nval reduce_stack_full :\n",
+)
+
+
 REWRITES: tuple[Rewrite, ...] = (
     _PHASES, _DECLS, _MACHINE, _TICK, _DELTA_MEMO, _DELTA_LOOKUP,
     _REDUCER_NO_DENOTATION, _REDUCER_NOT_LITERAL, _REDUCER_PARTIAL, _REDUCER_AXIOM,
     _CONVERT, _CONVERT_SHORT, _CONVERT_ORACLE, _CONVERT_FULL, _CONVERT_END,
     _MACHINE_BUDGET,
+    _CONVERSION_FACTORY, _CONVERSION_FUEL, _REDUCTION_FACTORY, _REDUCTION_FUEL,
+    _CONVERSION_FUEL_API, _REDUCTION_FUEL_API,
 )
 
 # ---------------------------------------------------------------------------------------------------- the patch
@@ -365,11 +430,16 @@ REWRITES: tuple[Rewrite, ...] = (
 
 def _in_function(text: bytes, anchor: bytes, rw: Rewrite) -> None:
     """Refuse an anchor outside the one extracted top-level definition it belongs to."""
-    starts = list(re.finditer(rb"^(?:let(?: rec)?|and) " + re.escape(rw.function.encode()) + rb"\b", text, re.M))
+    # Scope the original extracted anchor even when a rewrite introduces a helper
+    # immediately before it. This also validates a second, already-patched invocation.
+    if anchor == rw.after.encode():
+        text = text.replace(anchor, rw.before.encode(), 1)
+        anchor = rw.before.encode()
+    starts = list(re.finditer(rb"^(?:let(?: rec)?|and|val) " + re.escape(rw.function.encode()) + rb"\b", text, re.M))
     if len(starts) != 1:
         raise Refused(f"{rw.file}: {rw.function}: found {len(starts)} top-level definitions (expected 1)")
     start = starts[0]
-    end = re.search(rb"^(?:let|and|type|module|exception|open|include)\b", text[start.end():], re.M)
+    end = re.search(rb"^(?:let|and|val|type|module|exception|open|include)\b", text[start.end():], re.M)
     stop = start.end() + end.start() if end else len(text)
     offset = text.index(anchor)
     if offset < start.start() or offset + len(anchor) > stop:
@@ -425,18 +495,53 @@ def plan(src: Path, rewrites: tuple[Rewrite, ...] = REWRITES) -> list[tuple[Path
     return out
 
 
+def _stage(path: Path, data: bytes) -> Path:
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.probe-", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.chmod(temporary, path.stat().st_mode & 0o7777)
+        return temporary
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 def apply(src: Path, rewrites: tuple[Rewrite, ...] = REWRITES) -> list[str]:
-    """Patch ``src`` (all files, or none when one refuses) and return one line per rewrite, in their order."""
+    """Validate all anchors, stage all outputs, then install; roll back an installation failure."""
     planned = plan(src, rewrites)
-    states: dict[tuple[str, str], str] = {}
-    for path, text, patched, file_states in planned:
-        if patched != text:
-            tmp = path.with_name(path.name + ".probe-patch-tmp")
-            tmp.write_bytes(patched)
-            os.chmod(tmp, path.stat().st_mode & 0o7777)
-            os.replace(tmp, path)
-        for rw, state in zip([rw for rw in rewrites if rw.file == path.name], file_states):
-            states[(rw.file, rw.name)] = state
+    staged: list[tuple[Path, Path, bytes]] = []
+    installed: list[tuple[Path, bytes]] = []
+    try:
+        for path, text, patched, _ in planned:
+            if patched != text:
+                staged.append((path, _stage(path, patched), text))
+        for path, temporary, text in staged:
+            os.replace(temporary, path)
+            installed.append((path, text))
+    except OSError as error:
+        rollback_errors = []
+        for path, text in reversed(installed):
+            temporary = None
+            try:
+                temporary = _stage(path, text)
+                os.replace(temporary, path)
+            except OSError as rollback:
+                rollback_errors.append(f"{path}: {rollback}")
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+        status = f"rollback failed: {'; '.join(rollback_errors)}" if rollback_errors else "originals restored"
+        raise Refused(f"patch I/O failure: {error}; {status}") from error
+    finally:
+        for _, temporary, _ in staged:
+            temporary.unlink(missing_ok=True)
+    states = {
+        (rw.file, rw.name): state
+        for path, _, _, file_states in planned
+        for rw, state in zip((rw for rw in rewrites if rw.file == path.name), file_states)
+    }
     return [f"probe_patch: {rw.file}: {rw.name}: {states[(rw.file, rw.name)]}" for rw in rewrites]
 
 

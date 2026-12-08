@@ -79,6 +79,9 @@ let case = function
   | "S6-nested" -> slow_ext, error_only nested, [], prod_t, prod_u, `Ok
   | "S7-direct" -> empty_ext, error_only direct, [], false_ty, pp, `Fuel "schedule-direct-site"
   | "S7-nested" -> empty_ext, error_only nested, [], false_ty, pp, `Fuel "schedule-original-site"
+  | "F1" | "F3" | "F7" -> empty_ext, real_oracle, shared_context, rel0, app id rel0, `Ok
+  | "F2" -> empty_ext, error_only ordinary, shared_context, rel0, app id rel0, `Ok
+  | "F4" -> slow_ext, real_oracle, [], prod_t, prod_u, `Ok
   | name -> invalid_arg ("unknown schedule row: " ^ name)
 
 (* One declaration in one checking phase, with the real phase and declaration hooks. [before]
@@ -151,20 +154,99 @@ let gc_case mode =
                           until %.1f s after the phase start, runs Gc.full_major, idles %.1f s more, then \
                           answers S4's ordinary error" gc_due gc_hold,
           mark, slow (gc_error_oracle ~major:true ~hold:gc_hold))
+  | "gc-shadow" ->
+    Some (Printf.sprintf "GC-only, S4 inputs at the production short budget; the shadow's error oracle \
+                          collects at %.1f s after phase start and idles %.1f s more" gc_due gc_hold,
+          mark, slow (gc_error_oracle ~major:true ~hold:gc_hold))
   | "gc-full" ->
     Some (Printf.sprintf "GC-only, S4 inputs; the GC-only error oracle runs Gc.full_major, idles \
                           until %.1f s after the phase start, then answers S4's ordinary error" gc_due,
           mark, slow (gc_error_oracle ~major:false ~hold:0.0))
   | _ -> None
 
+(* F5 consumes the factories installed at the two real extracted default_fuel sites.
+   No local implementation of counting fuel, clock or probe event is substituted. *)
+let fuel_cases pb_name =
+  let open PCUICFuelEta in
+  let conversion = PCUICSafeConversionEta.bet2428_counting_fuel
+  and reduction = PCUICSafeReduceEta.bet2428_counting_fuel in
+  let rec consume n fuel =
+    if n > 0 then match fuel with
+      | FuelO -> failwith "unexpected counting-fuel cut"
+      | FuelS k -> if n > 1 then consume (n - 1) (k ())
+  in
+  let sample name f =
+    Bet2428_probe.capture_fuel name (fun () -> f (); None) conv_error_fuel ordinary
+  in
+  List.iter (fun (dimension, make) ->
+    List.iter (fun n ->
+      sample (Printf.sprintf "%s-%d" dimension n) (fun () -> consume n (make ())))
+      [7; 8; 9; 4095; 4096; 4097]) ["conversion", conversion; "reduction", reduction];
+  sample "siblings" (fun () -> match conversion () with
+    | FuelS k -> consume 1 (k ()); consume 1 (k ())
+    | FuelO -> failwith "root fuel cut");
+  sample "nested-reducer" (fun () ->
+    consume 8 (conversion ()); consume 7 (reduction ()); consume 9 (reduction ()));
+  (* A zero limit cuts at entry: the thunk, which would request fuel, never runs. *)
+  Bet2428_probe.capture_fuel ~limit:0.0 "entry-cut"
+    (fun () -> consume 5 (conversion ()); failwith "entry-cut thunk ran") conv_error_fuel ordinary;
+  (* Inactive factories must remain unbounded and must not mutate a closed attempt. *)
+  consume 4097 (conversion ()); consume 4097 (reduction ());
+  List.iter (fun (name, exn) ->
+    (match Bet2428_probe.capture_fuel name (fun () -> raise exn) conv_error_fuel ordinary with
+     | () -> failwith "oracle exception was swallowed"
+     | exception e when e == exn -> ());
+    sample ("after-" ^ name) (fun () -> consume 7 (conversion ())))
+    ["exception", Exit; "critical", Sys.Break];
+  (* Burn real CPU only after 4,095 requests. The next timer check is request 4,096.
+     Return success after FuelO, exactly the caught-fuel case for cut dominance. *)
+  Bet2428_probe.capture_fuel ~limit:0.1 "caught-cut" (fun () ->
+    let rec until_boundary n fuel = match fuel with
+      | FuelO -> failwith "cut before timer boundary"
+      | FuelS k ->
+        if n < 4095 then until_boundary (n + 1) (k ())
+        else begin
+          let start = Sys.time () in
+          while Sys.time () -. start < 0.2 do () done;
+          (match k (), k () with FuelO, FuelO -> () | _ -> failwith "cut was not sticky")
+        end
+    in
+    until_boundary 1 (conversion ());
+    None) conv_error_fuel ordinary;
+  consume 4097 (conversion ()); consume 4097 (reduction ());
+  Printf.printf "F5 %s Checked\n%!" pb_name
+
+(* Supplemental native identity capture: include unprinted syntactic conversions and
+   repeated inputs in one declaration. Expected keys are computed independently of
+   the observer, on the exact arguments supplied to the actual extracted convert. *)
+let identity_cases pb =
+  let name = (Kernames.MPfile [coq_string "Bet2428ScheduleProbe"], coq_string "identity") in
+  Bet2428_probe.phase "checking" (fun () ->
+    Bet2428_probe.decl_start name [];
+    ignore (Bet2428_probe.fresh_done ());
+    List.iteri (fun idx (context, lhs, rhs) ->
+      (match convert cf implementation empty_ext real_oracle pb context lhs rhs with
+       | Checked_c _ -> ()
+       | _ -> failwith "identity: actual conversion did not accept");
+      Printf.printf "%d %d\n%!" idx (Hashtbl.hash_param 1000 100000 (pb, context, lhs, rhs)))
+      [[], false_ty, false_ty;
+       shared_context, rel0, app id rel0;
+       shared_context, rel0, app id rel0;
+       shared_context @ shared_context, rel0, app id rel0;
+       [], false_ty, app id false_ty;
+       [], prop, prop];
+    Bet2428_probe.decl_end true)
+
 let () =
   Printexc.record_backtrace true;
   match Array.to_list Sys.argv with
   | [_; row; pb_name] ->
     let pb = match pb_name with "Conv" -> Conv | "Cumul" -> Cumul | _ -> invalid_arg "expected Conv or Cumul" in
-    (match gc_case row with
-     | Some (note, before, inputs) ->
-       Printf.printf "%s %s: %s\n%!" row pb_name note;
-       check row pb ~before inputs
-     | None -> check row pb ~before:ignore (case row))
+    if row = "F5" then fuel_cases pb_name
+    else if row = "identity" then identity_cases pb
+    else (match gc_case row with
+      | Some (note, before, inputs) ->
+        Printf.printf "%s %s: %s\n%!" row pb_name note;
+        check row pb ~before inputs
+      | None -> check row pb ~before:ignore (case row))
   | _ -> invalid_arg "usage: schedule_probe ROW (Conv|Cumul)"

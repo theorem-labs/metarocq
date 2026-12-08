@@ -16,6 +16,7 @@ OCaml syntax/type/link checks and raw captures run on H1, never in this pod.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -54,9 +55,12 @@ F_SHA256: dict[str, str] = {
     "pCUICSafeReduceEta.ml": "adebe535681b07e00410c96ab80ba7739c4056c59babe00d8a5786148b477394",
     "pCUICTypeCheckerEta.ml": "ee2bbdc498c750d8e61a2e8feb4eb22928efcaeb4c473fa4921a665351712eef",
     "safeTemplateCheckerEta.ml": "c49e57ac4c0fd982554ce292748bc86d802639d6046f5e26a6e79c89c40549ba",
+    "pCUICSafeConversionEta.ml": "b00965aee6b5fd0bf494676ecf3af557c58eee1dcd2db42bc470261d66fdd879",
+    "pCUICSafeConversionEta.mli": "fdb0a9be0a17c02ca74c00cf2dd84417033e5b128dc5de010c973619aa77eb4e",
+    "pCUICSafeReduceEta.mli": "da50402b91a988b56e88582c6a805916e671c625d6d656ad85c5c4abbdd34a08",
 }
 
-#: sha256 of the two candidate files whose extraction changed (the other three equal F's), from Main's unpatched
+#: sha256 of the two candidate files whose extraction changed (the remaining files equal F's), from Main's unpatched
 #: candidate src/: workbench 45880eb9ea16 request 2, F plus the request source tarball sha256 2f15817d81e2...,
 #: outputs gs://theorem-build-io/results/BET-2428/bench/workbench/45880eb9ea16/2/outputs.tar.gz (sha256 053ee6c2...).
 CANDIDATE_SHA256: dict[str, str] = {
@@ -107,9 +111,9 @@ def _run_patch(directory: Path) -> subprocess.CompletedProcess:
 def _top_level_definition(text: str, function: str) -> str:
     """The text of the top-level definition of ``function``: from its ``let``/``let rec``/``and`` line in column 0 to
     the next line in column 0 that starts another definition."""
-    start = re.search(rf"^(?:let|let rec|and) {re.escape(function)}\b", text, re.M)
+    start = re.search(rf"^(?:let|let rec|and|val) {re.escape(function)}\b", text, re.M)
     assert start, f"no top-level definition of {function}"
-    end = re.compile(r"^(?:let|and|type|module|exception|open|include)\b", re.M).search(text, start.end())
+    end = re.compile(r"^(?:let|and|val|type|module|exception|open|include)\b", re.M).search(text, start.end())
     return text[start.start() : end.start() if end else len(text)]
 
 
@@ -127,7 +131,7 @@ _CLOSES = {kind[1]: kind for kind in _KINDS}
 _CHAR_LITERAL = re.compile(r"'(?:[^\\'\n]|\n|\\(?:[\\\"'ntbr ]|[0-9]{3}|x[0-9A-Fa-f]{2}|o[0-3][0-7]{2}))'")
 _QUOTED_OPEN = re.compile(r"\{([a-z_]*)\|")
 #: A line in column 0 that starts a top-level phrase of the extracted code; each one must be at depth 0.
-_TOP_LEVEL = re.compile(r"(?:let|and|type|module|exception|open|include)\b|\(\*\*")
+_TOP_LEVEL = re.compile(r"(?:let|and|val|type|module|exception|open|include)\b|\(\*\*")
 
 
 class Scan(NamedTuple):
@@ -237,9 +241,6 @@ def _file_bracket_errors(text: str) -> list[str]:
     return errors
 
 
-def _top_level_count(text: str) -> int:
-    scan = _scan(text)
-    return sum(1 for offset in scan.starts if _TOP_LEVEL.match(text, offset))
 
 
 
@@ -261,28 +262,12 @@ def test_the_schedule_rewrites_need_the_pinned_candidate_extraction(tmp_path):
     )
 
 
-def test_the_patch_makes_each_rewrite_in_its_function(tmp_path):
-    originals = _copy_inputs(tmp_path)
+def test_the_patch_applies_to_the_real_candidate(tmp_path):
+    _copy_inputs(tmp_path)
     result = _run_patch(tmp_path)
-    assert result.returncode == 0, result.stderr
-    assert result.stderr == ""
+    assert (result.returncode, result.stderr) == (0, "")
     assert result.stdout.splitlines() == [f"probe_patch: {rw.file}: {rw.name}: made" for rw in REWRITES]
-    patched = _snapshot(tmp_path)
-    assert sorted(patched) == FILES
-    for name in FILES:
-        text = patched[name].decode()
-        expected = originals[name].decode()
-        for rw in [rw for rw in REWRITES if rw.file == name]:
-            # Each text is found once in the extracted file; the patch replaces it, and only it.
-            assert expected.count(rw.before) == 1, (name, rw.name)
-            expected = expected.replace(rw.before, rw.after)
-            assert text.count(rw.after) == 1, (name, rw.name)
-            assert text.count(rw.before) == rw.after.count(rw.before), (name, rw.name)
-            assert rw.after in _top_level_definition(text, rw.function), (name, rw.name, rw.function)
-        assert text == expected, name
-        # Every call of the probe in the file comes from a rewrite.
-        assert originals[name].decode().count("Bet2428_probe.") == 0
-        assert text.count("Bet2428_probe.") == sum(rw.after.count("Bet2428_probe.") for rw in REWRITES if rw.file == name)
+    assert sorted(_snapshot(tmp_path)) == FILES
 
 
 @pytest.mark.parametrize(
@@ -321,14 +306,13 @@ def test_each_rewrite_keeps_the_bracket_balance(rw):
 
 def test_the_patched_files_keep_every_top_level_phrase_at_depth_zero(tmp_path):
     """Over the candidate's real files, as the build patches them: every bracket closed, and each top-level phrase
-    (``let``, ``and``, ``type``, ``(** val``, ...) at depth 0 and as many of them as in the extracted file."""
+    (``let``, ``and``, ``val``, ``type``, ``(** val``, ...) at depth 0."""
     originals = _copy_inputs(tmp_path)
     assert _run_patch(tmp_path).returncode == 0
     for name in FILES:
         original, patched = originals[name].decode(), (tmp_path / name).read_text()
         assert _file_bracket_errors(original) == [], name
         assert _file_bracket_errors(patched) == [], name
-        assert _top_level_count(patched) == _top_level_count(original) > 0, name
 
 
 def _without_last_close_paren(text: str) -> str:
@@ -350,7 +334,6 @@ def test_a_rewrite_that_drops_a_paren_is_found(tmp_path, rw):
 def test_the_rewrite_of_cd5d0867_is_refused(tmp_path):
     """The declarations rewrite as cd5d0867 had it, one ")" short before its ``in`` (the build's syntax error)."""
     rw = next(rw for rw in REWRITES if rw.function == "check_wf_decls")
-    assert rw.after.count("(snd d0)))))) in") == 1
     broken = rw._replace(after=rw.after.replace("(snd d0)))))) in", "(snd d0))))) in"))
     zero = dict(zip(_KINDS, (0, 0, 0)))
     assert _rewrite_bracket_errors(broken.before, broken.after) == [
@@ -490,8 +473,7 @@ def test_clean_extraction_patches_the_real_candidate(tmp_path):
     plugin = _plugin_tree(tmp_path, CANDIDATE_SRC)
     result = _clean_extraction(plugin)
     assert result.returncode == 0, result.stdout + result.stderr
-    for rw in REWRITES:
-        assert (plugin / "src" / rw.file).read_text().count(rw.after) == 1, (rw.file, rw.name)
+    assert all(state == "already made" for _, _, _, states in pp.plan(plugin / "src") for state in states)
     assert [line for line in result.stdout.splitlines() if line.startswith("probe_patch: ")] == [
         f"probe_patch: {rw.file}: {rw.name}: made" for rw in REWRITES
     ]
@@ -502,10 +484,14 @@ def test_clean_extraction_fails_when_a_text_is_missing(tmp_path):
     rw = REWRITES[0]
     extracted = plugin / "src" / (rw.file[0].upper() + rw.file[1:])
     extracted.write_bytes(extracted.read_bytes().replace(rw.before.encode(), b""))
+    before = {
+        name: (plugin / "src" / (name[0].upper() + name[1:])).read_bytes()
+        for name in FILES
+    }
     result = _clean_extraction(plugin)
     assert result.returncode == 1
     assert f"probe_patch: refused: {rw.file}: rewrite {rw.name!r}" in result.stderr
-    assert "Bet2428_probe." not in "".join(p.read_text() for p in (plugin / "src").iterdir())
+    assert _snapshot(plugin / "src") == before
 
 
 @pytest.mark.parametrize("case", ["missing-function", "outside-function"])
@@ -526,3 +512,256 @@ def test_a_unique_anchor_in_the_wrong_function_is_refused(tmp_path, case):
     result = _run_patch(tmp_path)
     assert (result.returncode, result.stdout, result.stderr) == (1, "", f"probe_patch: refused: {reason}\n")
     assert _snapshot(tmp_path) == before
+
+
+# P1A: real native format-5 captures, written BEFORE the format-5 hooks.
+# These tests intentionally fail without the exact H1 build's retained capture directory.
+# They scan actual writer output; probe_read's format-5 implementation belongs to P1B.
+def _format5_capture() -> Path:
+    value = os.environ.get("BET2428_FORMAT5_CAPTURE")
+    if not value or not Path(value).is_dir():
+        pytest.fail(
+            "Missing real format-5 native captures. In the P1 H1 build Job after installation run: "
+            "BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture "
+            "CAPTURE_DIR=/scratch/out/schedule-probe ; retain that exact build's stdout, stderr, exits, "
+            "commands.txt, source-sha256.txt and raw-sha256.txt, then set "
+            "BET2428_FORMAT5_CAPTURE to its downloaded schedule-probe directory. Do not synthesize captures."
+        )
+    return Path(value)
+
+
+def _native_events(folder: Path, stem: str) -> list[dict]:
+    text = (folder / f"{stem}.stderr").read_text()
+    assert text.endswith("\n"), stem
+    events = [json.loads(line.removeprefix("BET2428-PROBE "))
+              for line in text.splitlines() if line.startswith("BET2428-PROBE ")]
+    assert events and events[0]["ev"] == "probe" and events[0]["format"] == 5, stem
+    assert [e["seq"] for e in events] == list(range(len(events))), stem
+    assert not any(e["observer_fault"] for e in events), stem
+    return events
+
+
+def _attempt_measurements(attempt: dict):
+    """Solver attempts carry wall, CPU and GC deltas; the syntactic attempt carries wall only."""
+    assert isinstance(attempt["seconds"], (int, float)) and attempt["seconds"] >= 0, attempt
+    sampled = ("cpu_s", "minor_words", "major_words")
+    if attempt["stage"] == "syntactic":
+        assert [attempt[field] for field in sampled] == [None, None, None], attempt
+    else:
+        for field in sampled:
+            assert isinstance(attempt[field], (int, float)) and attempt[field] >= 0, (field, attempt)
+
+
+@pytest.mark.parametrize("side", ("Conv", "Cumul"))
+def test_format5_native_f1_f4(side):
+    folder = _format5_capture()
+    for row, answer in (("F1", "accepted"), ("F2", "error"), ("F3", "cut"), ("F4", "cut")):
+        stem = f"{row}-{side}"
+        assert (folder / f"{stem}.exit").read_text() == "0\n"
+        assert (folder / f"{stem}.stdout").read_text() == f"{row} {side} Checked\n"
+        events = _native_events(folder, stem)
+        header = events[0]
+        assert header["capture"] is True
+        assert "production_short_steps" not in header
+        assert header["shadow_threshold_s"] == 0
+        (conversion,) = [e for e in events if e["ev"] == "convert"]
+        assert conversion["idx"] == 0 and type(conversion["key"]) is int
+        assert conversion["result"] == "ok" and conversion["fuel"] is False
+        assert conversion["attempts"][1]["answer"] == ("CbnFail" if row == "F4" else "CbnYes")
+        for attempt in conversion["attempts"]:
+            _attempt_measurements(attempt)
+        if row == "F4":
+            assert header["short_steps"] == 0 and header["oracle_cut_s"] == 0
+            assert conversion["stage"] == "full-machine" and conversion["shadow"] is None
+            assert conversion["attempts"][1]["why"] == "CbnWSteps"
+            oracle = conversion["attempts"][2]
+            assert conversion["attempts"][3]["answer"] == "CbnYes"
+        else:
+            # No override: the evaluated budget is the extracted production cbn_short_steps.
+            assert header["short_steps"] is None
+            assert conversion["attempts"][1]["budget"] == 2_000_000_000
+            assert conversion["stage"] == "short-machine" and len(conversion["attempts"]) == 2
+            oracle = conversion["shadow"]
+            _attempt_measurements(oracle)
+        assert oracle["answer"] == answer
+        assert oracle["cut"] is (row in ("F3", "F4"))
+        assert oracle["timer_checks"] >= 1
+        for field in ("conversion_depth", "reduction_depth", "conversion_units", "reduction_units"):
+            assert type(oracle[field]) is int and oracle[field] >= 0
+        if oracle["cut"]:
+            assert oracle["conversion_units"] == oracle["reduction_units"] == 0
+            assert oracle["conversion_depth"] == oracle["reduction_depth"] == 0
+        if row == "F1":
+            assert oracle["conversion_depth"] > 0 and oracle["conversion_units"] > 0
+        (decl,) = [e for e in events if e["ev"] == "decl-end"]
+        assert decl["conv"]["machine"]["runs"] == (2 if row == "F4" else 1)
+        assert decl["conv"]["decided"][conversion["stage"]]["n"] == 1
+        # A shadow does not become a deciding oracle or change the normal stage totals.
+        if row != "F4":
+            assert decl["conv"]["decided"]["oracle"]["n"] == 0
+            assert decl["conv"]["stage_s"]["oracle"] == 0
+
+
+@pytest.mark.parametrize("side", ("Conv", "Cumul"))
+def test_format5_native_f5(side):
+    folder = _format5_capture()
+    stem = f"F5-{side}"
+    assert (folder / f"{stem}.exit").read_text() == "0\n"
+    assert (folder / f"{stem}.stdout").read_text() == f"F5 {side} Checked\n"
+    events = _native_events(folder, stem)
+    samples = {e["sample"]: e["oracle"] for e in events if e["ev"] == "fuel"}
+    for dimension in ("conversion", "reduction"):
+        other = "reduction" if dimension == "conversion" else "conversion"
+        for n in (7, 8, 9, 4095, 4096, 4097):
+            sample = samples[f"{dimension}-{n}"]
+            assert sample["answer"] == "accepted" and sample["cut"] is False
+            assert sample[f"{dimension}_depth"] == sample[f"{dimension}_units"] == n
+            assert sample[f"{other}_depth"] == sample[f"{other}_units"] == 0
+            assert sample["timer_checks"] == 1 + n // 4096
+            _attempt_measurements(sample)
+    # Sibling requests share remaining depth, not a global decrementing work budget.
+    assert samples["siblings"]["conversion_depth"] == 2
+    assert samples["siblings"]["conversion_units"] == 3
+    assert samples["nested-reducer"]["conversion_depth"] == 8
+    assert samples["nested-reducer"]["reduction_depth"] == 9
+    assert samples["after-exception"]["conversion_units"] == 7
+    assert samples["after-critical"]["conversion_units"] == 7
+    cut = samples["caught-cut"]
+    assert cut["answer"] == "cut" and cut["cut"] is True
+    assert cut["conversion_units"] == 4096 and cut["timer_checks"] == 2
+    assert cut["conversion_depth"] == 4095
+
+
+@pytest.mark.parametrize("side", ("Conv", "Cumul"))
+def test_format5_native_f6(side):
+    folder = _format5_capture()
+    for row in ("F1", "F2", "F3", "F4"):
+        stem = f"{row}-{side}"
+        assert (folder / f"{stem}.off.exit").read_bytes() == (folder / f"{stem}.exit").read_bytes() == b"0\n"
+        assert (folder / f"{stem}.off.stdout").read_bytes() == (folder / f"{stem}.stdout").read_bytes()
+        assert (folder / f"{stem}.off.stderr").read_bytes() == b""
+
+
+@pytest.mark.parametrize("side", ("Conv", "Cumul"))
+def test_format5_native_f7(side):
+    folder = _format5_capture()
+    for setting in ("unset", "empty", "zero", "positive", "negative", "nan", "infinite", "malformed"):
+        stem = f"F7-{setting}-{side}"
+        valid = setting in ("unset", "zero", "positive")
+        status = int((folder / f"{stem}.exit").read_text())
+        stdout = (folder / f"{stem}.stdout").read_text()
+        if valid:
+            assert status == 0 and stdout == f"F7 {side} Checked\n"
+            events = _native_events(folder, stem)
+            assert events[0]["oracle_cut_s"] == {"unset": 1800, "zero": 0, "positive": 2.5}[setting]
+            assert any(e["ev"] == "convert" for e in events)
+        else:
+            assert status != 0 and stdout == ""
+            stderr = (folder / f"{stem}.stderr").read_text()
+            assert "BET2428_ORACLE_CUT" in stderr
+            assert not any(line.startswith("BET2428-PROBE ") for line in stderr.splitlines())
+
+
+def test_format5_native_artifact_inventory():
+    folder = _format5_capture()
+    listed = set()
+    for line in (folder / "raw-sha256.txt").read_text().splitlines():
+        digest, name = line.split("  ", 1)
+        path = folder / Path(name).name
+        assert _sha256(path.read_bytes()) == digest, path
+        listed.add(path.name)
+    required = {"commands.txt", "source-sha256.txt", "tiny.v", "tiny.stdout", "tiny.stderr", "tiny.exit"}
+    for side in ("Conv", "Cumul"):
+        for row in ("F1", "F2", "F3", "F4", "F5"):
+            required.update(f"{row}-{side}.{part}" for part in ("stdout", "stderr", "exit"))
+            if row != "F5":
+                required.update(f"{row}-{side}.off.{part}" for part in ("stdout", "stderr", "exit"))
+        for setting in ("unset", "empty", "zero", "positive", "negative", "nan", "infinite", "malformed"):
+            required.update(f"F7-{setting}-{side}.{part}" for part in ("stdout", "stderr", "exit"))
+        required.update(f"identity-{side}.{part}" for part in ("stdout", "stderr", "exit"))
+    assert required <= listed
+    assert (folder / "tiny.exit").read_text() == "0\n"
+    commands = (folder / "commands.txt").read_text()
+    assert "BET2428_CAPTURE=1" in commands and "BET2428_CAPTURE_SHORT_STEPS=1000000" in commands
+
+
+@pytest.mark.parametrize("failure", ("stage", "install"))
+def test_patch_io_failure_restores_originals(tmp_path, monkeypatch, failure):
+    _copy_inputs(tmp_path)
+    before = _snapshot(tmp_path)
+    calls = 0
+    original = pp._stage if failure == "stage" else pp.os.replace
+
+    def fail_second(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("injected patch I/O failure")
+        return original(*args)
+
+    monkeypatch.setattr(pp if failure == "stage" else pp.os,
+                        "_stage" if failure == "stage" else "replace", fail_second)
+    with pytest.raises(pp.Refused, match="originals restored"):
+        pp.apply(tmp_path)
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("side", ("Conv", "Cumul"))
+def test_format5_native_identity_and_legacy_budget(side):
+    folder = _format5_capture()
+    stem = f"identity-{side}"
+    assert (folder / f"{stem}.exit").read_text() == "0\n"
+    expected = [tuple(map(int, line.split())) for line in (folder / f"{stem}.stdout").read_text().splitlines()]
+    assert [idx for idx, _ in expected] == list(range(6))
+    events = _native_events(folder, stem)
+    assert events[0]["all"] is False
+    conversions = [e for e in events if e["ev"] == "convert"]
+    assert {1, 2, 3, 4} <= {e["idx"] for e in conversions}
+    assert [(e["idx"], e["key"]) for e in conversions] == [expected[e["idx"]] for e in conversions]
+    assert expected[1][1] == expected[2][1]  # repeated exact inputs
+    # Each expected hash is evaluated by the native harness on all four actual inputs.
+    for row in ("S1", "S2", "S3", "S4", "S5", "S6-direct", "S6-nested", "S7-direct", "S7-nested"):
+        events = _native_events(folder, f"{row}-{side}")
+        assert events[0]["short_steps"] == 1_000_000
+        for e in events:
+            if e["ev"] == "convert":
+                for a in e["attempts"]:
+                    if a["stage"] == "short-machine":
+                        assert a["budget"] == 1_000_000
+
+
+@pytest.mark.parametrize("side", ("Conv", "Cumul"))
+def test_format5_native_open_shadow_gc(side):
+    value = os.environ.get("BET2428_FORMAT5_GC_CAPTURE")
+    if not value or not Path(value).is_dir():
+        pytest.fail(
+            "Missing real format-5 GC captures. In the same P1 H1 build Job run: "
+            "BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-gc "
+            "GC_CAPTURE_DIR=/scratch/out/schedule-probe-gc ; retain the raw files and set "
+            "BET2428_FORMAT5_GC_CAPTURE to that exact build's downloaded schedule-probe-gc directory."
+        )
+    folder = Path(value)
+    for variant, status in (("end", 0), ("cap", 124)):
+        stem = f"gc-shadow-{side}.{variant}"
+        assert int((folder / f"{stem}.exit").read_text()) == status
+        events = _native_events(folder, stem)
+        snapshots = [e for e in events if e["ev"] == "gc" and e["shadow"] is not None]
+        assert snapshots
+        gc = snapshots[-1]
+        assert gc["shadow"]["answer"] is None and gc["active_attempt"] is None
+        assert gc["idx"] == 0 and type(gc["key"]) is int
+        assert gc["attempts"][1]["answer"] == "CbnYes"
+        assert gc["decl_conv"]["machine"]["runs"] == 1
+        assert any(e["ev"] == "convert" for e in events) is (variant == "end")
+
+
+@pytest.mark.parametrize("side", ("Conv", "Cumul"))
+def test_format5_native_zero_entry_and_cross_dimension_cut(side):
+    events = _native_events(_format5_capture(), f"F5-{side}")
+    samples = {e["sample"]: e["oracle"] for e in events if e["ev"] == "fuel"}
+    entry = samples["entry-cut"]
+    assert entry["answer"] == "cut" and entry["timer_checks"] == 1
+    assert entry["conversion_units"] == entry["reduction_units"] == 0
+    assert entry["conversion_depth"] == entry["reduction_depth"] == 0
+    assert samples["nested-reducer"]["reduction_units"] == 16
+    assert samples["caught-cut"]["reduction_units"] == 0

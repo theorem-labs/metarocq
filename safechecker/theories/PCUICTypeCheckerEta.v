@@ -591,7 +591,7 @@ Section Typecheck.
     try Tactics.program_solve_wf.
 
   (** Candidate short-pass budget; the original full-machine budget remains unchanged. *)
-  Definition cbn_short_steps : N := 1000000%N.
+  Definition cbn_short_steps : N := 2000000000%N.
 
   Local Strategy opaque [PCUICCallByNeedEta.cbn_conv PCUICCallByNeedEta.cbn_conv_budget].
   Opaque PCUICCallByNeedEta.cbn_conv PCUICCallByNeedEta.cbn_conv_budget.

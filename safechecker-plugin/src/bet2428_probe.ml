@@ -4,6 +4,45 @@
 let on = match Sys.getenv_opt "BET2428_PROBE" with Some "1" -> true | _ -> false
 let all = on && Sys.getenv_opt "BET2428_PROBE_ALL" = Some "1"
 
+(* Validate before the first event or checker attempt, including with observation off.
+   Only the native harness may opt into capture controls; benchmarks never set them. *)
+let capture = Sys.getenv_opt "BET2428_CAPTURE" = Some "1"
+let bad_control name = invalid_arg (name ^ ": expected a finite nonnegative decimal number")
+let number name text =
+  if text = "" || text.[0] = '-' ||
+     not (String.for_all (function '0'..'9' | '.' | 'e' | 'E' | '+' | '-' -> true | _ -> false) text)
+  then bad_control name;
+  let n = try float_of_string text with Failure _ -> bad_control name in
+  if not (Float.is_finite n) || n < 0.0 then bad_control name;
+  n
+
+let capture_control name =
+  match Sys.getenv_opt name with
+  | Some _ when not capture -> invalid_arg (name ^ ": native capture only; set BET2428_CAPTURE=1 in the harness")
+  | value -> value
+
+let oracle_cut =
+  let n = match Sys.getenv_opt "BET2428_ORACLE_CUT" with
+    | None -> 1800.0 | Some text -> number "BET2428_ORACLE_CUT" text in
+  if n = 0.0 && not capture then
+    invalid_arg "BET2428_ORACLE_CUT: zero is native capture only";
+  n
+let shadow_threshold =
+  match capture_control "BET2428_CAPTURE_SHADOW_THRESHOLD" with
+  | None -> 1.0 | Some text -> number "BET2428_CAPTURE_SHADOW_THRESHOLD" text
+let shadow_cut =
+  Option.map (number "BET2428_CAPTURE_SHADOW_CUT") (capture_control "BET2428_CAPTURE_SHADOW_CUT")
+let short_steps =
+  match capture_control "BET2428_CAPTURE_SHORT_STEPS" with
+  | None -> None
+  | Some text ->
+    if text = "" || not (String.for_all (function '0'..'9' -> true | _ -> false) text) then
+      invalid_arg "BET2428_CAPTURE_SHORT_STEPS: expected a nonnegative machine integer";
+    Some (try int_of_string text with Failure _ ->
+      invalid_arg "BET2428_CAPTURE_SHORT_STEPS: exceeds the machine integer range")
+
+let observer_fault = ref false
+
 (* Probe errors stay inside the observer. Critical runtime/control exceptions, as defined
    by [CErrors.noncritical], propagate with their backtrace. [observing] is true while a hook
    or a line runs. The GC alarm writes nothing then, so that its line can neither take a
@@ -15,12 +54,24 @@ let observe f =
   observing := true;
   match f () with
   | () -> observing := previous
-  | exception e when CErrors.noncritical e -> observing := previous
+  | exception e when CErrors.noncritical e -> observer_fault := true; observing := previous
   | exception e ->
     let bt = Printexc.get_raw_backtrace () in
     observing := previous;
     Printexc.raise_with_backtrace e bt
 
+
+(* Unlike best-effort event output, a measurement failure must not supply a result.
+   Block the GC alarm while reusable slots and scope counters are being changed. *)
+let measuring f =
+  let previous = !observing in
+  observing := true;
+  match f () with
+  | value -> observing := previous; value
+  | exception e ->
+    let bt = Printexc.get_raw_backtrace () in
+    observer_fault := true; observing := previous;
+    Printexc.raise_with_backtrace e bt
 let elapsed now start = max 0.0 (now -. start)
 
 (* The clocks of PROBE.md: wall is [Tm_util.time]'s clock; CPU is the process's user plus
@@ -77,7 +128,9 @@ let line ~t ev fields =
   incr seq;
   let w = { b = Buffer.create 512; first = true } in
   Buffer.add_string w.b "BET2428-PROBE ";
-  obj w (fun () -> f_str w "ev" ev; f_int w "seq" current_seq; f_secs w "t" t; fields w);
+  obj w (fun () ->
+    f_str w "ev" ev; f_int w "seq" current_seq; f_secs w "t" t;
+    f_bool w "observer_fault" !observer_fault; fields w);
   Buffer.add_char w.b '\n';
   output_string stderr (Buffer.contents w.b); flush stderr)
 
@@ -97,6 +150,14 @@ let rec int_of_positive = function
   | BinNums.Coq_xI p -> (2 * int_of_positive p) + 1
 
 let int_of_n = function BinNums.N0 -> 0 | BinNums.Npos p -> int_of_positive p
+
+let rec positive_of_int n =
+  if n = 1 then BinNums.Coq_xH
+  else if n land 1 = 0 then BinNums.Coq_xO (positive_of_int (n lsr 1))
+  else BinNums.Coq_xI (positive_of_int (n lsr 1))
+let short_override = Option.map (function
+  | 0 -> BinNums.N0 | n -> BinNums.Npos (positive_of_int n)) short_steps
+let short_budget original = match short_override with None -> original | Some n -> n
 
 let all_digits s = s <> "" && String.for_all (fun c -> c >= '0' && c <= '9') s
 
@@ -174,6 +235,7 @@ type acc = {
   stuck : int array KnTbl.t;  (* a constant's counts, by place *)
   mutable last : (Kernames.kername * int array) option;  (* the last constant counted *)
   mutable n : int;
+  mutable entries : int;  (* every conversion entry, including unprinted and open calls *)
   dec_n : int array;  (* by deciding stage *)
   dec_s : float array;
   stage_s : float array;  (* by stage *)
@@ -190,7 +252,7 @@ type acc = {
 }
 
 let new_acc () = {
-  stuck = KnTbl.create 64; last = None; n = 0;
+  stuck = KnTbl.create 64; last = None; n = 0; entries = 0;
   dec_n = Array.make 4 0; dec_s = Array.make 4 0.0; stage_s = Array.make 4 0.0;
   refused = 0; refused_fuel = 0; runs = 0; answers = Array.make 3 0; why = [];
   steps_sum = 0; steps_max = -1; steps_unknown = 0;
@@ -198,7 +260,7 @@ let new_acc () = {
 }
 
 let reset a =
-  KnTbl.reset a.stuck; a.last <- None; a.n <- 0;
+  KnTbl.reset a.stuck; a.last <- None; a.n <- 0; a.entries <- 0;
   Array.fill a.dec_n 0 4 0; Array.fill a.dec_s 0 4 0.0; Array.fill a.stage_s 0 4 0.0;
   a.refused <- 0; a.refused_fuel <- 0; a.runs <- 0; Array.fill a.answers 0 3 0; a.why <- [];
   a.steps_sum <- 0; a.steps_max <- -1; a.steps_unknown <- 0;
@@ -328,45 +390,186 @@ let alarm : Gc.alarm option ref = ref None
 (* The wall time of the last [gc] line, or of the alarm's creation. *)
 let last_gc = Array.make 1 0.0
 
-(* Four reusable attempt slots, in schedule order. A negative budget or step count means
-   unknown; only machine attempts have budgets. No event records are built per tick. *)
+(* Slots are reused between conversions, never allocated per machine tick. A shadow has
+   its own slot and never contributes to the deciding-stage or machine aggregates. *)
 type attempt = {
   mutable budget : int;
   mutable answer : string;
   mutable reason : string;
   mutable seconds : float;
+  mutable cpu_s : float;
+  mutable minor_words : float;
+  mutable major_words : float;
   mutable steps : int;
+  mutable closed : bool;
+  mutable full : bool;  (* CPU and GC deltas measured; syntactic attempts keep wall only *)
+  mutable wall0 : float;
+  mutable cpu0 : float;
+  mutable minor0 : float;
+  mutable major0 : float;
+  mutable limit : float;
+  mutable conversion_depth : int;
+  mutable reduction_depth : int;
+  mutable conversion_units : int;
+  mutable reduction_units : int;
+  mutable timer_checks : int;
+  mutable cut : bool;
 }
 
-let attempts = Array.init 4 (fun _ ->
-    { budget = -1; answer = ""; reason = ""; seconds = 0.0; steps = -1 })
-let attempt_started = Array.make 1 0.0
+let new_attempt () = {
+  budget = -1; answer = ""; reason = ""; seconds = 0.0; cpu_s = 0.0;
+  minor_words = 0.0; major_words = 0.0; steps = -1; closed = false; full = false;
+  wall0 = 0.0; cpu0 = 0.0; minor0 = 0.0; major0 = 0.0; limit = 0.0;
+  conversion_depth = 0; reduction_depth = 0; conversion_units = 0;
+  reduction_units = 0; timer_checks = 0; cut = false;
+}
+let attempts = Array.init 4 (fun _ -> new_attempt ())
+let shadow = new_attempt ()
+let shadow_ran = ref false
+let shadow_active = ref false
 let conv_stage = ref (-1)
+let conv_idx = ref (-1)
+(* The key is computed only for a conversion that reaches a shadow or a verdict oracle,
+   after the machine attempt closed and before the oracle attempt opens: never inside a
+   timed region and never for the many conversions that need no key. -1: not computed. *)
+let conv_key = ref (-1)
+let no_key () = -1
+let conv_key_input = ref no_key
 let machine_ticks = ref 0
 let m_ran = ref false
 
 let is_machine stage = stage = 1 || stage = 3
-
-(* The one reader of [machine_ticks]: the steps so far of the open attempt [stage] while it is a
-   machine attempt whose entry has not answered; -1 otherwise. After the answer, its steps are
-   in [attempts] and in the accumulators, so they are never counted twice. *)
 let live_ticks stage = if is_machine stage && not !m_ran then !machine_ticks else -1
 
-(* One attempt's six fields, with the [seconds] and [steps] (negative: null) that the caller
-   gives: a completed attempt's own, or the open attempt's so far ([active]: no answer and no
-   why yet). *)
-let attempt_obj w stage ~active ~seconds ~steps =
-  let a = attempts.(stage) in
+(* Machine and oracle attempts sample CPU and GC counters; the syntactic attempt, which
+   every conversion makes, keeps the format-3 cost of one wall-clock read at each edge. *)
+let start_attempt ?(full = true) a = measuring (fun () ->
+  a.full <- full;
+  if full then begin
+    let g = Gc.quick_stat () in
+    a.cpu0 <- cpu (); a.minor0 <- g.Gc.minor_words; a.major0 <- g.Gc.major_words
+  end;
+  a.wall0 <- wall ();
+  a.closed <- false)
+
+let finish_attempt a =
+  if not a.closed then measuring (fun () ->
+    let t = wall () in
+    a.seconds <- elapsed t a.wall0;
+    if a.full then begin
+      let c = cpu () in
+      let g = Gc.quick_stat () in
+      a.cpu_s <- elapsed c a.cpu0;
+      a.minor_words <- g.Gc.minor_words -. a.minor0;
+      a.major_words <- g.Gc.major_words -. a.major0
+    end;
+    a.closed <- true)
+
+let f_key w k = if k < 0 then f_null w "key" else f_int w "key" k
+
+let ensure_key () =
+  if !conv_key < 0 then measuring (fun () -> conv_key := !conv_key_input ())
+
+(* The extracted modules own the typed FuelS/FuelO construction. These int refs and
+   the callback need no dependency on PCUICFuelEta (which is later in the mlpack).
+   A unit is a request, including a request that trips the timer. Depth counts only
+   supplied FuelS constructors; the root is one. Siblings do not decrement depth. *)
+let oracle_active = ref false
+let counting_fuel_active () = on && !oracle_active
+let oracle_cut_flag = ref false
+let conversion_depth = ref 0
+let reduction_depth = ref 0
+let conversion_units = ref 0
+let reduction_units = ref 0
+let fuel_units = ref 0
+let timer_checks = ref 0
+let oracle_cpu0 = Array.make 1 0.0
+let oracle_limit = Array.make 1 0.0
+
+let timer_check () =
+  (* Set the alarm guard before any allocation at the boundary. A GC snapshot must
+     not see unit 4096 with its timer check still pending. *)
+  let previous = !observing in
+  observing := true;
+  match
+    (if !timer_checks = max_int then failwith "probe timer counter overflow";
+     incr timer_checks;
+     if elapsed (cpu ()) oracle_cpu0.(0) >= oracle_limit.(0) then oracle_cut_flag := true)
+  with
+  | () -> observing := previous
+  | exception e ->
+    let bt = Printexc.get_raw_backtrace () in
+    observer_fault := true; observing := previous;
+    Printexc.raise_with_backtrace e bt
+
+let fuel_request conversion depth =
+  if not !oracle_active then true
+  else if !oracle_cut_flag then false
+  else begin
+    let units = if conversion then conversion_units else reduction_units in
+    let maximum = if conversion then conversion_depth else reduction_depth in
+    if depth <= 0 || !fuel_units = max_int || !units = max_int then begin
+      observer_fault := true; failwith "probe fuel counter overflow"
+    end;
+    incr units; incr fuel_units;
+    if !fuel_units land 4095 = 0 then timer_check ();
+    if !oracle_cut_flag then false
+    else begin if depth > !maximum then maximum := depth; true end
+  end
+
+let save_fuel a =
+  a.conversion_depth <- !conversion_depth; a.reduction_depth <- !reduction_depth;
+  a.conversion_units <- !conversion_units; a.reduction_units <- !reduction_units;
+  a.timer_checks <- !timer_checks; a.cut <- !oracle_cut_flag
+
+let oracle_fields w a ~active =
+  f_secs w "limit_s" a.limit;
+  f_int w "conversion_depth" (if active then !conversion_depth else a.conversion_depth);
+  f_int w "reduction_depth" (if active then !reduction_depth else a.reduction_depth);
+  f_int w "conversion_units" (if active then !conversion_units else a.conversion_units);
+  f_int w "reduction_units" (if active then !reduction_units else a.reduction_units);
+  f_int w "timer_checks" (if active then !timer_checks else a.timer_checks);
+  f_bool w "cut" (if active then !oracle_cut_flag else a.cut)
+
+let measured_obj w name a ~active ~steps ~oracle =
   obj w (fun () ->
-      f_str w "stage" stage_names.(stage);
-      if a.budget < 0 then f_null w "budget" else f_int w "budget" a.budget;
-      if active then begin f_null w "answer"; f_null w "why" end
-      else begin
-        f_str w "answer" a.answer;
-        if a.reason = "" then f_null w "why" else f_str w "why" a.reason
-      end;
-      f_secs w "seconds" seconds;
-      if steps < 0 then f_null w "steps" else f_int w "steps" steps)
+    f_str w "stage" name;
+    if a.budget < 0 then f_null w "budget" else f_int w "budget" a.budget;
+    if active then begin f_null w "answer"; f_null w "why" end
+    else begin
+      f_str w "answer" a.answer;
+      if a.reason = "" then f_null w "why" else f_str w "why" a.reason
+    end;
+    if not a.full then begin
+      f_secs w "seconds" (if active then elapsed (wall ()) a.wall0 else a.seconds);
+      f_null w "cpu_s"; f_null w "minor_words"; f_null w "major_words"
+    end else if active then begin
+      let c = cpu () and t = wall () in
+      let g = Gc.quick_stat () in
+      f_secs w "seconds" (elapsed t a.wall0); f_secs w "cpu_s" (elapsed c a.cpu0);
+      f_words w "minor_words" (g.Gc.minor_words -. a.minor0);
+      f_words w "major_words" (g.Gc.major_words -. a.major0)
+    end else begin
+      f_secs w "seconds" a.seconds; f_secs w "cpu_s" a.cpu_s;
+      f_words w "minor_words" a.minor_words; f_words w "major_words" a.major_words
+    end;
+    if steps < 0 then f_null w "steps" else f_int w "steps" steps;
+    if oracle then oracle_fields w a ~active
+    else begin
+      List.iter (f_null w) ["limit_s"; "conversion_depth"; "reduction_depth";
+                           "conversion_units"; "reduction_units"; "timer_checks"];
+      f_bool w "cut" false
+    end)
+
+let attempt_obj w stage ~active ~steps =
+  measured_obj w stage_names.(stage) attempts.(stage) ~active ~steps ~oracle:(stage = 2)
+
+let add_shadow w =
+  if not !shadow_ran then f_null w "shadow"
+  else begin
+    key w "shadow";
+    measured_obj w "shadow-oracle" shadow ~active:!shadow_active ~steps:(-1) ~oracle:true
+  end
 
 (* The first [count] attempts, all completed. *)
 let add_attempts w count =
@@ -374,7 +577,7 @@ let add_attempts w count =
   Buffer.add_char w.b '['; w.first <- true;
   for stage = 0 to count - 1 do
     let a = attempts.(stage) in
-    sep w; attempt_obj w stage ~active:false ~seconds:a.seconds ~steps:a.steps
+    sep w; attempt_obj w stage ~active:false ~steps:a.steps
   done;
   Buffer.add_char w.b ']'; w.first <- false
 
@@ -413,19 +616,25 @@ let gc_line now =
    | None ->
      f_null w "decl_s"; f_null w "decl_conv"; f_null w "decl_steps"; f_null w "decl_stuck");
   if st >= 0 then begin
-    let seconds = elapsed now attempt_started.(0)
-    and steps = if live >= 0 then live else attempts.(st).steps in
+    let a = attempts.(st) in
+    let seconds = if a.closed then 0.0 else elapsed now a.wall0
+    and steps = if live >= 0 then live else a.steps in
+    let completed = if a.closed then st + 1 else st in
+    f_int w "idx" !conv_idx; f_key w !conv_key;
     f_str w "conv_stage" stage_names.(st);
-    f_secs w "conv_s" (conversion_seconds st +. seconds);
+    f_secs w "conv_s" (conversion_seconds completed +. seconds);
     f_secs w "conv_stage_s" seconds;
-    f_int w "conv_steps" (conversion_steps st + max 0 steps);
-    add_attempts w st;
-    key w "active_attempt"; attempt_obj w st ~active:true ~seconds ~steps;
+    f_int w "conv_steps" (conversion_steps completed + (if a.closed then 0 else max 0 steps));
+    add_attempts w completed;
+    key w "active_attempt";
+    if a.closed then Buffer.add_string w.b "null" else attempt_obj w st ~active:true ~steps;
+    add_shadow w;
     head_obj w "conv_lhs_head" !conv_lhs;
     head_obj w "conv_rhs_head" !conv_rhs
   end else begin
+    f_null w "idx"; f_null w "key";
     f_null w "conv_stage"; f_null w "conv_s"; f_null w "conv_stage_s"; f_null w "conv_steps";
-    add_attempts w 0; f_null w "active_attempt";
+    add_attempts w 0; f_null w "active_attempt"; f_null w "shadow";
     f_null w "conv_lhs_head"; f_null w "conv_rhs_head"
   end;
   let g = Gc.quick_stat () in
@@ -478,7 +687,7 @@ let phase name f =
     | v -> finish None; v
     | exception e ->
       let bt = Printexc.get_raw_backtrace () in
-      finish (Some e);
+      (try finish (Some e) with _ -> observer_fault := true);
       Printexc.raise_with_backtrace e bt
   end
 
@@ -528,50 +737,118 @@ let decl_end ok =
 
 (* ---------------------------------------------------------------- conversions and the machine *)
 
-let conv_begin t u =
-  if on then observe (fun () ->
-    let now = wall () in
-    attempt_started.(0) <- now;
+let conv_begin le gamma t u =
+  if on then measuring (fun () ->
+    if !conv_stage >= 0 || !oracle_active then begin
+      observer_fault := true; failwith "probe: reentrant conversion"
+    end;
+    (* Keep the four inputs for the key; ensure_key hashes them only when a shadow or a
+       verdict oracle is about to run. Equal bounded hashes are candidate repeats, not
+       proof of identical inputs. *)
+    conv_key := -1;
+    conv_key_input := (fun () -> Hashtbl.hash_param 1000 100000 (le, gamma, t, u));
+    let a = cur_acc () in
+    if a.entries = max_int then begin observer_fault := true; failwith "probe conversion index overflow" end;
+    conv_idx := a.entries; a.entries <- a.entries + 1;
     Array.iter (fun a ->
-        a.budget <- -1; a.answer <- ""; a.reason <- ""; a.seconds <- 0.0; a.steps <- -1)
-      attempts;
+      a.budget <- -1; a.answer <- ""; a.reason <- ""; a.seconds <- 0.0;
+      a.cpu_s <- 0.0; a.minor_words <- 0.0; a.major_words <- 0.0;
+      a.steps <- -1; a.closed <- false; a.full <- false) attempts;
+    shadow_ran := false; shadow_active := false;
+    conv_lhs := t; conv_rhs := u;
     conv_stage := 0; m_ran := false; machine_ticks := 0;
-    conv_lhs := t; conv_rhs := u)
+    start_attempt ~full:false attempts.(0)
+  )
 
 let conv_abort () =
   if on then begin
-    conv_stage := -1; conv_lhs := no_term; conv_rhs := no_term
+    oracle_active := false; shadow_active := false;
+    conv_stage := -1; conv_lhs := no_term; conv_rhs := no_term; conv_key_input := no_key
   end
 
-let conv_next stage =
-  let now = wall () in
+let conv_next stage = measuring (fun () ->
   let previous = !conv_stage in
-  if previous >= 0 then attempts.(previous).seconds <- elapsed now attempt_started.(0);
-  attempt_started.(0) <- now; conv_stage := stage;
-  m_ran := false; machine_ticks := 0
+  if previous >= 0 then finish_attempt attempts.(previous);
+  conv_stage := stage; m_ran := false; machine_ticks := 0;
+  start_attempt attempts.(stage))
 
 let conv_to_machine budget =
-  if on then observe (fun () ->
-    attempts.(0).answer <- "different"; attempts.(1).budget <- int_of_n budget; conv_next 1)
+  if on then begin
+    attempts.(0).answer <- "different"; attempts.(1).budget <- int_of_n budget;
+    conv_next 1
+  end
 
-let conv_to_oracle () = if on then observe (fun () -> conv_next 2)
 let conv_to_full_machine budget =
-  if on then observe (fun () -> attempts.(3).budget <- int_of_n budget; conv_next 3)
+  if on then begin attempts.(3).budget <- int_of_n budget; conv_next 3 end
 
-let oracle_end result fuel =
-  if on then observe (fun () ->
-    let a = attempts.(2) in
-    match result with
-    | None -> a.answer <- "accepted"; a.reason <- ""
-    | Some e ->
-      match fuel e with
-      | None -> a.answer <- "error"; a.reason <- ""
-      | Some site -> a.answer <- "fuel"; a.reason <- Caml_bytestring.caml_string_of_bytestring site)
+(* All timer/counter failures here escape: an observer fault cannot supply acceptance.
+   The checker exception arm clears the scope without measuring or writing (and hence
+   without replacing the original exception or backtrace with a cleanup failure). *)
+let with_oracle ?(is_shadow=false) ?(verdict=false) a limit f fuel cut_error =
+  try
+    measuring (fun () ->
+      if !oracle_active then failwith "probe: nested oracle scope";
+      if verdict then conv_next 2;
+      a.limit <- limit; a.answer <- ""; a.reason <- "";
+      conversion_depth := 0; reduction_depth := 0; conversion_units := 0; reduction_units := 0;
+      fuel_units := 0; timer_checks := 0; oracle_cut_flag := false;
+      start_attempt a;
+      oracle_cpu0.(0) <- a.cpu0; oracle_limit.(0) <- limit;
+      oracle_active := true;
+      if is_shadow then begin shadow_ran := true; shadow_active := true end;
+      timer_check ());
+    let result = if !oracle_cut_flag then Some cut_error else f () in
+    measuring (fun () ->
+      finish_attempt a; save_fuel a;
+      let result =
+        if a.cut then begin a.answer <- "cut"; a.reason <- "cpu-limit"; Some cut_error end
+        else begin
+          (match result with
+           | None -> a.answer <- "accepted"
+           | Some e -> match fuel e with
+             | None -> a.answer <- "error"
+             | Some site -> a.answer <- "fuel"; a.reason <- Caml_bytestring.caml_string_of_bytestring site);
+          result
+        end
+      in
+      oracle_active := false; if is_shadow then shadow_active := false;
+      result)
+  with e ->
+    let bt = Printexc.get_raw_backtrace () in
+    oracle_active := false; shadow_active := false;
+    Printexc.raise_with_backtrace e bt
+
+let run_oracle ~shadow:is_shadow f fuel cut_error =
+  if not on then f ()
+  else begin
+    (* Outside every attempt: the machine attempt has closed, the oracle has not opened. *)
+    ensure_key ();
+    if is_shadow then begin
+      let limit = match shadow_cut with Some n -> n | None -> attempts.(1).cpu_s in
+      with_oracle ~is_shadow:true shadow limit f fuel cut_error
+    end else
+      with_oracle ~verdict:true attempts.(2) oracle_cut f fuel cut_error
+  end
+
+let shadow_due () =
+  on && !conv_stage = 1 && attempts.(1).answer = "CbnYes" &&
+  attempts.(1).cpu_s >= shadow_threshold
+
+let capture_fuel ?limit name f fuel cut_error =
+  if not capture || not on then invalid_arg "capture_fuel: requires BET2428_CAPTURE=1 and BET2428_PROBE=1";
+  let a = new_attempt () in
+  let limit = match limit with None -> oracle_cut | Some n ->
+    if not (Float.is_finite n) || n < 0.0 then invalid_arg "capture_fuel: invalid limit"; n in
+  ignore (with_oracle a limit f fuel cut_error);
+  line ~t:(wall ()) "fuel" (fun w ->
+    f_str w "sample" name; key w "oracle";
+    measured_obj w "capture-oracle" a ~active:false ~steps:(-1) ~oracle:true)
 
 let machine_begin budget =
-  if on then observe (fun () ->
+  if on then begin
     machine_ticks := 0; m_ran := false;
-    if is_machine !conv_stage then attempts.(!conv_stage).budget <- int_of_n budget)
+    if is_machine !conv_stage then attempts.(!conv_stage).budget <- int_of_n budget
+  end
 
 let no_heads w =
   f_null w "lhs_head"; f_null w "rhs_head"; f_null w "lhs_whnf_head"; f_null w "rhs_whnf_head"
@@ -581,7 +858,7 @@ let conv_end ~refused ~fuel heads =
   if stage >= 0 then begin
     let now = wall () in
     if stage = 0 then attempts.(0).answer <- "equal";
-    attempts.(stage).seconds <- elapsed now attempt_started.(0);
+    finish_attempt attempts.(stage);
     let s = conversion_seconds (stage + 1) in
     conv_abort ();
     let a = cur_acc () in
@@ -596,13 +873,15 @@ let conv_end ~refused ~fuel heads =
     if a.longest_stage < 0 || s > a.longest_s.(0) then begin
       a.longest_s.(0) <- s; a.longest_stage <- stage
     end;
-    if all || refused || s >= 1.0 then
+    if all || refused || s >= 1.0 || !shadow_ran || stage >= 2 then
       line ~t:now "convert" (fun w ->
           add_decl_ref w;
+          f_int w "idx" !conv_idx; f_key w !conv_key;
           f_str w "stage" stage_names.(stage);
           f_str w "result" (if refused then "refused" else "ok");
           f_bool w "fuel" fuel; f_secs w "s" s;
           add_attempts w (stage + 1);
+          add_shadow w;
           f_secs w "syntactic_s" attempts.(0).seconds;
           if stage >= 1 then
             f_secs w "machine_s" (attempts.(1).seconds +. attempts.(3).seconds)
@@ -630,6 +909,7 @@ let add_steps a s =
   if s > a.steps_max then a.steps_max <- s
 
 let machine_answer answer why steps =
+  if is_machine !conv_stage then finish_attempt attempts.(!conv_stage);
   let a = cur_acc () in
   a.runs <- a.runs + 1;
   a.answers.(answer) <- a.answers.(answer) + 1;
@@ -658,14 +938,25 @@ type reducer_stop = Axiom | Prim_partial | Prim_no_denotation | Prim_not_literal
 
 let reducer_stuck why kn =
   if on then observe (fun () ->
-    stuck_add (cur_acc ())
-      (match why with
-       | Axiom -> 1 | Prim_partial -> 2 | Prim_no_denotation -> 3 | Prim_not_literal -> 4)
-      kn)
+    if not !shadow_active then
+      stuck_add (cur_acc ())
+        (match why with
+         | Axiom -> 1 | Prim_partial -> 2 | Prim_no_denotation -> 3 | Prim_not_literal -> 4)
+        kn)
 
 (* ---------------------------------------------------------------- the first line *)
 
 let () =
   if on then observe (fun () ->
     line ~t:(wall ()) "probe" (fun w ->
-        f_int w "format" 3; f_int w "pid" (Unix.getpid ()); f_str w "ocaml" Sys.ocaml_version))
+        f_int w "format" 5; f_int w "pid" (Unix.getpid ()); f_str w "ocaml" Sys.ocaml_version;
+        f_bool w "capture" capture;
+        f_bool w "all" all;
+        (match short_steps with
+         | None -> f_null w "short_steps"
+         | Some n -> f_int w "short_steps" n);
+        f_secs w "oracle_cut_s" oracle_cut;
+        f_secs w "shadow_threshold_s" shadow_threshold;
+        (match shadow_cut with None -> f_null w "shadow_cut_s" | Some n -> f_secs w "shadow_cut_s" n);
+        f_int w "timer_interval" 4096; f_int w "idx_base" 0;
+        f_int w "key_meaningful" 1000; f_int w "key_total" 100000))

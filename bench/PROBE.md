@@ -1,391 +1,339 @@
-# PROBE.md: format-3 writer on `bet-2428/probe` (plan.md v25, G1)
+# PROBE.md: P1 format-5 writer on `bet-2428/m2-shadow`
 
-The probe branch never merges into shipping source. `safechecker-plugin/src/bet2428_probe.ml` writes the lines
-specified here. Format-3 captures must exist before `bench/probe_read.py` changes. The existing format-2 BASE
-tarball and raw fixtures are frozen; A/B measurements use that tarball, not a newly instrumented baseline.
+This diagnostic branch never merges. The approved protocol is BET-2428 plan.md v56, P1.
+`safechecker-plugin/src/bet2428_probe.ml` writes these events; `probe_patch.py` installs its
+hooks in the extracted checker. This is the proof checker's trusted type checker, not an
+operating-system kernel.
 
-The hooks print and return their argument: they change no value, so the probe build's verdicts and output, without
-the probe lines, are the base's. `safechecker-plugin/probe_patch.py` writes them into the extracted OCaml (section
-"Where the hooks are"), and the glue `g_metarocq_safechecker.mlg` calls the probe around the quotation.
+The production short-machine budget is **2,000,000,000** steps. S1–S7 and the three original
+GC capture modes retain their capture-only **1,000,000**-step budget. The full machine keeps
+its original **4,000,000,000**-step budget. No production portfolio or proof is added.
 
-## When the probe prints
+A successful short machine still decides the conversion. A shadow oracle runs on the same
+inputs only after that success meets the CPU threshold; its answer is discarded. A verdict
+oracle runs after a short-machine failure, with the machine's actual answer/reason retained.
+Only a **verdict-oracle cut** changes scheduling: the wrapper returns
+`ConvNotEnoughFuel "bet2428-oracle-cpu-cut"`, forcing the existing actual full-machine fallback.
+This applies even if an oracle catches its fuel error and returns success. Ordinary and nested
+fuel errors still follow the original fallback and diagnostic paths. Observation off preserves
+the original oracle and both original `default_fuel` arguments.
 
-Only when the variable `BET2428_PROBE` is exactly `1` in the environment of the Rocq process when the plugin is
-loaded (`Bet2428_probe.on`, read once). Unset, empty or any other value: the probe prints nothing, and each hook
-costs a boolean test. `BET2428_PROBE_ALL=1`, with the probe on, removes the conversion-output filter: every
-conversion prints a `convert` line. The plugin reads this variable in any process that loads it; nothing in the
-plugin limits it to the harness. Only the commands that run the capture targets of `bench/schedule_probe/`,
-`capture` and `capture-gc` (below), set it. Ordinary probes leave it unset and keep the >=1 s/refusal filter.
-Neither variable selects a solver.
+## Controls and startup validation
 
-## The form of a line
+The module reads controls once, before any checker attempt or probe event, even with
+observation off. All effective controls appear in the `probe` header.
+
+| Environment variable | Unset | Other values |
+| --- | --- | --- |
+| `BET2428_PROBE` | off | Only exactly `1` enables observation/events |
+| `BET2428_PROBE_ALL` | false | Only exactly `1`, with observation on, prints every conversion |
+| `BET2428_ORACLE_CUT` | 1800 CPU seconds | Finite nonnegative decimal seconds; zero requires capture mode |
+| `BET2428_CAPTURE` | false | Exactly `1` enables native capture controls; never set in a benchmark |
+| `BET2428_CAPTURE_SHORT_STEPS` | extracted production budget | Capture only: nonnegative decimal machine integer |
+| `BET2428_CAPTURE_SHADOW_THRESHOLD` | 1 CPU second | Capture only: finite nonnegative decimal CPU seconds |
+| `BET2428_CAPTURE_SHADOW_CUT` | paired short machine's measured CPU seconds | Capture only: finite nonnegative decimal CPU seconds |
+
+Explicit empty, negative (including a leading minus on zero), nonfinite, malformed or
+out-of-range values fail at startup. Explicit capture controls without `BET2428_CAPTURE=1`
+fail even when observation is off. Unset and explicitly empty are not equivalent. F7 covers
+unset, empty, zero, 2.5, -1, `nan`, `infinity` and `oops`. The native Makefile clears inherited
+controls before each command. Benchmarks must reject capture controls and capture-mode input;
+no capture observation is performance evidence.
+
+## Framing, clocks and faults
+
+Each event is one flushed stderr line:
 
 ```
-BET2428-PROBE {"ev":"decl-start","seq":7,"t":1765000000.123456,...}
+BET2428-PROBE {"ev":"probe","seq":0,"t":1765000000.123456,"observer_fault":false,...}
 ```
 
-- The line starts with `BET2428-PROBE` and one space, then one JSON object on the rest of the line, then `\n`.
-- Each line goes to standard error in one `output_string` and is flushed at once, so the lines written before a cap
-  kill are in the run's output file.
-- Text is UTF-8 as the checker holds it. In strings, `"` and `\` are escaped, bytes below 0x20 are written
-  `\u00XX`, and other bytes are written as they are. Keys are in the order below. A reader must not depend on the
-  order.
-- Seconds are decimal numbers with 6 decimals. Word counts, kB and counts are integers. `null` appears only where a
-  table below allows it.
-- Lines of the probe and lines of Rocq can follow each other in any order on standard error. No probe line is cut
-  by another line: each one is written in a single call.
+Every event has `ev` (string), `seq` (integer starting at zero), `t` (Unix wall-clock seconds),
+and `observer_fault` (boolean). `seq` increases for each attempted line. A gap means output
+was lost. Noncritical event-output faults set the sticky `observer_fault`; critical runtime
+exceptions propagate. A reader must refuse diagnostic evidence with a fault or inconsistent
+identity, not turn missing work into zero. A counter, timer or measurement failure propagates;
+it cannot supply a checker acceptance. Original checker exceptions keep their backtraces.
+Exception cleanup releases retained terms and closes the counting scope without measuring or
+writing another event that could replace the original exception.
 
-### Fields of every line
+Wall time is `Unix.gettimeofday ()`; CPU is `Sys.time ()` (process user plus system seconds).
+Seconds have six decimal places; words and counts are integers. Strings escape quotes,
+backslashes and bytes below 0x20; other bytes are emitted as held by the checker. Event order
+is significant, field order is not. A word is 8 bytes on H1. `Gc.quick_stat` major words include
+promoted words; neither major words nor heap size is live occupancy. Sampling and probe output
+have a cost. These are actual attempt deltas, not estimated allocations or production timings.
 
-| Field | Type | Unit | Source |
-| --- | --- | --- | --- |
-| `ev` | string | | the event: `probe`, `phase`, `decl-start`, `decl-end`, `convert`, `gc` |
-| `seq` | int | | 0 on the process's first line, then 1 more on each line attempted. A gap means a line failed to be made or written. Probe errors stay inside the observer; critical runtime/control exceptions propagate with their backtrace. |
-| `t` | number | s since the Unix epoch | `Unix.gettimeofday ()` when the line is made: the clock of `Tm_util.time`, which prints the `Set MetaRocq Timing.` lines |
-
-Two clocks are used in the tables below:
-
-- **wall**: `Unix.gettimeofday ()`.
-- **CPU**: `Sys.time ()`, the process's user plus system CPU seconds (`getrusage`).
-
-The [frozen format-2 specification](https://github.com/theorem-labs/metarocq/blob/8bb102f33bdd89d3b0aebd301e3f484cac7c705d/bench/PROBE.md)
-defines the historical single-machine conversion and GC fields, including `machine_answer`, `machine_why`,
-`steps` and the old null meanings. The tables below define format 3; they do not replace those historical meanings.
-
-## The events
-
-### `probe`: once, when the plugin is loaded
-
-| Field | Type | Unit | Source |
-| --- | --- | --- | --- |
-| `format` | int | | `3`. Historical format 2 has the old single-machine fields and no attempt budget. Its bytes and meanings are unchanged; readers must not invent budgets for it. |
-| `pid` | int | | `Unix.getpid ()` |
-| `ocaml` | string | | `Sys.ocaml_version` |
-
-### `phase`: the start and the end of each phase
-
-| `phase` | Who prints it | What it covers |
-| --- | --- | --- |
-| `quoting` | the glue, `safecheck_program` | `quote_safecheck_program`, the quotation of the term and its environment (`Set MetaRocq Timing.`'s `Quoting`) |
-| `glue-checking` | the glue, `safecheck_program` | the call of `Extraction.infer_and_print_template_program_with_guard`: translation, check and the printing of the result (`Set MetaRocq Timing.`'s `Checking`) |
-| `translation` | the extracted `SafeTemplateCheckerEta.infer_and_print_template_program` | `trans_program p`, the Template to PCUIC translation |
-| `checking` | the same function | `infer_translated_program p'`, the check of the environment and the term |
-
-`translation` and `checking` run inside `glue-checking`. The glue's two phases cover only `MetaRocq SafeCheck` and the
-test commands that call `safecheck_program`; the two phases of the extracted code cover every call of
-`infer_and_print_template_program`.
-
-A start line:
-
-| Field | Type | Unit | Source |
-| --- | --- | --- | --- |
-| `phase` | string | | the phase, from the table above |
-| `edge` | string | | `start` |
-| `cpu` | number | s | CPU clock at the start |
-
-An end line:
-
-| Field | Type | Unit | Source |
-| --- | --- | --- | --- |
-| `phase` | string | | as in the start line |
-| `edge` | string | | `end` |
-| `cpu` | number | s | CPU clock at the end |
-| `wall_s` | number | s | wall at the end minus wall at the start |
-| `cpu_s` | number | s | CPU at the end minus CPU at the start |
-| `exn` | string or null | | `null` when the phase returned. When it raised: `Printexc.to_string` of the exception, which the probe raises again with its backtrace. |
-| `outside` | object | | the stuck heads and conversions met while no declaration was open, since the previous `phase` end line: `{"stuck": [...], "conv": {...}}`, in the form of `decl-end` |
-
-`outside` closes the count. Every stuck head and every conversion is counted in exactly one `decl-end` or one `phase`
-end line. The conversions of the top-level term, which is checked after the last declaration, are counted in the
-`outside` of the `checking` end line.
-
-### `decl-start`: before `check_fresh` of each declaration that `check_wf_decls` checks
-
-`PCUICSafeCheckerEta.check_wf_decls` (`PCUICSafeCheckerEta.v:2929-2946`) checks the declarations of the environment
-from the oldest to the newest. For `d :: decls` it checks `decls` first, then `d`: `check_fresh`,
-`make_abstract_env_ext`, `check_wf_decl`, `check_prim_op_decl`.
-
-| Field | Type | Unit | Source |
-| --- | --- | --- | --- |
-| `name` | string | | `Caml_bytestring.caml_string_of_bytestring (Kernames.string_of_kername d.1)` |
-| `pos` | int | | `List.length decls`: the number of older declarations (0 = oldest) |
-| `cpu` | number | s | CPU clock at the start; `t` is the wall clock at the start |
-
-### `decl-end`: when that declaration's check ends
-
-The line is printed when the bind chain of `check_fresh`, `make_abstract_env_ext`, `check_wf_decl` and
-`check_prim_op_decl` for `d` returns. When it returns an error (`EnvError`), the line says which step gave it. An
-exception (`Stack_overflow`, `Out_of_memory`), or the end of the process at a cap, prints no `decl-end`: the
-declaration has a start line and no end line.
-
-| Field | Type | Unit | Source |
-| --- | --- | --- | --- |
-| `name`, `pos` | | | as in `decl-start` |
-| `result` | string | | `ok`: `check_prim_op_decl` passed. `error`: one step returned `EnvError`. |
-| `failed_at` | string or null | | `null` when `ok`. Otherwise the step that returned the error: `check_fresh`, `make_abstract_env_ext`, `check_wf_decl` or `check_prim_op_decl` |
-| `wall_s` | number | s | wall at the end minus wall at `decl-start` |
-| `cpu_s` | number | s | CPU at the end minus CPU at `decl-start` |
-| `fresh_s` | number or null | s | wall when `check_fresh d.1 decls` returned, minus wall at `decl-start`. `null` only if `check_fresh` had not returned when the check ended, which the hooks' places exclude. |
-| `minor_words` | int | words (8 bytes) | change over the declaration of `Gc.quick_stat`'s `minor_words` |
-| `major_words` | int | words | change of `major_words` (promoted words included) |
-| `minor_collections` | int | | change of `minor_collections` |
-| `major_collections` | int | | change of `major_collections` (completed major cycles) |
-| `heap_words` | int | words | `heap_words` at the end (the major heap's size) |
-| `top_heap_words` | int | words | `top_heap_words` at the end (the major heap's largest size so far) |
-| `vm_rss_kb` | int or null | kB (1024 bytes) | `VmRSS` of `/proc/self/status` at the end |
-| `vm_hwm_kb` | int or null | kB | `VmHWM` (peak resident set so far) |
-| `vm_stk_kb` | int or null | kB | `VmStk` (the size of the main stack) |
-| `proc_error` | string or null | | `null` when `/proc/self/status` was read and has all three fields. Otherwise why it was not, and then the three fields above are `null`. |
-| `stuck` | list | | the body-less constants met as stuck heads while checking it (below) |
-| `conv` | object | | the conversions made while checking it (below) |
-
-#### `stuck`: body-less constants met as stuck heads
-
-One entry `{"name": <kername>, "by": <where>, "n": <count>}` for each pair of a constant and a place with a count
-above 0. Entries are sorted by `n`, largest first, then by `name` and `by`. A constant that is met in two places has
-two entries.
-
-| `by` | Counted when |
-| --- | --- |
-| `machine` | `PCUICCallByNeedEta.cbn_delta kn u s` answers `CbnCOk (None, _)`: the constant has no body, found in the call's memo (`CbnDAxiom`) or by `abstract_env_lookup` (`cst_body = None`) |
-| `reducer-axiom` | `PCUICSafeReduceEta._reduce_stack` stops (`give (tConst c u) π`; in the extraction `Some ((Coq_tConst (c, u)), π)`) at a constant with `cst_body = None` for which `abstract_prim_op_of` is `None` |
-| `reducer-prim-partial` | the same, for a registered operation with fewer arguments on the stack than its arity |
-| `reducer-prim-no-denotation` | the same, for an operation saturated on literals whose `prim_op_denote` is `None` |
-| `reducer-prim-not-literal` | the same, for an operation one of whose arguments reduced to a term that is not a literal |
-
-`n` counts the calls. A constant met in each of a million machine steps has `n` = 1,000,000. The `reducer-*` entries
-count the stops of every reduction that unfolds constants (`RedFlags.delta`): type inference, `hnf` and the
-conversion oracle reach `_reduce_stack` through `reduce_stack`. The oracle compares two constants with no body in
-`unfold_constants`, which calls `unfold_prims`; `unfold_one_prim` there reduces each side with `RedFlags.default`, so
-a stuck head that the oracle meets is counted under `reducer-*`. A reduction without delta (`RedFlags.nodelta`, which
-the oracle runs before it unfolds constants itself) stops at every constant; such a stop is not counted.
-
-#### `conv`: conversions
-
-`PCUICTypeCheckerEta.convert` runs syntactic comparison, the short machine (1,000,000 ticks), the existing
-oracle, and the unchanged full machine (4e9 ticks) on **any** oracle error. Only positive solver answers accept.
-The full pass may rescue an ordinary or nested fuel error. Otherwise the original oracle diagnostic is preserved.
-
-The declaration and `outside` aggregates keep `n`, `decided`, `refused`, `refused_fuel`, `stage_s`, `machine` and
-`longest`. `decided` and `stage_s` now have four keys: `syntactic`, `short-machine`, `oracle`, `full-machine`.
-Each deciding-stage entry has `n` and `s`; `s` includes every attempt, including a preceding failed oracle.
-`longest` is null when no conversion returned, otherwise `{"s": seconds, "stage": deciding-stage}`.
-
-`machine` still contains `runs`, `answers` (`CbnYes`, `CbnNoRule`, `CbnFail`), `why` (positive counts by failure
-constructor), `steps_sum`, `steps_max` (null when unknown for every run), and `steps_unknown`. Both passes count.
-Each answer is counted when its machine entry returns, even if the conversion is still open.
-
-### `convert`: >=1 s or refusal; every conversion with `BET2428_PROBE_ALL=1`
-
-All conversions update the aggregates. A completed conversion line has:
-
-| Field | Type | Source |
-| --- | --- | --- |
-| `decl`, `pos` | string/int or null | the open declaration, or null outside one |
-| `stage` | string | deciding stage: syntactic, short-machine, oracle, full-machine |
-| `result`, `fuel` | string, bool | `ok` or `refused`; true only for a final fuel refusal |
-| `s` | number | sum of **all** attempt seconds |
-| `attempts` | list | completed attempts in execution order, as below |
-| `syntactic_s` | number | syntactic attempt seconds |
-| `machine_s` | number or null | sum of short and full attempt seconds; null if neither ran |
-| `oracle_s` | number or null | oracle seconds, including when the full pass later decides |
-| `lhs_head`, `rhs_head` | object or null | original terms' heads on refusal, null on success |
-| `lhs_whnf_head`, `rhs_whnf_head` | object or null | diagnostic weak-head forms for an ordinary refusal, null otherwise |
-
-Each attempt has **exactly** these six fields:
+## `probe`: header
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `stage` | string | syntactic, short-machine, oracle, full-machine |
-| `budget` | integer or null | actual N-valued starting budget supplied by the machine entry; null for other stages |
-| `answer` | string | syntactic: equal/different; machine: CbnYes/CbnNoRule/CbnFail; oracle: accepted/error/fuel |
-| `why` | string or null | machine failure constructor or original oracle fuel site; null otherwise |
-| `seconds` | number | nonnegative wall seconds for this attempt only |
-| `steps` | integer or null | nonnegative machine steps when known; null otherwise |
+| `format` | int | `5` |
+| `pid`, `ocaml` | int, string | Process ID and OCaml runtime version |
+| `capture`, `all` | bool | Effective capture mode and unfiltered conversion output |
+| `short_steps` | int or null | The capture override, or null: the short machine then runs the extracted production `cbn_short_steps`, which each machine attempt's `budget` records as evaluated |
+| `oracle_cut_s` | number | Effective verdict-oracle CPU limit, default 1800 |
+| `shadow_threshold_s` | number | Minimum short-machine CPU for a shadow, default 1 |
+| `shadow_cut_s` | number or null | Capture override, or null for the paired machine's actual CPU time |
+| `timer_interval` | int | 4096 fuel requests across both dimensions |
+| `idx_base` | int | 0 |
+| `key_meaningful`, `key_total` | int | 1000 and 100000, the two `Hashtbl.hash_param` bounds |
 
-Transitions close the preceding attempt, so no oracle time is lost on full fallback. The deciding attempt includes
-final diagnostic construction. Successful machine steps are starting budget minus remaining steps. A CbnWSteps
-failure uses that entry's actual starting budget. Other failures carry no state and have null steps.
-Machine transitions record the short call's input budget and the full call's initial-state budget before entry
-allocation. Each machine entry then supplies its actual starting budget after both roots are built: `steps` for
-`cbn_run_budget`, `s0.cbn_st_steps` for `cbn_run`. The latter value is also used for success and exhaustion counts.
+## Attempt measurements and counting fuel
 
-Historical format-2 `machine_answer`, `machine_why` and `steps` are replaced by the per-attempt fields; they are not
-single-pass aliases in format 3.
+Normal stages remain `syntactic`, `short-machine`, `oracle`, `full-machine`, in that order.
+A shadow is a separate `shadow-oracle` object, never a deciding stage or an extra machine run.
+Each completed attempt object has exactly these fields:
 
-A head is the term after every `tApp` is stripped from the left. It is printed as `{"kind": <the PCUIC constructor>}`,
-with more keys for three kinds:
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `stage` | string | Normal stage, `shadow-oracle`, or F5's `capture-oracle` |
+| `budget` | int or null | Actual starting machine budget; null for other stages |
+| `answer` | string | Syntactic: `equal`/`different`; machine: `CbnYes`/`CbnNoRule`/`CbnFail`; oracle: `accepted`/`error`/`fuel`/`cut` |
+| `why` | string or null | Actual machine failure constructor; original nested oracle fuel site; `cpu-limit` on a cut; otherwise null |
+| `seconds` | number | This attempt's nonnegative wall seconds |
+| `cpu_s`, `minor_words`, `major_words` | number, int, int, or null | This machine or oracle attempt's CPU seconds and `Gc.quick_stat` deltas; null for the syntactic attempt, which every conversion makes and which keeps one wall-clock read at each edge |
+| `steps` | int or null | Actual known machine steps; null otherwise |
+| `limit_s` | number or null | Oracle CPU limit; null for non-oracles |
+| `conversion_depth`, `reduction_depth` | int or null | Maximum supplied fuel depth, root numbered one; null for non-oracles |
+| `conversion_units`, `reduction_units` | int or null | Fuel requests while the attempt is open, including a request that trips the timer; null for non-oracles |
+| `timer_checks` | int or null | Entry plus each multiple of 4096 combined requests; null for non-oracles |
+| `cut` | bool | Sticky oracle cut, false for non-oracles |
 
-- `{"kind": "tConst", "name": <kername>}`
-- `{"kind": "tInd", "name": <the inductive's kername>, "index": <inductive_ind>}`
-- `{"kind": "tConstruct", "name": <the inductive's kername>, "index": <inductive_ind>, "ctor": <n>}`
+A machine attempt closes when its actual machine entry returns, before observer aggregates or
+a shadow run. Success steps are starting budget minus remaining steps. `CbnWSteps` supplies
+its actual starting budget as steps; other failures have unknown steps. Oracle attempts close
+when the oracle returns (or at the entry cut). Final refusal-diagnostic construction is not
+charged to the preceding solver. Clock/GC samples are per attempt, not declaration-wide aliases.
 
-The other kinds are `tRel`, `tVar`, `tEvar`, `tSort`, `tProd`, `tLambda`, `tLetIn`, `tCase`, `tProj`, `tFix`,
-`tCoFix` and `tPrim`.
+The two exact default-fuel sites are:
 
-### `gc`: at the end of a major GC cycle, at most once every 30 s
+- `pCUICSafeConversionEta.isconv_full`: `isconv_full_fuel cf x_type x default_fuel`.
+- `pCUICSafeReduceEta.reduce_stack_full`:
+  `reduce_stack_fuel cf flags x_type x _UU0393_ default_fuel`.
 
-A `Gc.create_alarm` runs while a phase is open: it is created when the first phase starts and deleted when the last
-phase ends. At the end of each major cycle it prints a line, but only when 30 s or more have passed since the
-previous `gc` line, or since the alarm was created. This shows where a capped run spends its time and memory, and how
-its heap grows.
+Each rewritten extracted module owns its typed `bet2428_counting_fuel : unit -> PCUICFuelEta.fuel`
+factory, also exported in its extracted `.mli` for native F5. The runtime observer precedes
+`PCUICFuelEta` in the mlpack and does not import it. The factories call
+`Bet2428_probe.fuel_request conversion depth`; `true` selects conversion, `false` reduction.
+The observer uses int refs. The initial supplied `FuelS` consumes depth one. Recursive and
+sibling requests preserve the extracted depth semantics: two sibling calls can both consume
+depth two; this is not a global decrementing work budget. Each new reducer invocation starts
+at root one, and the attempt keeps its maximum across nested invocations.
 
-A run that its cap stops prints no `decl-end` for the declaration it stops in, and no `convert` line for the
-conversion it stops in. So each `gc` line also carries the counts of the open declaration so far and the state of the
-running conversion (dispatch://BET-2428/comment/02a16ab6-841d-457b-875c-81a1841eb2f0). The last `gc` line of a
-censored run is its evidence for R1.
+An oracle scope resets counters, checks CPU at entry, then checks after each 4096 combined
+fuel requests. A zero limit cuts at entry without calling the oracle or requesting any fuel.
+At a later cut the triggering request returns `FuelO`, so it counts as a request but not as
+supplied depth. All later requests return `FuelO` without increasing counters until the scope
+closes. After return, the wrapper reports `cut` regardless of the returned oracle answer.
+Outside an oracle scope counting records nothing and never cuts, including after exceptions
+or a previous cut. With observation off, the two sites pass `default_fuel` unchanged.
+`check_codomain_ind`'s fuel is not changed. No counters, clocks or event records are allocated
+per machine tick: that hook remains one enabled test and one int-ref increment.
 
-| Field | Type | Unit | Source |
-| --- | --- | --- | --- |
-| `phase` | string or null | | the innermost open phase |
-| `decl`, `pos` | string, int, or null | | the open declaration; `null` when none is open |
-| `decl_s` | number or null | s | wall now minus wall at that declaration's `decl-start` |
-| `decl_conv` | object or null | | open declaration's aggregates. Conversion counts/times include returned conversions only. Machine counters include both entries as soon as each returns. |
-| `decl_steps` | int or null | machine steps | completed machine steps in `decl_conv.machine.steps_sum`, plus only the active machine's live ticks before its answer. Completed steps are never added twice. |
-| `decl_stuck` | list or null | | open declaration's stuck-head counts, null outside a declaration |
-| `conv_stage` | string or null | | current stage of the open conversion |
-| `conv_s` | number or null | s | completed attempt seconds plus active attempt seconds |
-| `conv_stage_s` | number or null | s | active attempt seconds only |
-| `conv_steps` | int or null | machine steps | sum of known completed machine steps plus active machine steps; null with no conversion |
-| `attempts` | list | | completed attempts of this conversion in execution order, empty with none open |
-| `active_attempt` | object or null | | same six fields, but answer/why are null, seconds/steps describe only the open attempt; null with no conversion |
-| `conv_lhs_head`, `conv_rhs_head` | object or null | | the heads of the two terms that `convert` was called with (`t0`, `u`), in the form of the `convert` line's heads; made when the `gc` line is printed, from the terms that `conv_begin` keeps until the conversion ends. `null` when no conversion is running. |
-| `minor_words`, `major_words` | int | words | `Gc.quick_stat`, since the process started |
-| `minor_collections`, `major_collections` | int | | `Gc.quick_stat`, since the process started |
-| `heap_words`, `top_heap_words` | int | words | `Gc.quick_stat` now |
-| `vm_rss_kb`, `vm_hwm_kb`, `vm_stk_kb`, `proc_error` | | | `/proc/self/status` now, as in `decl-end` |
+These checks do not bound work between fuel requests or time to return after a cut. In
+particular, a fuel error can be caught inside conversion and lead to a different path.
+A shadow can cost more than its paired machine. Shadow work changes GC/cache state; it is not
+a production schedule measurement or an exclusion bound for other fuel settings.
 
-## Where the hooks are
+## `convert`: completed conversion
 
-`safechecker-plugin/clean_extraction.sh` runs `python3 probe_patch.py src` after the extraction and on each later
-build. Each rewrite must occur exactly once, or already be present exactly once; missing or ambiguous anchors and
-partly patched files refuse before writing. The machine rewrites pin all ten `cbn_why` constructors. The patch tests
-require two real extractions and fail, never skip, without either. The patch and cleanup checks run the production
-`probe_patch.py` and `clean_extraction.sh` over the candidate's extraction. F's frozen extraction lacks the new entry
-points: the patch must refuse it and write no file.
+Every conversion updates normal aggregates, whether printed or not. A line is printed for
+any refusal, at least one wall second of normal solver work, any shadow, any verdict oracle,
+or `BET2428_PROBE_ALL=1`.
 
-The pinned candidate extraction in the patch tests is workbench `45880eb9ea16`, request 2, based on F. Its source
-tarball sha256 is `2f15817d81e24743f73ac13cab12f23e7bfcc5723a93f36ea82ddc00b991d7c9`; the output archive is
-`bench/workbench/45880eb9ea16/2/outputs.tar.gz`, sha256
-`053ee6c24fd90d116394ac99cee0ac1a66c11503373472628044baf21475a941`, under the issue's results prefix.
-This validates extracted source anchors, not an H1 build or capture of these probe changes. The rewrites include:
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `decl`, `pos` | string/int or null | Open declaration and its position, or null outside one |
+| `idx` | int | Index among ALL entries in that declaration, starting at zero; unprinted calls still count |
+| `key` | int or null | `Hashtbl.hash_param 1000 100000 (le, Gamma, t, u)`, computed only when the conversion reaches a shadow or a verdict oracle: after the machine attempt closes and before the oracle attempt opens, so outside all attempt timing. Null for every other conversion |
+| `stage` | string | Actual deciding normal stage |
+| `result`, `fuel` | string, bool | `ok`/`refused`; fuel true only for a final fuel refusal |
+| `s` | number | Sum of normal attempt wall seconds, excluding the shadow |
+| `attempts` | list | Completed normal attempts in execution order |
+| `shadow` | object or null | Separately measured shadow, or null when none ran |
+| `syntactic_s`, `machine_s`, `oracle_s` | number or null | Normal wall totals; machine includes short plus full; null if the relevant solver did not run |
+| `lhs_head`, `rhs_head` | object or null | Original heads on refusal, null on success |
+| `lhs_whnf_head`, `rhs_whnf_head` | object or null | Diagnostic weak heads on ordinary refusal, otherwise null |
 
-| File | Function | Rewrite (name printed by `probe_patch.py`) | Hook |
-| --- | --- | --- | --- |
-| `safeTemplateCheckerEta.ml` | `infer_and_print_template_program` | phases translation and checking | `Bet2428_probe.phase` around `trans_program p` and `infer_translated_program` |
-| `pCUICSafeCheckerEta.ml` | `check_wf_decls` | declaration start, steps and end | `decl_start` and `fresh_done` around `check_fresh`; `decl_step` before `make_abstract_env_ext`, `check_wf_decl` and `check_prim_op_decl`; `decl_end` on the bind chain's result |
-| `pCUICTypeCheckerEta.ml` | `convert` | ordered conversion attempts and final outcome | begin, transitions, oracle answer with original fuel site, final result; exception cleanup re-raises with the original backtrace |
-| `pCUICCallByNeedEta.ml` | `cbn_run`, `cbn_run_budget` | actual starting budget, answer, reason and steps | `machine_begin budget`, `machine_ok b budget left`, `machine_fail why steps` |
-| `pCUICCallByNeedEta.ml` | `cbn_tick` | machine steps so far | `if Bet2428_probe.on then Stdlib.incr Bet2428_probe.machine_ticks;` at the start of the `Npos p` branch: one test and one increment for each allowed step, no allocation |
-| `pCUICCallByNeedEta.ml` | `cbn_delta` | stuck machine: an axiom in the memo | `machine_stuck kn` |
-| `pCUICCallByNeedEta.ml` | `cbn_delta` | stuck machine: a constant with no body | `machine_stuck kn` |
-| `pCUICSafeReduceEta.ml` | `_reduce_stack` | stuck reducer: no denotation | `reducer_stuck Prim_no_denotation c` |
-| `pCUICSafeReduceEta.ml` | `_reduce_stack` | stuck reducer: an argument not a literal | `reducer_stuck Prim_not_literal c` |
-| `pCUICSafeReduceEta.ml` | `_reduce_stack` | stuck reducer: fewer arguments than the arity | `reducer_stuck Prim_partial c` |
-| `pCUICSafeReduceEta.ml` | `_reduce_stack` | stuck reducer: an axiom | `reducer_stuck Axiom c` |
+The key covers the conversion problem, context and both terms, not just the terms. It visits
+a bounded number of nodes; collisions and omitted tails remain possible. Equal-key repeat
+counts are **upper bounds on actual repeats**, not proved equality, reusable verdicts or
+savings. Keep `decl`, `pos`, `idx` and paired attempt identity; do not join on key alone.
+Outside-declaration indices are local to the outside accumulator, reset at its phase-end flush.
 
-Each hook is a statement of type `unit` placed before the expression it precedes, or a function that returns its
-argument (`phase`, `fresh_done`). The value that each function returns is the value that F's extraction returns.
+A head strips all left `tApp` constructors and has `kind` equal to its PCUIC constructor.
+`tConst` adds `name`; `tInd` adds `name`, `index`; `tConstruct` adds `name`, `index`, `ctor`.
+Other kinds are `tRel`, `tVar`, `tEvar`, `tSort`, `tProd`, `tLambda`, `tLetIn`, `tCase`,
+`tProj`, `tFix`, `tCoFix`, `tPrim`.
 
-`bench/test_probe_patch.py` also scans OCaml brackets outside nested comments, strings and character literals.
-Each rewrite must preserve its original bracket balance and lowest depth. The candidate's complete files and their
-patched copies must have balanced brackets and every top-level phrase at depth zero. Dropping one `)` from a rewrite
-must fail these checks; the test includes the missing `)` in the declaration rewrite that made the `cd5d0867` build
-fail. These are lexical checks, not an OCaml parser or typechecker.
+## Existing phase and declaration events
 
-## H1 capture surface
+The format-5 writer retains the normal phase/declaration fields:
 
-`render_build.py --schedule-capture` sets `SCHEDULE_CAPTURE=1` only for a capture build. Guard, workbench,
-report-TERM-test and planted modes are refused. It uses a distinct output folder ending `-schedule-capture`,
-so a previous ordinary build cannot skip the capture. It can be combined with `--with-test-suite`; k3's targets,
-inventory and OCAMLPATH handling are unchanged.
+- `phase` start: `phase`, `edge:"start"`, `cpu`. End: `phase`, `edge:"end"`, `cpu`,
+  `wall_s`, `cpu_s`, `exn` (null or original exception text), `outside`.
+  `quoting` and `glue-checking` come from `g_metarocq_safechecker.mlg`; `translation` and
+  `checking` come from extracted `infer_and_print_template_program`.
+- `decl-start`: `name`, `pos` (number of older declarations), `cpu`. The checker visits oldest
+  declarations first, before `check_fresh`, abstract-environment extension, `check_wf_decl`
+  and `check_prim_op_decl`.
+- `decl-end`: `name`, `pos`, `result` (`ok`/`error`), `failed_at` (null on success or the
+  failing step), `wall_s`, `cpu_s`, `fresh_s`, `minor_words`, `major_words`,
+  `minor_collections`, `major_collections`, `heap_words`, `top_heap_words`,
+  `vm_rss_kb`, `vm_hwm_kb`, `vm_stk_kb`, `proc_error`, `stuck`, `conv`.
+  `fresh_s` is null until fresh checking returns. The three memory-kB fields come from
+  `/proc/self/status`; unreadable/missing fields are null with `proc_error` explaining why.
+  Exceptions and cap kills leave a start without an end, not a synthetic failed declaration.
+- `outside` is `{stuck, conv}`, flushed at phase end. Every completed conversion belongs to
+  one declaration or one outside flush. A shadow is excluded from normal attempt, machine,
+  deciding-stage and stuck-head aggregates; its measurements remain on its conversion.
+- `stuck` is a descending-count list of `{name, by, n}`, with name/by tie breaks. Places are
+  `machine`, `reducer-axiom`, `reducer-prim-partial`, `reducer-prim-no-denotation`,
+  `reducer-prim-not-literal`. Only actual delta-enabled stuck heads count.
+- `conv` has `n`, `decided` (each normal stage: `{n,s}`), `refused`, `refused_fuel`,
+  `stage_s` (normal stage wall totals), `machine`, `longest` (null or `{s,stage}`).
+  Deciding `s` includes preceding normal attempts, never the shadow.
+  `machine` has `runs`, `answers`, `why`, `steps_sum`, `steps_max` (null if all unknown),
+  `steps_unknown`. Both actual passes count as soon as each returns, even before conversion end.
 
-After installing the plugin, build.sh runs this command, with the probe variables on this command only:
+## `gc`: open work, including a shadow
+
+A GC alarm is installed while phases are open. At a major-cycle end, at most once per 30 wall
+seconds, it emits `phase`, `decl`, `pos`, `decl_s`, `decl_conv`, `decl_steps`, `decl_stuck`,
+`idx`, `key` (null until computed), `conv_stage`, `conv_s`, `conv_stage_s`, `conv_steps`, `attempts`,
+`active_attempt`, `shadow`, `conv_lhs_head`, `conv_rhs_head`, process-wide GC counters and the
+same `/proc` fields as `decl-end`.
+
+`attempts` contains only completed normal attempts. `active_attempt` has the attempt schema
+above, but `answer`/`why` null, current elapsed measurements, live machine steps when known,
+and live oracle counters. It is null between normal attempts, including during a shadow:
+the already answered short machine is in `attempts`, while `shadow.answer`/`shadow.why` are
+null and its measurements/counters are live. `conv_stage` then remains `short-machine`.
+`conv_s` excludes shadow time; `conv_stage_s` is zero for that closed machine. Shadow time is
+only in `shadow`. `decl_steps` and `conv_steps` add completed and live machine steps once,
+not once more for the shadow. With no conversion, identity/stage/heads and both active objects
+are null and `attempts` is empty. Declaration fields are null outside a declaration.
+
+The alarm does not run observer work recursively while a line, slot update or timer check is
+in progress. Open terms are retained only until conversion end/abort. A capped run can have
+no final conversion or declaration event: preserve the last live snapshot and unknown work.
+Do not infer a zero-cost shadow or an unobserved success from a missing end.
+
+## Native captures and exact retained artifacts
+
+Only H1 build Jobs run compilers, native captures or process-control tests. After installation:
 
 ```sh
-BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture
+BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture CAPTURE_DIR=/scratch/out/schedule-probe
+BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-gc GC_CAPTURE_DIR=/scratch/out/schedule-probe-gc
 ```
 
-The Makefile links the actual packed plugin using its findlib package. The OCaml harness calls actual `convert`
-on the independently typed synthetic terms and error-only oracle of `test-suite/eta_cbn_schedule.v`, for Conv and
-Cumul. It covers S1–S7: S3, S4 and both S6 rows use `schedule_prod_t/u` on `schedule_slow_X` in the empty context
-(exhausted short machine, then oracle success or full-machine rescue); S7 preserves direct and nested fuel sites.
-Each call is inside real checking-phase and declaration hooks. The harness checks the actual verdict and saved
-diagnostic. No supplemental S3 no-rule row is run: `test-suite/eta_cbn_schedule.v` checks that pair
-(`schedule_eta_Γ`, `tRel 0`, `schedule_eta`) only with `cbn_run_budget`, in `short_eta_no_rule`, and gives it no
-typing witness and no `convert` example.
-A second run without either probe variable must print the same verdict and no stderr. No event sequence is
-manufactured.
+`capture` first runs a tiny real `MetaRocq SafeCheck`, without PROBE_ALL. It then calls the
+actual packed extracted `convert` on the existing typed schedule inputs, at both Conv and
+Cumul. No scheduler or successful trace is copied into the harness.
 
-Before the S rows, the target runs a tiny synthetic `MetaRocq SafeCheck`, without PROBE_ALL. Raw stdout/stderr,
-exits, commands, source hashes and raw-output hashes go to `/scratch/out/schedule-probe/`. Each line of
-`commands.txt` is the command value that the target executes next. `source-sha256.txt` is written before the tiny
-run. When the tiny run fails, the target stops before the S rows: it keeps the tiny run's exit, stdout and stderr,
-writes `raw-sha256.txt` over the files that exist, and fails. Build.sh retains `capture.log` and `capture.exit`
-even when the target fails; a missing target or any capture failure gives deterministic build exit 38.
-`publication.py` includes the raw `schedule-probe/` files in one immutable build attempt, before its `build.json`
-and the final `complete.json` reference. Capture or publication failure retains partial outputs under the build
-prefix's `failed/<pod>/schedule-probe/`, without a success marker. A failed upload of the attempt, or of the
-retained `schedule-probe/` files, ends the pod with exit 4. Exit 4 is retryable: with `backoffLimit` 3, the Job can
-start up to three more pods, each a cold build, within its `activeDeadlineSeconds`. Readers resolve that one
-complete attempt; `host_ops` recognizes `<commit>-schedule-capture` and `<commit>-test-suite-schedule-capture` and
-binds their commit for immutable and historical direct layouts.
+| Row | Native case/control | Required observation |
+| --- | --- | --- |
+| F1 | `F1`, shared-definition machine-success pair, real oracle, threshold 0 | Actual short-machine acceptance; real shadow `accepted`; evaluated machine budget 2000000000 |
+| F2 | `F2`, same pair, existing error-only oracle, threshold 0 | Same machine verdict; shadow ordinary `error` |
+| F3 | `F3`, same pair, threshold 0 and shadow limit 0 | Shadow entry `cut`, zero depths/requests; machine still accepts |
+| F4 | `F4`, `schedule_prod_t/u`, short budget 0 and verdict limit 0 | Actual short exhaustion, entry cut, then actual full-machine acceptance |
+| F5 | `F5`, finite consumers of the two exported extracted factories | Depth/request 7/8/9 (K=8), 4095/4096/4097; timer counts 1/2/2 at the latter boundaries; a zero-limit entry cut that requests no fuel; siblings, nested reducer scopes, exception/critical-exception cleanup and sticky caught-cut dominance |
+| F6 | F1–F4 repeated with both probe variables unset, same capture controls | Identical checker stdout/exit and empty diagnostic stderr |
+| F7 | `F7`, unset/empty/zero/2.5/-1/nan/infinity/oops limit | Valid controls run; invalid controls fail with no checker stdout or probe event |
 
-Run no compiler or capture in an issue pod. The implementer must run H1 compilation/linking and capture, then
-preserve the real outputs with their command/build provenance and sha256 in the private fixture store. Only then
-may reader tests add valid format-3 fixtures and check S1/S2 framing, all S-row attempts and open/censored passes.
+F5's `fuel` event is capture only: `sample` names the finite consumer, `oracle` is a measured
+`capture-oracle` object. `caught-cut` uses a 0.1-CPU-second limit, consumes 4095 requests,
+burns at least 0.2 real CPU seconds and requests again. Its thunk returns success after seeing
+FuelO twice, but the scope reports `cut`, 4096 requests and supplied depth 4095. No clock,
+fuel counter or event is fabricated. After closing, inactive factories are consumed again.
 
-## GC capture: `make -C bench/schedule_probe capture-gc`
+S1–S7 retain the original inputs and 1e6 capture short budget, with their off twins. They
+are not evidence of exhaustion at the new production budget. `identity-Conv/Cumul` contains
+six actual conversions in one declaration, with ALL disabled: unprinted syntactic calls,
+repeated machine inputs and changed contexts/terms. Stdout records independently evaluated
+`idx key` pairs on all four actual inputs; printed conversion identities must match them.
 
-The writer prints a `gc` line only at the end of a major GC cycle, 30 s or more after its previous `gc` line or the
-alarm's creation. Each S-row process of request 23 (workbench 25932694c07f) ended in less than 5 s, so the S-row
-captures hold no `gc` line. The target `capture-gc` captures actual writer `gc` lines while a short-machine, oracle
-or full-machine attempt is open. It is a separate target: build.sh's capture runs `capture` only. The S rows, the
-writer, its 30-s cadence and the ordinary filter do not change. Run it only in the H1 Job, after the plugin is
-installed:
+`capture-gc` includes `gc-short`, `gc-oracle`, `gc-full` (short budget 1e6), and `gc-shadow`
+(production short budget, shadow threshold zero). They reuse S3/S4's typed product inputs and
+add only real idle waits and runtime GC collections. The GC-only error oracle never returns
+success. Each mode runs to completion (120 s ceiling, exit 0) and under a cap (exit 124):
+31.6, 36, 33 and 36 wall seconds respectively. `gc-shadow` collects while the shadow is open
+at about phase second 31, then holds until phase second 41 (`gc_due=31`, `gc_hold=10`).
+Its completed short machine must remain separately measured.
+These waits perturb timing; none is a benchmark. Exit 124 alone is not evidence of the open
+stage: inspect its actual `gc` snapshot and absence of final conversion/declaration/phase-end
+records. Historical requests 25/26 proved the old three-mode paths for the format-3 writer,
+not this new writer or its shadow path; H1 must verify the new captures.
+
+Retain, unchanged, from the **same build and selected immutable attempt**:
+
+- `schedule-probe/`: `tiny.v`, `tiny.{stdout,stderr,exit}`; each S row and F1–F5 at both
+  problems as `<row>-<Conv|Cumul>.{stdout,stderr,exit}`; S and F1–F4 off twins as
+  `<row>-<Conv|Cumul>.off.{stdout,stderr,exit}`; `F7-<setting>-<problem>.*` for all eight
+  settings; `identity-<problem>.*`; `commands.txt`, `source-sha256.txt`, `raw-sha256.txt`.
+- `schedule-probe-gc/`: `<mode>-<problem>.{end,cap}.{stdout,stderr,exit}` for all four modes;
+  `commands.txt`, `source-sha256.txt`, `raw-sha256.txt`.
+- Build provenance: exact commit/tree/image, resolved `complete.json`/attempt identity,
+  build logs/results, capture command output/exit and source/extraction archives. Source
+  hashes cover the harness, Makefile, patcher, production budget source, runtime pair,
+  machine and type-checker modules, both fuel-site module/interface pairs and fuel module.
+  Raw hashes cover all retained raw output, exit, command and source-hash files.
+
+`commands.txt` records exactly the command values executed, including env clears/overrides.
+A failed tiny capture stops before the rows but retains its raw files, exits and hashes. A
+failed row keeps all rows that ran and fails the target. Missing captures fail tests, never
+skip. No successful captures are stored in source or manufactured for tests.
+
+## Patch checks, baseline and reader ownership
+
+The patcher validates all anchors, required constructor lists and top-level functions before
+writing. Missing, doubled, wrong-function or partial patches refuse without partial writes.
+It stages all changed files before replacement, restores originals on an installation I/O
+failure, and reports rollback failures rather than claiming success. A second invocation is
+idempotent. `apply(src, rewrites=REWRITES)` remains the public API for the later snapshot slice.
+Structural OCaml bracket tests are lexical checks, not parser/type/link checks; successful
+behavior comes from real native captures, not copied-source or hook-count assertions.
+
+Historical first-trial build: `925fb26e8372e84045fdc78f6b4c0547503b3595`.
+Its retained **post-patch** `extracted-src.tar.gz` has sha256
+`33ac84565ebfe116ba86bde4e98601604fcf094a457830db5d839986aa5e48d1`;
+selected attempt `253d5274576d4f4a84f5edb7f64a357f` under its `-schedule-capture` build prefix.
+Its exact `safechecker-plugin/probe_patch.py` is git blob
+`6e6a6ef37052bf56a5ac4054dc3474288c0a44ce`, sha256
+`a95df9171499d3d97ab3ea1e7593c513de6f0afd6f5b7eca17dc4d6edb127eed`.
+Recover clean baseline bytes only by the approved later recovery helper and round-trip test;
+never patch the retained archive in place. The original five `CANDIDATE_SHA256` pins remain
+unchanged; the new fuel module/interface pins come from F's real extraction. The two fuel
+anchors are present in both F and the historical archive; P1's own fresh extraction and
+native interface/type/link behavior still require H1 verification.
+
+In that checked-out H1 environment, after retaining/downloading the exact build's captures:
 
 ```sh
-BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-gc GC_CAPTURE_DIR=<dir>
+BET2428_EXTRACTED_SRC="$F_CLEAN_SRC" \
+BET2428_CANDIDATE_EXTRACTED_SRC="$RECOVERED_925_CLEAN_SRC" \
+BET2428_FORMAT5_CAPTURE=/scratch/out/schedule-probe \
+BET2428_FORMAT5_GC_CAPTURE=/scratch/out/schedule-probe-gc \
+uv run --with pytest --no-project pytest -p no:cacheprovider bench/test_probe_patch.py
 ```
 
-Its three modes are GC-only, not schedule rows, and no benchmark figure comes from them: their attempt seconds
-include idle waits. `./schedule_probe.exe <mode> <Conv|Cumul>` runs one checking phase and one declaration, with the
-real hooks, around one call of the actual extracted `convert`. Its first stdout line says what the mode adds.
+The reader/selector and clean-comparison/publication slices are separate from P1A:
 
-| Mode | Inputs and oracle | What the harness adds | Expected `gc` line |
-| --- | --- | --- | --- |
-| `gc-short` | S3's, with the real `eta_conv_oracle` | `Gc.full_major` when the phase starts, then an idle wait until 31 s after the phase start, before `decl-start` | in the short machine: `conv_stage` `short-machine`, `attempts` the syntactic attempt (`different`), active `budget` 1000000 |
-| `gc-oracle` | S4's, with a GC-only error oracle | in the oracle: `Gc.full_major`, an idle wait until 31 s after the phase start, another `Gc.full_major`, 10 s more of idle wait | in the oracle: `conv_stage` `oracle`, `attempts` the syntactic and short-machine attempts (`CbnFail`, `CbnWSteps`, 1000000 steps), active `steps` null |
-| `gc-full` | S4's, with a GC-only error oracle | in the oracle: `Gc.full_major`, an idle wait until 31 s after the phase start | in the full machine: `conv_stage` `full-machine`, `attempts` syntactic, short-machine and oracle (`error`), active `budget` 4000000000 |
+| Surface | Owner/consumer |
+| --- | --- |
+| Runtime wire writer and extracted hook API | `bet2428_probe.ml/.mli`, `probe_patch.py` |
+| Actual native conversion and F5 factory callers | `bench/schedule_probe/schedule_probe.ml` |
+| Phase callers | `g_metarocq_safechecker.mlg`, extracted `safeTemplateCheckerEta` |
+| Patch CLI caller | `clean_extraction.sh`; its build scripts remain unchanged in this slice |
+| Format-5 validation/normalization | P1B: `bench/probe_read.py`, `test_probe_read.py::test_format5_capture_rows` |
+| Candidate selection (capture mode refused) | P1B: `bench/m2_shadow.py`, `test_m2_shadow.py::test_decision_rows` |
+| Clean extraction recovery/snapshot/comparison and build publication | Later slice; not implemented by P1A |
 
-Each input is well typed for the reasons S3's and S4's are, in `test-suite/eta_cbn_schedule.v`: the modes use
-`schedule_slow_X` (`schedule_slow_wf_extE`), `schedule_prod_t` and `schedule_prod_u` in the empty context
-(`schedule_prod_t_typed`, `schedule_prod_u_typed`, `schedule_hprod_t`, `schedule_hprod_u`), unchanged.
-`S3_oracle_after_exhaustion` and `S4_full_after_ordinary_error` give the accepted verdict for Conv and Cumul. The
-GC-only error oracle answers `Some schedule_ordinary_error` to every call, as `error_only_oracle
-schedule_ordinary_error` does. It never answers success, and its waits and GC calls change no value.
-
-Each `gc` line is the writer's own output. The harness never calls `gc_line` and prints no probe line. It changes no
-clock or counter: the waits use real time on the writer's clock, and collections use the runtime's `Gc.full_major`.
-H1 request 25 observed the expected short-machine and full-machine snapshots in complete and capped runs. Its
-oracle mode used `Gc.major`: capped runs had no `gc` line, and complete runs first reported the full machine.
-H1 request 26 verified the full-collection oracle variant in Conv and Cumul, both complete and capped. In all
-12 accepted captures, `conv_steps` and `decl_steps` equal completed machine steps (0 in `gc-short`, 1000000 in
-the others) plus the active machine's steps, counted once. Request 25's oracle captures are not oracle fixtures.
-
-Each mode runs twice for each of Conv and Cumul, with `timeout --foreground --kill-after=5`:
-
-- To its end, at most 120 s: exit 0. Stdout: the mode's line, then `<mode> <Conv|Cumul> Checked`. Stderr: one
-  `gc` line, then the `convert`, `decl-end` and phase end lines.
-- Capped: exit 124 (`timeout` ended it). Stdout: the mode's line only. Stderr ends inside the target attempt, after
-  its `gc` line, with no `convert` or `decl-end` line and no phase end.
-
-The caps are seconds after launch: 31.6 (`gc-short`), 36 (`gc-oracle`) and 33 (`gc-full`). Requests 25 and 26 reached
-the intended attempts at those caps. An exit of 124 alone does not prove where a run stopped: validate the active
-`gc` stage and the absence of conversion, declaration-end and phase-end events. The target collects every output
-and checks exit codes; the reader's fixture inventory must also check these event properties.
-
-`GC_CAPTURE_DIR` (default `/scratch/out/schedule-probe-gc`) receives `<mode>-<Conv|Cumul>.end.*` and `.cap.*`
-(`stdout`, `stderr`, `exit`), `commands.txt`, `source-sha256.txt` and `raw-sha256.txt`. The target fails (make's
-exit 2) when any run exits otherwise than expected, and keeps every file.
-
+Stored formats 2, 3 and 4 retain their bytes and decoding. Historical format-2 semantics are
+in [8bb102f3's protocol](https://github.com/theorem-labs/metarocq/blob/8bb102f33bdd89d3b0aebd301e3f484cac7c705d/bench/PROBE.md);
+format-3 semantics and its frozen native captures are in
+[925fb26e's protocol](https://github.com/theorem-labs/metarocq/blob/925fb26e8372e84045fdc78f6b4c0547503b3595/bench/PROBE.md).
+Format 4 is the separate pre-force census. A format-5 writer is not evidence that any current
+reader accepts it: the later reader slice must add that support without reinterpreting history.
