@@ -20,9 +20,6 @@ cofix.v
 coind_case.v
 erasure_live_test.v
 erasure_test.v
-eta_cbn_same_susp.v
-eta_cbn_same_susp_controls.v
-eta_cbn_same_susp_timeout.v
 evars.v
 extractable.v
 fix_delta.v

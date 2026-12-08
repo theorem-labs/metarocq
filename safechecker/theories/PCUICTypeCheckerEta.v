@@ -33,9 +33,9 @@ From MetaRocq.SafeChecker Require Import PCUICEqualityDec PCUICErrorsEta PCUICWf
   PCUICTypingEtaDefs PCUICTypingEtaHyps.
 (* The fuel of the codomain walk ([check_codomain_ind_fuel]); names used qualified. *)
 From MetaRocq.SafeChecker Require PCUICFuelEta.
-(* The call-by-need fast path (BET-298) over the η environment: [PCUICCallByNeedEta] is the η copy of
-   [PCUICCallByNeed] (its ETA-COPY header lists the differences);
-   [PCUICCallByNeedSoundEta] holds the proved instance [cbn_conv_soundE_proved] that accepts its [true]. *)
+(* The call-by-need fast path (BET-298) over the η environment: [PCUICCallByNeedEta] is the copy of integ-all8's
+   (1a92b56c) machine; [PCUICCallByNeedSoundEta] holds the proved instance [cbn_conv_soundE_proved] that accepts
+   its [true]. *)
 From MetaRocq.SafeChecker Require PCUICCallByNeedEta PCUICCallByNeedSoundEta.
 (* ETAK ship: the proved instances of the reduction machine's facts and of the η typing facts (ETAK discharge,
    lanes/eta/etak/discharge-transcriptions.md); Required only, made the instances of [Typecheck] below. *)

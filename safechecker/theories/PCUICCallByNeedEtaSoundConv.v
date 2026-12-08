@@ -57,11 +57,7 @@ Set Default Goal Selector "1".
   ([ws_cumul_pbE]) under [wfE Σ], where base's are [⊢] under [wf Σ]; each congruence step uses the
   E twin of base's ([PCUICCallByNeedEtaSoundCong], [PCUICConversionEtaCongr]), each reduction
   lemma its [ClosedBodies] twin ([red_on_free_vars_cb]), with [ClosedBodies Σ] from
-  [wfE_ClosedBodies].
-
-  The η machine has one rule that base's does not, the same-suspension guard
-  [PCUICCallByNeedEta.cbn_susp_same]: [cbn_conv_slot_eq] states the arm with it, and
-  [cbn_conv_slot_sound_g] proves its case by [cbn_susp_same_sound]. *)
+  [wfE_ClosedBodies]. *)
 
 (** ** Soundness of the machine's syntactic tests
 
@@ -3211,41 +3207,11 @@ Section ConvGhost.
 
   (** ** [cbn_conv_slot] *)
 
-  (** The same-suspension guard ([PCUICCallByNeedEta.cbn_susp_same]) is sound. In a state with
-    [cbn_MI], each of the two suspension cells stands for a reduct of its address's ghost term
-    ([cbn_gk_cells]); their codes have one term ([cbn_same_id_sound_table]), their environment of
-    addresses has one reading ([cbn_g_slots_addr_only_eq], from [cbn_susp_same_true]), and their
-    [nvals] and [goff] are equal, so the two reducts are one term and the ghost terms are
-    convertible at every [conv_pb]. *)
-  Lemma cbn_susp_same_sound L Q lo G pb a1 a2 t1 t2 s :
-    cbn_MI L Q lo G s -> G a1 = Some t1 -> G a2 = Some t2 -> cbn_susp_same a1 a2 s = true ->
-    cbn_lift_conv L Q pb t1 t2.
-  Proof.
-    intros hm h1 h2 hg. pose proof hm as [hL hLQ hok _].
-    destruct (cbn_susp_same_true a1 a2 s hg) as (vs & n & o & c1 & c2 & e1 & e2 & hid & hvs).
-    destruct (cbn_gk_cells _ _ _ _ _ _ _ _ _ _ hok a1 _ e1)
-      as [t1' [ht1 [hb1|[u1 [hu1 hr1]]]]]; [discriminate hb1|].
-    destruct (cbn_gk_cells _ _ _ _ _ _ _ _ _ _ hok a2 _ e2)
-      as [t2' [ht2 [hb2|[u2 [hu2 hr2]]]]]; [discriminate hb2|].
-    rewrite h1 in ht1. injection ht1 as <-. rewrite h2 in ht2. injection ht2 as <-.
-    pose proof hu1 as [ce1 [hg1 hi1]]%cbn_g_cell_susp_cok.
-    pose proof hu2 as [ce2 [hg2 hi2]]%cbn_g_cell_susp_cok.
-    pose proof (cbn_same_id_sound_table _ ce1 ce2 c1 c2 hid hg1 hi1 hg2 hi2) as hc.
-    apply cbn_g_cell_susp_inv in hu1. apply cbn_g_cell_susp_inv in hu2.
-    destruct (cbn_g_susp_inv _ _ _ _ _ _ hu1) as (ts1 & hts1 & _ & ->).
-    destruct (cbn_g_susp_inv _ _ _ _ _ _ hu2) as (ts2 & hts2 & _ & ->).
-    assert (hts : ts1 = ts2) by exact (cbn_g_slots_addr_only_eq _ _ _ _ _ _ hts1 hts2 hvs).
-    subst ts2.
-    refine (cbn_lift_conv_red L Q pb t1 t2 _ _ hL hLQ hr1 hr2 _).
-    rewrite <- hc. exact (cbn_lift_conv_refl _ _ _ _ hL).
-  Qed.
-
   Lemma cbn_conv_slot_eq k L le x1 x2 rs s :
     cbn_conv_slot X_type X Γ nctx (CbnFS k) L le x1 x2 rs s =
     match x1, x2 with
     | CbnSAddr a1, CbnSAddr a2 =>
       if cbn_haddr_eqb a1 a2 then CbnCOk (true, rs, s)
-      else if cbn_susp_same a1 a2 s then CbnCOk (true, rs, s)
       else cbn_conv_eval X_type X Γ nctx (k tt) L le x1 x2 rs s
     | CbnSInl vs1 n1 o1 c1, CbnSInl vs2 n2 o2 c2 =>
       match cbn_conv_same_code X_type X Γ nctx (k tt) L (cbn_mkEnv vs1 n1 o1) c1
@@ -3272,17 +3238,12 @@ Section ConvGhost.
     destruct x1 as [a1|vs1 n1 o1 c1]; destruct x2 as [a2|vs2 n2 o2 c2];
       cbv beta iota in he;
       try exact (hE L Q lo G pb _ _ t1 t2 rs s b rs' s' hm hr hx1 hx2 he).
-    - destruct (cbn_haddr_eqb a1 a2) eqn:Ea.
-      + injection he as <- <- <-. split; [exact (cbn_post_refl _ _ _ _ _ _ hm hr)|]. intros _.
-        apply cbn_haddr_eqb_eq in Ea. subst a2.
-        apply cbn_g_slot_addr_inv in hx1. apply cbn_g_slot_addr_inv in hx2.
-        rewrite hx1 in hx2. injection hx2 as <-. exact (cbn_lift_conv_refl _ _ _ _ hL).
-      + (* The same-suspension guard: [cbn_susp_same_sound]. *)
-        destruct (cbn_susp_same a1 a2 s) eqn:Eg;
-          [|exact (hE L Q lo G pb _ _ t1 t2 rs s b rs' s' hm hr hx1 hx2 he)].
-        injection he as <- <- <-. split; [exact (cbn_post_refl _ _ _ _ _ _ hm hr)|]. intros _.
-        apply cbn_g_slot_addr_inv in hx1. apply cbn_g_slot_addr_inv in hx2.
-        exact (cbn_susp_same_sound L Q lo G pb a1 a2 t1 t2 s hm hx1 hx2 Eg).
+    - destruct (cbn_haddr_eqb a1 a2) eqn:Ea;
+        [|exact (hE L Q lo G pb _ _ t1 t2 rs s b rs' s' hm hr hx1 hx2 he)].
+      injection he as <- <- <-. split; [exact (cbn_post_refl _ _ _ _ _ _ hm hr)|]. intros _.
+      apply cbn_haddr_eqb_eq in Ea. subst a2.
+      apply cbn_g_slot_addr_inv in hx1. apply cbn_g_slot_addr_inv in hx2.
+      rewrite hx1 in hx2. injection hx2 as <-. exact (cbn_lift_conv_refl _ _ _ _ hL).
     - assert (hs1 : cbn_g_susp nctx Q G (cbn_mkEnv vs1 n1 o1) c1.(cbn_c_term) t1)
         by (eapply cbn_g_slot_inl_inv; exact hx1).
       assert (hc1 : cbn_gcok G c1) by (eapply cbn_g_slot_inl_cok; exact hx1).
