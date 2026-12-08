@@ -1089,6 +1089,45 @@ def test_checkpoint_restores_pinned_loader_without_source_configuration(tmp_path
     assert done.stdout.strip().startswith(str(root) + "/")
 
 
+def test_checkpoint_restores_tree_attributes_without_lazy_fetch(tmp_path, monkeypatch):
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    environ = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    environ.update(GIT_NO_LAZY_FETCH="1", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+
+    def git(root, *args):
+        done = subprocess.run(["git", "-c", "protocol.allow=never", "-c", "user.name=checkpoint fixture",
+                               "-c", "user.email=checkpoint@test.invalid", "-C", str(root), *args],
+                              env=environ, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        assert done.returncode == 0, done.stdout + done.stderr
+        return done.stdout
+
+    source = tmp_path / "source"
+    source.mkdir()
+    git(source, "init", "--template=")
+    (source / "package/src").mkdir(parents=True)
+    (source / ".gitattributes").write_text("package/src/* checkpoint-root=from-root\n")
+    (source / "package/.gitattributes").write_text("src/* checkpoint-ancestor=from-ancestor\n")
+    selected = "package/src/selected.txt"
+    (source / selected).write_text("real tracked fixture\n")
+    git(source, "add", ".gitattributes", "package")
+    git(source, "commit", "-m", "attribute fixture")
+    commit = git(source, "rev-parse", "HEAD").strip()
+    expected = {
+        f"{selected}: checkpoint-root: from-root",
+        f"{selected}: checkpoint-ancestor: from-ancestor",
+    }
+    assert set(git(source, "check-attr", "--source=HEAD", "-a", "--", selected).splitlines()) == expected
+
+    data = gt_checkpoint.create(source, commit, ("package/src",))
+    archive = tmp_path / "checkpoint.tar"
+    archive.write_bytes(data)
+    root = tmp_path / "restored"
+    gt_checkpoint.restore(archive, hashlib.sha256(data).hexdigest(), commit, root)
+    # Missing attribute blobs can silently produce no output, even when check-attr exits 0.
+    # Assert the consumer-visible values from both the root and ancestor declarations.
+    assert set(git(root, "check-attr", "--source=HEAD", "-a", "--", selected).splitlines()) == expected
+
+
 def test_checkpoint_refuses_corrupt_input_before_creating_checkout(tmp_path, checkpoint_input):
     _, data = checkpoint_input
     archive = tmp_path / "checkpoint.tar"

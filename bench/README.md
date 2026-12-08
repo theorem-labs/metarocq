@@ -230,6 +230,10 @@ metadata, the unchanged import directories and the explicitly declared resource 
 directories. `rev-list --no-walk --filter=blob:none` selects trees without history or
 unrelated blob traversal. Selected subtrees and individual blobs must be present locally;
 missing objects refuse instead of fetching.
+Selection also includes committed `.gitattributes` blobs at the repository root and every
+ancestor directory of each selected path. Create and restore derive them from the pinned
+tree, require their objects locally and materialize them so tree-based attribute reads cannot
+trigger lazy fetching.
 Object reads use a fresh bare reader with a process-local alternate pointing at the source
 object database, not the source repository's remote/promisor configuration. The alternate
 is never archived. No network clone, whole-HEAD blob-size scan or full-history scan runs.

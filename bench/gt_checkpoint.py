@@ -14,7 +14,7 @@ import sys
 import tarfile
 import tempfile
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 _SECONDS = 120
 _COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -87,6 +87,21 @@ def _selected(root: Path, commit: str, paths: tuple[str, ...], *, objects=None, 
     return found
 
 
+def _with_attributes(root: Path, commit: str, paths: tuple[str, ...], *, objects=None, say=lambda line: None) -> tuple[str, ...]:
+    """Include tree-owned attribute files above selected paths; selected subtrees already contain their own."""
+    candidates = sorted({str(parent / ".gitattributes")
+                         for path in paths for parent in PurePosixPath(path).parents})
+    listing = _git("-C", str(root), "ls-tree", "-z", "--full-name", commit, "--", *candidates,
+                   objects=objects, say=say)
+    attributes = []
+    for entry in listing.split(b"\0"):
+        if entry:
+            fields, name = entry.split(b"\t", 1)
+            if fields.split()[1] == b"blob":
+                attributes.append(name.decode("utf-8"))
+    return tuple(dict.fromkeys((*paths, *attributes)))
+
+
 @contextmanager
 def _reader(source: Path, commit: str):
     if not _COMMIT.fullmatch(commit):
@@ -115,10 +130,11 @@ def read_files(source: Path, commit: str, paths: tuple[str, ...]) -> dict[str, b
 
 
 def create(source: Path, commit: str, paths: tuple[str, ...]) -> bytes:
-    """Pack the pinned commit, all its trees, and only the committed blobs in ``paths``; never fetch missing inputs."""
+    """Pack the pinned commit, its trees, selected source blobs and their attributes; never fetch missing inputs."""
     paths = _paths(paths)
     with _reader(source, commit) as (root, object_dir):
         selected = _objects(root, commit, trees_only=True, objects=object_dir)
+        paths = _with_attributes(root, commit, paths, objects=object_dir)
         selected.update(_selected(root, commit, paths, objects=object_dir))
         pack = _git("-C", str(root), "pack-objects", "--stdout", "--window=0", "--compression=0", "--no-reuse-object",
                     data=("\n".join(sorted(selected)) + "\n").encode(), objects=object_dir)
@@ -169,13 +185,14 @@ def restore(archive: Path, sha256: str, commit: str, out: Path, *, say=print) ->
     git_dir = out / ".git"
     (git_dir / "shallow").write_text(commit + "\n")
     (git_dir / "info").mkdir(exist_ok=True)
-    (git_dir / "info/sparse-checkout").write_text("".join(f"/{path}\n" for path in paths))
     _git("-C", str(out), "update-ref", "--no-deref", "HEAD", commit, say=say)
     if _git("-C", str(out), "rev-parse", "HEAD", say=say).decode().strip() != commit:
         raise Refused("checkpoint HEAD differs from the pinned commit")
     if _git("-C", str(out), "rev-list", "--count", "HEAD", say=say).strip() != b"1":
         raise Refused("checkpoint is not depth one")
     _objects(out, commit, trees_only=True, say=say)
+    paths = _with_attributes(out, commit, paths, say=say)
+    (git_dir / "info/sparse-checkout").write_text("".join(f"/{path}\n" for path in paths))
     _selected(out, commit, paths, say=say)  # A missing selected blob is never excused as a promised object.
     _git("-C", str(out), "fsck", "--full", "--strict", say=say)
     _git("-C", str(out), "read-tree", "--reset", "-u", commit, say=say)

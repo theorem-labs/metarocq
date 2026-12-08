@@ -329,8 +329,11 @@ Retain, unchanged, from the **same build and selected immutable attempt**:
   `gt-checkpoint/inputs.txt`, `restore.{log,exit}` and `load.{log,exit}` with the same immutable
   success attempt; ordinary failures retain all available receipts under `failed/<pod>/`.
   Git's native pack/index operations restore an offline shallow sparse/promisor checkout:
-  only the selected import directories and declared resource files/directories materialize;
+  only the selected import directories, declared resources and required `.gitattributes`
+  files materialize;
   the generated promisor has no URL. Sparse patterns support both files and directories.
+  Create and restore derive those attribute blobs from the pinned tree at the root and each
+  selected path's ancestor directories, requiring them offline before sparse materialization.
   Tree and selected-blob checks reject missing required objects even when fsck permits
   intentionally omitted blobs. The source config/auth/alternates are never copied.
   Measure the declared resource blobs before construction, in addition to the import sources,
