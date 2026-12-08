@@ -6,7 +6,13 @@ The push of 2026-12-06 was refused by the repository's leak check on task data: 
 check files, run records and outputs. Those files live in one tarball,
 ``gs://theorem-build-io/results/BET-2428/bench/private-fixtures/<sha256>.tar.gz``, whose sha256 and object name
 ``private_fixtures.lock`` pins. The tarball holds regular files only: ``f_rows.json`` (F's 60 rows,
-``make_f_rows.py``), ``f-runs/`` (F's run directories), ``f-jobs/`` (their Job records) and ``SOURCES.md``.
+``make_f_rows.py``), ``f-runs/`` (F's run directories), ``f-jobs/`` (their Job records), ``forged/`` (F's reads of the
+111 forged cases on H1, ``x4_record.check_forged``'s), ``probe/first-run/`` (T2's first probe run, cut),
+``probe/schedule-v3/`` (real typed native conversion and GC captures with commands and provenance),
+``probe/preforce-v4/`` (the real format-4 census capture of the H1 build Job, with a ``SOURCES.md`` of its Job,
+commit, command and each file's sha256), ``v4-calibration/`` (V4's real same-day F controls and DIAG runs, with their
+Jobs, copy commands and sha256 in its ``SOURCES.md``) and ``SOURCES.md``. Historical members keep their original
+bytes.
 
 - ``make SOURCE --out TARBALL [--write-lock]`` builds the tarball from a directory, deterministically (members in
   name order, mode 0644, mtime 0, uid and gid 0, no owner names, GNU tar, gzip with mtime 0 and no file name), and

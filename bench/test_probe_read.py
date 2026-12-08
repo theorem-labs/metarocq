@@ -1,0 +1,1331 @@
+"""``probe_read.py``: ``read_probe`` one case per row of plan.md v20, 5.4, ``profile_md``, T2's first real probe run,
+and the format-3 reader of plan.md v27 over the real schedule captures.
+
+The real run (``test_read_probe_on_the_first_real_probe_run``) is an accepted run of 31 s: it has no cap, no refusal
+and no ``gc`` line. The rows it cannot show are tested on outputs constructed, line by line, in the exact form of the
+probe's writer (``safechecker-plugin/src/bet2428_probe.ml``: compact JSON, keys in ``bench/PROBE.md``'s order, seconds
+with 6 decimals, counts as integers; :class:`ProbeLines`, historical format 2). The records are
+``check_run.record_doc``'s (the runner's own writer) and the samples ``check_run.Sampler``'s (its own writer, over a
+fake ``/proc``). Constructed declaration names are invented (``Diag.example.*``), never an r188 name; the real run is
+read from the private fixture store's ``probe/first-run/``.
+
+Every valid format-3 shape is a real capture of the private store's ``probe/schedule-v3/`` (H1 requests 23, 25 and
+26): the S rows and the GC captures, read by ``read_native_capture``, since a native capture has no record and none
+is made for it. A malformed format-3 input is one line of a real capture changed in memory; the stored files are left
+unchanged.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from collections import Counter
+from pathlib import Path
+from typing import NamedTuple
+
+import pytest
+
+import check_run
+import private_fixtures
+import probe_read as pr
+
+HEAD = "1" * 40
+OBJECT = "Diag_object"
+NOW = "2026-12-06T00:00:00Z"
+T0 = 1765000000.0
+SUCCESS = "Environment is well-formed and Diag.example.top has type False"
+
+
+class ProbeLines:
+    """Probe lines in the exact form of ``safechecker-plugin/src/bet2428_probe.ml``'s writer: ``BET2428-PROBE ``,
+    compact JSON, keys in PROBE.md's order, seconds with 6 decimals, counts as integers."""
+
+    def __init__(self, t0: float = T0):
+        self.lines, self.seq, self.t = [], 0, t0
+
+    @staticmethod
+    def value(value) -> str:
+        if isinstance(value, bool) or value is None or isinstance(value, (int, str)):
+            return json.dumps(value, ensure_ascii=False)
+        if isinstance(value, float):
+            return f"{value:.6f}"
+        if isinstance(value, dict):
+            return "{" + ",".join(f"{json.dumps(k)}:{ProbeLines.value(v)}" for k, v in value.items()) + "}"
+        return "[" + ",".join(ProbeLines.value(v) for v in value) + "]"
+
+    def add(self, ev, fields, *, dt=1.0, seq=None):
+        self.t += dt
+        doc = {"ev": ev, "seq": self.seq if seq is None else seq, "t": self.t, **fields}
+        self.lines.append("BET2428-PROBE " + self.value(doc))
+        self.seq = doc["seq"] + 1
+
+    def probe(self, fmt=2):
+        self.add("probe", {"format": fmt, "pid": 4242, "ocaml": "4.14.2"}, dt=0.0)
+
+    def phase_start(self, phase, cpu=0.5):
+        self.add("phase", {"phase": phase, "edge": "start", "cpu": cpu})
+
+    def phase_end(self, phase, wall_s=1.0, cpu_s=1.0, exn=None):
+        self.add("phase", {"phase": phase, "edge": "end", "cpu": 2.0, "wall_s": wall_s, "cpu_s": cpu_s, "exn": exn,
+                           "outside": {"stuck": [], "conv": conv()}})
+
+    def decl_start(self, name, pos, cpu=1.0):
+        self.add("decl-start", {"name": name, "pos": pos, "cpu": cpu})
+        self.decl_start_t = self.t
+
+    def decl_end(self, name, pos, *, wall_s=1.0, result="ok", failed_at=None, stuck=(), conversions=None):
+        self.add("decl-end", {"name": name, "pos": pos, "result": result, "failed_at": failed_at, "wall_s": wall_s,
+                              "cpu_s": wall_s, "fresh_s": 0.001, **WORDS, "vm_rss_kb": 2_000_000, "vm_hwm_kb": 2_100_000,
+                              "vm_stk_kb": 8_192, "proc_error": None, "stuck": list(stuck), "conv": conversions or conv()},
+                 dt=wall_s)
+
+    def convert(self, decl, pos, *, stage="oracle", result="ok", answer="CbnFail", why="CbnWSteps", steps=4_000_000_000):
+        self.add("convert", {"decl": decl, "pos": pos, "stage": stage, "result": result, "fuel": False, "s": 2.5,
+                             "syntactic_s": 0.001, "machine_s": 1.2, "oracle_s": 1.299, "machine_answer": answer,
+                             "machine_why": why, "steps": steps, "lhs_head": None, "rhs_head": None, "lhs_whnf_head": None,
+                             "rhs_whnf_head": None})
+
+    def gc(self, phase, decl, pos, *, stuck=(), conv_stage=None, decl_conv=None):
+        running = conv_stage is not None
+        head = {"kind": "tConst", "name": "Diag.example.f"}
+        self.add("gc", {"phase": phase, "decl": decl, "pos": pos,
+                        "decl_s": None if decl is None else self.t + 30.0 - self.decl_start_t,
+                        "decl_conv": None if decl is None else (decl_conv or conv()),
+                        "decl_steps": None if decl is None else 1000,
+                        "decl_stuck": None if decl is None else list(stuck), "conv_stage": conv_stage,
+                        "conv_s": 12.5 if running else None, "conv_stage_s": 12.0 if running else None,
+                        "conv_steps": 999 if conv_stage == "machine" else None,
+                        "conv_lhs_head": head if running else None, "conv_rhs_head": head if running else None,
+                        **WORDS, "vm_rss_kb": 3_000_000, "vm_hwm_kb": 3_100_000, "vm_stk_kb": 16_384, "proc_error": None},
+                 dt=30.0)
+
+    def text(self, rocq_lines=()) -> str:
+        return "\n".join([*self.lines, *rocq_lines]) + "\n"
+
+
+WORDS = {"minor_words": 1_000_000, "major_words": 200_000, "minor_collections": 40, "major_collections": 2,
+         "heap_words": 3_000_000, "top_heap_words": 3_500_000}
+
+
+def conv(n=0, *, oracle=0, why=None, answers=None, stage_s=None):
+    return {"n": n, "decided": {"syntactic": {"n": n - oracle, "s": 0.5 if n - oracle else 0.0},
+                                "machine": {"n": 0, "s": 0.0}, "oracle": {"n": oracle, "s": 2.5 if oracle else 0.0}},
+            "refused": 0, "refused_fuel": 0, "stage_s": stage_s or {"syntactic": 0.5 if n else 0.0, "machine": 0.0, "oracle": 0.0},
+            "machine": {"runs": sum((answers or {}).values()), "answers": {"CbnYes": 0, "CbnNoRule": 0, "CbnFail": 0, **(answers or {})},
+                        "why": why or {}, "steps_sum": 0, "steps_max": None, "steps_unknown": 0},
+            "longest": None if n == 0 else {"s": 2.5 if oracle else 0.5, "stage": "oracle" if oracle else "syntactic"}}
+
+
+def record_bytes(object_name=OBJECT, *, commit=HEAD, time_cap=True, exit_status=None, wall=19780.0, probe=True,
+                 sample=1, **fields) -> bytes:
+    """A check run's ``record.json`` by ``check_run.record_doc`` (the runner's writer) for a probe run of ``sample``."""
+    run_id = check_run.run_id(commit, object_name, check_run.OBJECT, None, check_run.NONE, check_run.TIME_CAP_SECONDS,
+                              sample=sample)
+    base = {key: None for key in check_run.RECORD_KEYS - {"format"}}
+    base.update(run_id=run_id, sample=sample, pod="bet2428-bench-check-0123456789ab-x7k2p",
+                job="bet2428-bench-check-0123456789ab",
+                intent="0123456789ab", object=object_name, kind="object", profile="none", probe=probe,
+                build_commit=commit, started_at=NOW, ended_at=NOW, time_cap=time_cap, oom_killed=False,
+                exit_status=exit_status, wall_seconds=wall, cpu_seconds=wall, memory_peak_bytes=7_000_000_000,
+                node="gke-node", instance_type="n2-highmem-80",
+                node_cpu=check_run.read_node_cpu({check_run.CPUINFO: "model name\t: Intel(R) Xeon(R) CPU @ 2.80GHz\n",
+                                                  check_run.MEMINFO: "MemTotal:       660454944 kB\n"}.__getitem__,
+                                                 lambda: 80))
+    base.update(fields)
+    return json.dumps(check_run.record_doc(**base), sort_keys=True).encode()
+
+
+def historical(record: bytes, fmt: int) -> bytes:
+    """``record`` (format 3, by ``check_run.record_doc``) in the exact schema of the historical format ``fmt`` (1 or 2,
+    ``check_run.RECORD_KEYS_BY_FORMAT``): the keys that format did not have removed. The runner wrote format 1 until
+    2026-12-06 and format 2 until the sample index; every real run directory copied so far holds format 1 (the private
+    store's ``probe/first-run/``, T4's runs), none format 2, so format 2 is built here from the writer's own record."""
+    doc = json.loads(record)
+    kept = {key: value for key, value in doc.items() if key in check_run.RECORD_KEYS_BY_FORMAT[fmt]}
+    return json.dumps({**kept, "format": fmt}, sort_keys=True).encode()
+
+
+class _Proc:
+    """A fake leaf and ``/proc`` for ``check_run.Sampler``."""
+
+    def read(self, path):
+        return {"/leaf/memory.current": "123456789\n", "/leaf/cgroup.procs": "42\n",
+                "/proc/42/status": "Name:\trocq\nVmHWM:\t  2100000 kB\nVmRSS:\t  2000000 kB\nVmStk:\t     8192 kB\n"}.get(path)
+
+
+def _samples(tmp_path, count=2) -> str:
+    path = tmp_path / "samples.jsonl"
+    sampler = check_run.Sampler(_Proc(), "/leaf", str(path), upload_part=lambda n, text: None, clock=lambda: NOW,
+                                monotonic=iter([0.0, *[30.0 * i for i in range(1, count + 1)]]).__next__)
+    for _ in range(count):
+        sampler.sample()
+    return path.read_text(encoding="utf-8")
+
+
+def _finished() -> ProbeLines:
+    """Row 1's run: quoting, then three declarations (0.25, 4 and 1.5 s), each with its end line, then the checking
+    phase's end; Rocq's success line follows."""
+    w = ProbeLines()
+    w.probe()
+    w.phase_start("quoting")
+    w.phase_end("quoting", wall_s=1.5)
+    w.phase_start("checking")
+    for pos, (name, wall, stuck) in enumerate([("Diag.example.a", 0.25, ()),
+                                                ("Diag.example.b", 4.0, ({"name": "Diag.example.ax", "by": "machine", "n": 12},)),
+                                                ("Diag.example.c", 1.5, ())]):
+        w.decl_start(name, pos)
+        w.decl_end(name, pos, wall_s=wall, stuck=stuck)
+    w.phase_end("checking", wall_s=6.0)
+    return w
+
+
+# --- 5.4, one case per row --------------------------------------------------------------------------------------------
+
+
+def test_read_probe_row1_each_declaration_and_the_slowest(tmp_path):
+    read = pr.read_probe(_finished().text([SUCCESS]), _samples(tmp_path), record_bytes(time_cap=False, exit_status=0, wall=10.0))
+    names = [(d["name"], d["pos"], d["wall_s"], d["censored"], d["ended_by"]) for d in read["declarations"]]
+    assert names == [("Diag.example.a", 0, 0.25, False, None), ("Diag.example.b", 1, 4.0, False, None),
+                     ("Diag.example.c", 2, 1.5, False, None)]
+    b = read["declarations"][1]
+    assert b["words"] == WORDS
+    assert b["proc"] == {"vm_rss_kb": 2_000_000, "vm_hwm_kb": 2_100_000, "vm_stk_kb": 8_192, "proc_error": None}
+    assert b["stuck"] == [{"name": "Diag.example.ax", "by": "machine", "n": 12}]
+    assert read["slowest"] == {"name": "Diag.example.b", "pos": 1, "wall_s": 4.0, "censored": False, "share": 0.4}
+    assert (read["ended"]["verdict"], read["ended"]["row"]) == ("accepted", 4)
+    assert [(p["phase"], p["wall_s"]) for p in read["phases"]] == [("quoting", 1.5), ("checking", 6.0)]
+    assert read["samples"] == {"count": 2, "gaps": 0, "memory_current_max": 123456789, "vm_hwm_kb_max": 2100000,
+                               "vm_stk_kb_max": 8192}
+    assert (read["stopped_in"], read["lost_lines"], read["build_commit"], read["object"]) == (None, 0, HEAD, OBJECT)
+    assert read["run_dir"] == check_run.run_dir(read["run_id"]) + "bet2428-bench-check-0123456789ab-x7k2p/"
+
+
+def _capped() -> tuple[ProbeLines, float]:
+    """Row 2's run: one declaration ended, one in progress at the cap, with two gc lines; the counters of the last."""
+    w = ProbeLines()
+    w.probe()
+    w.phase_start("checking")
+    w.decl_start("Diag.example.a", 0)
+    w.decl_end("Diag.example.a", 0, wall_s=2.0)
+    w.decl_start("Diag.example.slow", 1)
+    start = w.t
+    w.gc("checking", "Diag.example.slow", 1, stuck=[{"name": "Diag.example.ax", "by": "machine", "n": 3}])
+    w.gc("checking", "Diag.example.slow", 1, stuck=[{"name": "Corelib.Strings.PrimString.make", "by": "reducer-prim-no-denotation",
+                                                     "n": 9}], conv_stage="machine",
+         decl_conv=conv(2, oracle=1, why={"CbnWSteps": 1}, answers={"CbnFail": 1}))
+    return w, start
+
+
+def test_read_probe_row2_a_declaration_in_progress_at_the_cap_is_censored():
+    w, start = _capped()
+    read = pr.read_probe(w.text(), "", record_bytes(time_cap=True, wall=19780.0))
+    slow = read["declarations"][1]
+    assert (slow["name"], slow["censored"], slow["ended_by"], slow["end_line"]) == ("Diag.example.slow", True, "time cap", None)
+    assert slow["wall_s"] == 60.0
+    assert (slow["timing_basis"], slow["timing_line"], slow["timing_t"]) == (
+        "through last captured event", 7, w.t)
+    assert slow["stuck"] == [{"name": "Corelib.Strings.PrimString.make", "by": "reducer-prim-no-denotation", "n": 9}]
+    assert slow["conv"]["machine"]["why"] == {"CbnWSteps": 1} and slow["last_gc"]["conv_steps"] == 999
+    assert read["slowest"]["censored"] is True and read["slowest"]["name"] == "Diag.example.slow"
+    assert read["stopped_in"]["name"] == "Diag.example.slow" and read["stopped_in"]["quoted"] == w.lines[-1]
+
+
+def test_read_probe_row3_no_probe_line():
+    with pytest.raises(pr.Refused, match="^not a probe run$"):
+        pr.read_probe(SUCCESS + "\n", "", record_bytes(time_cap=False, exit_status=0, wall=1.0))
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [(lambda line: line[:-2], "not JSON"),
+     (lambda line: line.replace('"ev":"decl-end"', '"ev":"decl-stop"'), "the event 'decl-stop'"),
+     (lambda line: line.replace('"pos":1,', '"pos":1,"extra":0,', 1), "has the keys"),
+     (lambda line: line.replace('"fresh_s":0.001000,', "", 1), "has the keys"),
+     (lambda line: line.replace('"pos":1,', '"pos":"1",', 1), "is not a whole number"),
+     (lambda line: line.replace('"result":"ok"', '"result":null', 1), "is not one of ok, error"),
+     (lambda line: line.replace('"by":"machine"', '"by":"elsewhere"', 1), "is not one of machine")],
+    ids=["not-json", "unknown-event", "extra-key", "missing-key", "wrong-type", "null-not-allowed", "unknown-by"],
+)
+def test_read_probe_row4_a_probe_line_that_does_not_parse(change, reason):
+    w = _finished()
+    index = next(i for i, line in enumerate(w.lines) if '"name":"Diag.example.b"' in line and "decl-end" in line)
+    w.lines[index] = change(w.lines[index])
+    with pytest.raises(pr.Refused, match=f"^probe line {index + 1} does not parse: .*{reason}"):
+        pr.read_probe(w.text([SUCCESS]), "", record_bytes(time_cap=False, exit_status=0, wall=10.0))
+
+
+def test_read_probe_row4_a_probe_line_of_format_1():
+    w = ProbeLines()
+    w.probe(fmt=1)
+    w.decl_start("Diag.example.a", 0)
+    with pytest.raises(pr.Refused, match="^probe line 1 is not the probe line of format 2 or 3 or 4 at seq 0$"):
+        pr.read_probe(w.text(), "", record_bytes())
+
+
+def test_read_probe_row5_an_end_line_with_no_start_line_or_two_starts_open():
+    w = ProbeLines()
+    w.probe()
+    w.decl_end("Diag.example.a", 0)
+    with pytest.raises(pr.Refused, match="^probe line 2: an end line of Diag.example.a at 0 with no start line open$"):
+        pr.read_probe(w.text(), "", record_bytes())
+    w = ProbeLines()
+    w.probe()
+    w.decl_start("Diag.example.a", 0)
+    w.decl_start("Diag.example.b", 1)
+    with pytest.raises(pr.Refused, match="^probe lines 2 and 3: two start lines open$"):
+        pr.read_probe(w.text(), "", record_bytes())
+
+
+def test_read_probe_row6_a_declaration_of_0_s_is_kept():
+    w = ProbeLines()
+    w.probe()
+    w.decl_start("Diag.example.zero", 0)
+    w.decl_end("Diag.example.zero", 0, wall_s=0.0)
+    read = pr.read_probe(w.text([SUCCESS]), "", record_bytes(time_cap=False, exit_status=0, wall=3.0))
+    assert [(d["name"], d["wall_s"]) for d in read["declarations"]] == [("Diag.example.zero", 0.0)]
+    assert read["slowest"]["share"] == 0.0
+
+
+@pytest.mark.parametrize("samples", [None, "", "\n"], ids=["absent", "empty", "blank"])
+def test_read_probe_row7_no_samples(samples):
+    read = pr.read_probe(_finished().text([SUCCESS]), samples, record_bytes(time_cap=False, exit_status=0, wall=10.0))
+    assert read["samples"] == "no samples" and len(read["declarations"]) == 3
+
+
+def test_read_probe_row8_a_conversion_the_oracle_decided_after_the_machine_failed():
+    w = ProbeLines()
+    w.probe()
+    w.decl_start("Diag.example.c", 0)
+    w.convert("Diag.example.c", 0)
+    w.decl_end("Diag.example.c", 0, wall_s=3.0, conversions=conv(1, oracle=1, why={"CbnWSteps": 1}, answers={"CbnFail": 1}))
+    read = pr.read_probe(w.text([SUCCESS]), "", record_bytes(time_cap=False, exit_status=0, wall=4.0))
+    decl = read["declarations"][0]
+    assert decl["conv"]["decided"]["oracle"] == {"n": 1, "s": 2.5} and decl["conv"]["machine"]["why"] == {"CbnWSteps": 1}
+    assert [(c["stage"], c["machine_answer"], c["machine_why"]) for c in decl["conversions"]] == [("oracle", "CbnFail", "CbnWSteps")]
+
+
+def test_read_probe_row9_a_conversion_line_before_any_declaration():
+    w = ProbeLines()
+    w.probe()
+    w.convert(None, None)
+    with pytest.raises(pr.Refused, match="^probe line 2: a conversion line before any declaration's start line$"):
+        pr.read_probe(w.text(), "", record_bytes())
+
+
+@pytest.mark.parametrize(("record", "reason"), [(None, "no record"), (b"", "no record"),
+                                                (record_bytes(build_commit=None), "no record: it names no build commit"),
+                                                (b"{}", "no record: not a record of check_run's form: format None is not 1 or 2 or 3"),
+                                                (record_bytes(input_refused="tree: sha256", time_cap=False),
+                                                 r"no record: rocq did not run \(tree: sha256\)")],
+                         ids=["absent", "empty", "no-build-commit", "other-form", "rocq-did-not-run"])
+def test_read_probe_row10_no_record(record, reason):
+    with pytest.raises(pr.Refused, match=f"^{reason}$"):
+        pr.read_probe(_finished().text([SUCCESS]), "", record)
+
+
+@pytest.mark.parametrize("field", ["wall_seconds", "cpu_seconds"],
+                         ids=["numeric_overflow-wall", "numeric_overflow-cpu"])
+def test_read_probe_row10_no_record_numeric_overflow(field):
+    """Row 10 over T2's first real probe run and its real record, whose wall or CPU seconds change in memory to a JSON
+    integer that no float holds: ``check_run.read_record`` refuses that record, so the read is ``no record``, never an
+    ``OverflowError``."""
+    folder = private_fixtures.root() / pr.REAL_FIXTURE
+    output = (folder / "output.txt").read_text(encoding="utf-8")
+    changed = json.dumps({**json.loads((folder / "record.json").read_bytes()), field: 10 ** 400}).encode()
+    with pytest.raises(pr.Refused, match="^no record: a run that ran without its wall and CPU seconds$"):
+        pr.read_probe(output, "", changed)
+
+
+def test_read_probe_row11_a_declaration_open_at_a_run_that_ended_without_a_cap():
+    w = ProbeLines()
+    w.probe()
+    w.decl_start("Diag.example.deep", 0)
+    start = w.t
+    w.gc("checking", "Diag.example.deep", 0)
+    output = w.text(['File "./bet1402_check.v", line 2, characters 0-30:', "Error: Stack overflow."])
+    read = pr.read_probe(output, "", record_bytes(time_cap=False, exit_status=1, wall=50.0))
+    deep = read["declarations"][0]
+    assert (deep["censored"], deep["ended_by"]) == (False, "no verdict: input: Stack overflow.")
+    assert deep["wall_s"] == 30.0
+    assert deep["timing_basis"] == "through last captured event"
+    assert read["stopped_in"]["ended_by"] == deep["ended_by"]
+
+
+def test_read_probe_refuses_a_line_order_it_does_not_describe():
+    w = _finished()
+    w.lines.insert(3, w.lines[2])  # the same seq twice
+    with pytest.raises(pr.Refused, match="^probe line 4: seq 2 after 2$"):
+        pr.read_probe(w.text([SUCCESS]), "", record_bytes(time_cap=False, exit_status=0, wall=10.0))
+
+
+def test_read_samples_refuses_a_line_of_another_form():
+    with pytest.raises(pr.Refused, match="^samples line 1 does not read"):
+        pr.read_samples('{"at": "x"}\n')
+
+
+# --- profile.md -------------------------------------------------------------------------------------------------------
+
+
+def test_profile_md_renders_the_runs_and_marks_censored_and_hypothesis():
+    w, _start = _capped()
+    capped = pr.read_probe(w.text(), "", record_bytes(time_cap=True, wall=19780.0))
+    text = pr.profile_md([capped])
+    lines = text.splitlines()
+    assert lines[0] == "# Profile of the probe runs (plan.md v20, T4, R1)"
+    row = lines[4]
+    assert row.startswith(f"| {OBJECT} | 1 | {capped['run_dir']} | bet2428-bench-check-0123456789ab | no verdict: time (time cap) |")
+    assert "| Diag.example.slow (censored) |" in row and "(through last captured event)" in row
+    assert "Diag.example.slow, 60.000 s, censored, through last captured event |" in row
+    assert "| CbnWSteps 1 |" in row and "Corelib.Strings.PrimString.make (reducer-prim-no-denotation) 9" in row
+    assert lines[-1].startswith("The conversion in progress at the last gc line (probe line 7): stage machine, 12.500 s, "
+                                "machine steps 999, heads")
+    assert lines[-1].endswith("(censored).")
+    w2 = ProbeLines()
+    w2.probe()
+    w2.decl_start("Diag.example.nocount", 0)
+    unmeasured = pr.read_probe(w2.text(), "", record_bytes(time_cap=True, wall=60.0))
+    assert "hypothesis: no counters measured" in pr.profile_md([unmeasured]).splitlines()[4]
+
+
+@pytest.mark.parametrize("loader_delay", [0.0, 250.0])
+@pytest.mark.parametrize("wall", [1000.0, 19780.0])
+def test_open_timing_uses_the_last_gc_observation_not_loader_or_cap(loader_delay, wall):
+    w = ProbeLines(T0 + loader_delay)
+    w.probe()
+    w.decl_start("Diag.example.open", 0)
+    w.gc("checking", "Diag.example.open", 0)
+    read = pr.read_probe(w.text(), "", record_bytes(time_cap=True, wall=wall))
+    d = read["declarations"][0]
+    assert (d["wall_s"], d["timing_basis"], d["timing_line"], d["timing_t"]) == (
+        30.0, "through last captured event", 3, T0 + loader_delay + 31.0)
+    assert read["slowest"]["share"] == round(30.0 / wall, 6)
+    assert read["stopped_in"]["timing_basis"] == "through last captured event"
+    assert "(at least)" not in pr.profile_md([read])
+
+
+def test_open_timing_uses_gc_elapsed_counter_at_its_own_capture():
+    w = ProbeLines()
+    w.probe()
+    w.decl_start("Diag.example.open", 0)
+    w.gc("checking", "Diag.example.open", 0)
+    gc = json.loads(w.lines[-1][len(pr.PREFIX):])
+    gc["decl_s"] = 12.0
+    w.lines[-1] = pr.PREFIX + ProbeLines.value(gc)
+    read = pr.read_probe(w.text(), "", record_bytes())
+    assert read["declarations"][0]["wall_s"] == 12.0
+
+
+def test_open_timing_uses_a_later_probe_event_without_extending_gc_counters():
+    w = ProbeLines()
+    w.probe()
+    w.decl_start("Diag.example.open", 0)
+    w.gc("checking", "Diag.example.open", 0)
+    w.convert("Diag.example.open", 0)
+    read = pr.read_probe(w.text(), "", record_bytes())
+    d = read["declarations"][0]
+    assert (d["wall_s"], d["timing_line"], d["timing_t"], d["last_gc"]["line"]) == (
+        31.0, 4, T0 + 32.0, 3)
+
+
+@pytest.mark.parametrize("capped", [True, False], ids=["cap", "error"])
+def test_open_declaration_without_observation_has_unknown_timing_not_zero(capped):
+    w = ProbeLines()
+    w.probe()
+    w.decl_start("Diag.example.unobserved", 0)
+    read = pr.read_probe(w.text(), "", record_bytes(time_cap=capped, exit_status=None if capped else 1))
+    d = read["declarations"][0]
+    assert (d["wall_s"], d["timing_basis"], d["timing_line"], d["timing_t"]) == (
+        None, "no usable timing observation", None, None)
+    assert read["slowest"] is None
+    assert read["stopped_in"]["timing_basis"] == "no usable timing observation"
+    assert "no usable timing observation" in pr.profile_md([read])
+
+
+def test_complete_declaration_keeps_its_decl_end_measurement_and_basis():
+    read = pr.read_probe(_finished().text([SUCCESS]), "", record_bytes(time_cap=False, exit_status=0, wall=10.0))
+    assert [(d["wall_s"], d["cpu_s"], d["timing_basis"]) for d in read["declarations"]] == [
+        (0.25, 0.25, "decl-end"), (4.0, 4.0, "decl-end"), (1.5, 1.5, "decl-end")]
+
+
+POD = "bet2428-bench-check-0123456789ab-x7k2p"
+SAMPLE_PROFILE_ROWS = ("one arm, samples 1, 2 and 3", "two arms, samples 1 and 2 of each", "format 2 reads as sample 1",
+                       "format 2 of a sampled run id", "format 3 whose sample is not its run id's")
+
+
+def _capped_read(record: bytes) -> dict:
+    return pr.read_probe(_capped()[0].text(), "", record)
+
+
+@pytest.mark.parametrize("row", SAMPLE_PROFILE_ROWS)
+def test_sample_profile_rows(row):
+    """plan.md v23, the writer/consumer row of ``probe_read._record``, ``read_probe`` and ``profile_md``: each read
+    names its sample, run id, run directory and output location; ``profile_md`` gives each sample its own row and its
+    own titled section, never one for two; a historical record reads as sample 1, and a record whose sample is not its
+    run id's is refused. The records are ``check_run.record_doc``'s (``record_bytes``), format 2 its exact schema
+    (``historical``)."""
+    base = check_run.run_id(HEAD, OBJECT, "object", None, "none", 19780, sample=1)
+    location = "gs://theorem-build-io/results/BET-2428/bench/run-dirs/{}/" + POD + "/output.txt"
+    if row in ("one arm, samples 1, 2 and 3", "two arms, samples 1 and 2 of each"):
+        other = check_run.run_id("2" * 40, OBJECT, "object", None, "none", 19780, sample=1)
+        arms = ([(HEAD, 1, base), (HEAD, 2, base + "-sample2"), (HEAD, 3, base + "-sample3")]
+                if row.startswith("one arm") else
+                [(HEAD, 1, base), ("2" * 40, 1, other), (HEAD, 2, base + "-sample2"), ("2" * 40, 2, other + "-sample2")])
+        reads = [_capped_read(record_bytes(commit=commit, sample=sample)) for commit, sample, _rid in arms]
+        assert [(r["sample"], r["run_id"], r["build_commit"]) for r in reads] == [(s, rid, c) for c, s, rid in arms]
+        assert [r["output_location"] for r in reads] == [location.format(rid) for _c, _s, rid in arms]
+        lines = pr.profile_md(reads).splitlines()
+        assert [line.split(" | ")[:3] for line in lines[4:4 + len(arms)]] == [
+            [f"| {OBJECT}", str(s), f"results/BET-2428/bench/run-dirs/{rid}/{POD}/"] for _c, s, rid in arms]
+        assert lines[4 + len(arms)] == ""
+        assert [line for line in lines if line.startswith("## ")] == [f"## {OBJECT}: {rid}, sample {s}" for _c, s, rid in arms]
+    elif row == "format 2 reads as sample 1":
+        read = _capped_read(historical(record_bytes(), 2))
+        assert (read["sample"], read["run_id"], read["output_location"]) == (1, base, location.format(base))
+        assert pr.profile_md([read]).splitlines()[4].split(" | ")[1] == "1"
+    elif row == "format 2 of a sampled run id":
+        with pytest.raises(pr.Refused, match=f"^no record: sample 1 disagrees with run id '{base}-sample2', whose sample is 2$"):
+            _capped_read(historical(record_bytes(sample=2), 2))
+    else:
+        doc = json.loads(record_bytes(sample=2))
+        with pytest.raises(pr.Refused, match=f"^no record: sample 3 disagrees with run id '{base}-sample2', whose sample is 2$"):
+            _capped_read(json.dumps({**doc, "sample": 3}).encode())
+
+
+# --- the real run ----------------------------------------------------------------------------------------------------
+
+
+def test_read_probe_on_the_first_real_probe_run():
+    """T2's first real probe run (plan 6.2; ``probe/first-run/SOURCE.md`` of the private fixture store names its run
+    directory): ``record.json`` and ``samples.jsonl`` whole, ``output.txt`` cut to its first 51 and last 50 probe lines
+    and every other line. Every probe line the real writer printed reads; the figures are checked against the raw
+    lines, read here by a plain scan, and against the record."""
+    folder = private_fixtures.root() / pr.REAL_FIXTURE
+    if not folder.is_dir():
+        pytest.fail(f"the first real probe run is not in the private fixture store: add {pr.REAL_FIXTURE} "
+                    "(output.txt, samples.jsonl, record.json and SOURCE.md naming its run directory) in a new store version "
+                    "(bench/README.md, 'The private fixture store')")
+    output = (folder / "output.txt").read_text(encoding="utf-8")
+    record = (folder / "record.json").read_bytes()
+    read = pr.read_probe(output, (folder / "samples.jsonl").read_text(encoding="utf-8"), record)
+    events = [json.loads(line[len(pr.PREFIX):]) for line in output.splitlines() if line.startswith(pr.PREFIX)]
+    ends = [event for event in events if event["ev"] == "decl-end"]
+    assert (len(events), len(read["declarations"]), len(ends)) == (101, 46, 46)
+    assert [(d["name"], d["pos"], d["wall_s"], d["result"]) for d in read["declarations"]] == [
+        (e["name"], e["pos"], e["wall_s"], e["result"]) for e in ends]
+    slowest = max(ends, key=lambda e: e["wall_s"])
+    doc = json.loads(record)
+    assert (doc["wall_seconds"], doc["exit_status"], doc["probe"], doc["build_commit"]) == (
+        31.237, 0, True, "5b1a7a05a01bcda888ec76ccb9f6c4bc15d985ca")
+    assert read["slowest"] == {"name": slowest["name"], "pos": slowest["pos"], "wall_s": slowest["wall_s"], "censored": False,
+                               "share": round(slowest["wall_s"] / 31.237, 6)}
+    assert (read["ended"]["verdict"], read["ended"]["row"], read["stopped_in"], read["open_phases"]) == ("accepted", 4, None, [])
+    assert read["lost_lines"] == 6_414  # the cut: seq 51 to 6,464
+    assert [(p["phase"], p["wall_s"]) for p in read["phases"]] == [
+        ("quoting", 2.698574), ("translation", 0.430598), ("checking", 19.398942), ("glue-checking", 19.82981)]
+    assert read["samples"] == {"count": 2, "gaps": 0, "memory_current_max": 2574520320, "vm_hwm_kb_max": 2567708,
+                               "vm_stk_kb_max": 1668}
+    assert read["run_dir"] == f"results/BET-2428/bench/run-dirs/{doc['run_id']}/{doc['pod']}/"
+    # A record of format 1 (before the sample index) holds no sample and reads as sample 1, its run directory the one
+    # it was written to.
+    assert (doc["format"], "sample" in doc, read["sample"], check_run.read_run_id(doc["run_id"]).sample) == (1, False, 1, 1)
+
+
+def _first_line(lines, ev):
+    """The number of the first probe line of the event ``ev`` in ``lines``."""
+    return next(number for number, line in enumerate(lines, 1)
+                if line.startswith(pr.PREFIX) and json.loads(line[len(pr.PREFIX):])["ev"] == ev)
+
+
+@pytest.mark.parametrize(("ev", "field", "value"), [("probe", "t", 10 ** 400), ("decl-start", "cpu", -10 ** 400),
+                                                    ("decl-end", "wall_s", 10 ** 400)],
+                         ids=["header-time", "declaration-cpu-clock", "format-2-duration"])
+def test_read_probe_refuses_a_number_beyond_the_float_range(ev, field, value):
+    """``read_probe`` refuses a JSON integer that no float holds, as ``read_native_capture`` does, in a time, a CPU
+    clock or a format-2 duration: the refusal names its probe line, and no ``OverflowError`` escapes. The input is T2's
+    first real probe run (format 2) and its record; the first line of the event ``ev`` changes in memory."""
+    folder = private_fixtures.root() / pr.REAL_FIXTURE
+    output, record = (folder / "output.txt").read_text(encoding="utf-8"), (folder / "record.json").read_bytes()
+    pr.read_probe(output, "", record)  # the unchanged run reads
+    lines = output.split("\n")
+    number = _first_line(lines, ev)
+    _line(number, _put(field, value=value))(lines)
+    with pytest.raises(pr.Refused,
+                       match=f"^probe line {number} does not parse: seconds is outside the finite numeric range$"):
+        pr.read_probe("\n".join(lines), "", record)
+
+
+def test_read_samples_refuses_seconds_beyond_the_float_range():
+    """A sample's ``seconds`` that no float holds is refused with its line, not raised. The input is T2's real samples,
+    their first line changed in memory."""
+    lines = (private_fixtures.root() / pr.REAL_FIXTURE / "samples.jsonl").read_text(encoding="utf-8").split("\n")
+    lines[0] = json.dumps({**json.loads(lines[0]), "seconds": 10 ** 400})
+    with pytest.raises(pr.Refused, match="^samples line 1 does not read: seconds is outside the finite numeric range$"):
+        pr.read_samples("\n".join(lines))
+
+
+def _first_run_share(wall_s, run_wall):
+    """T2's first real probe run and its record, changed in memory: the first ``decl-end`` line's ``wall_s`` and the
+    record's ``wall_seconds``. Gives the output, the record, that line's number and its declaration's name and
+    position."""
+    folder = private_fixtures.root() / pr.REAL_FIXTURE
+    lines = (folder / "output.txt").read_text(encoding="utf-8").split("\n")
+    number = _first_line(lines, "decl-end")
+    _line(number, _put("wall_s", value=wall_s))(lines)
+    end = json.loads(lines[number - 1][len(pr.PREFIX):])
+    record = json.loads((folder / "record.json").read_bytes())
+    return ("\n".join(lines), json.dumps({**record, "wall_seconds": run_wall}).encode(), number,
+            f"{end['name']} at {end['pos']}")
+
+
+@pytest.mark.parametrize("wall_s", [1e308, 10 ** 308], ids=["float", "integer"])
+def test_read_probe_refuses_a_share_beyond_the_float_range(wall_s):
+    """The slowest declaration's share of the run's wall takes ``_num``'s rule: a finite wall over a finite run wall
+    whose quotient no float holds is refused, naming the declaration's timing line, never read as ``inf``."""
+    output, record, number, decl = _first_run_share(wall_s, 1e-308)
+    with pytest.raises(pr.Refused, match="^" + re.escape(
+            f"probe line {number}: the share of {decl} in the run's wall 1e-308: inf is not a number") + "$"):
+        pr.read_probe(output, "", record)
+
+
+def test_profile_md_refuses_a_share_with_no_finite_percentage():
+    """``profile_md`` writes the share as a percentage, which takes ``_num``'s rule too: the read keeps a finite share
+    above 1, and a percentage of it that no float holds is refused, naming the run and the declaration, never written
+    as ``inf%``."""
+    output, record, _, decl = _first_run_share(1e308, 1.0)
+    read = pr.read_probe(output, "", record)
+    assert read["slowest"]["share"] == 1e308
+    with pytest.raises(pr.Refused, match="^" + re.escape(
+            f"{read['run_id']}, {decl}: the share 1e+308 as a percentage: inf is not a number") + "$"):
+        pr.profile_md([read])
+
+
+# --- format 3: the real schedule captures (plan.md v27, "Probe changes and reader/writer contract") -------------------
+
+SCHEDULE = "probe/schedule-v3/"
+#: Historical writer identity: line 5 of source-sha256.txt in rows-request23, rows-request25, gc-request25 and
+#: gc-request26 of the locked private store records this digest for safechecker-plugin/src/bet2428_probe.ml.
+#: It identifies the writer that produced these captures, not the current working-tree writer.
+CAPTURE_WRITER_SHA256 = "8db4672e18363b8257fdd220e5149ab9f21cc3e7adbdd69fee540b6684d8f6c1"
+ROW_REQUESTS = ("rows-request23", "rows-request25")
+SIDES = ("Conv", "Cumul")
+SCHEDULE_STAGES = ("syntactic", "short-machine", "oracle", "full-machine")
+DIRECT, NESTED = "schedule-direct-site", "schedule-original-site"
+_SYN = ("syntactic", "different", None)
+_SHORT_OUT = ("short-machine", "CbnFail", "CbnWSteps")
+_SHORT_NO = ("short-machine", "CbnNoRule", None)
+#: S1 to S7 (``test-suite/eta_cbn_schedule.v``, run by ``bench/schedule_probe/schedule_probe.ml``): the deciding stage,
+#: the result, the final fuel flag, the ordered attempts as (stage, answer, why), and the outcome that the harness
+#: prints from the saved diagnostic, apart from the probe.
+S_ROWS = {
+    "S1": ("syntactic", "ok", False, (("syntactic", "equal", None),), "Checked"),
+    "S2": ("short-machine", "ok", False, (_SYN, ("short-machine", "CbnYes", None)), "Checked"),
+    "S3": ("oracle", "ok", False, (_SYN, _SHORT_OUT, ("oracle", "accepted", None)), "Checked"),
+    "S4": ("full-machine", "ok", False,
+           (_SYN, _SHORT_OUT, ("oracle", "error", None), ("full-machine", "CbnYes", None)), "Checked"),
+    "S5": ("full-machine", "refused", False,
+           (_SYN, _SHORT_NO, ("oracle", "error", None), ("full-machine", "CbnNoRule", None)), "NotCumulSmaller"),
+    "S6-direct": ("full-machine", "ok", False,
+                  (_SYN, _SHORT_OUT, ("oracle", "fuel", DIRECT), ("full-machine", "CbnYes", None)), "Checked"),
+    "S6-nested": ("full-machine", "ok", False,
+                  (_SYN, _SHORT_OUT, ("oracle", "fuel", NESTED), ("full-machine", "CbnYes", None)), "Checked"),
+    "S7-direct": ("full-machine", "refused", True,
+                  (_SYN, _SHORT_NO, ("oracle", "fuel", DIRECT), ("full-machine", "CbnNoRule", None)),
+                  f"NotEnoughFuel:{DIRECT}"),
+    "S7-nested": ("full-machine", "refused", True,
+                  (_SYN, _SHORT_NO, ("oracle", "fuel", NESTED), ("full-machine", "CbnNoRule", None)),
+                  f"NotEnoughFuel:{NESTED}"),
+}
+#: The starting budgets that the captures observed for the two machine passes. The reader holds no budget value: these
+#: are facts of the captures, checked here.
+OBSERVED_BUDGETS = {"short-machine": 1_000_000, "full-machine": 4_000_000_000}
+OBSERVED_STEPS = {
+    "S1": (), "S2": (9,), "S3": (1_000_000,), "S4": (1_000_000, 2_621_556), "S5": (9, 9),
+    "S6-direct": (1_000_000, 2_621_556), "S6-nested": (1_000_000, 2_621_556),
+    "S7-direct": (9, 9), "S7-nested": (9, 9),
+}
+_ROW_FILES = (".exit", ".stdout", ".stderr", ".off.exit", ".off.stdout", ".off.stderr")
+
+
+class GcMode(NamedTuple):
+    request: str  # the capture folder whose captures of the mode are accepted
+    stage: str  # the attempt open at its gc line
+    cap: str  # the capped run's timeout in seconds, as commands.txt gives it
+    completed: int  # the observed steps of the completed machine attempts at the gc line
+    live: int | None  # the observed steps of the open attempt; None: the open attempt is no machine
+
+
+#: PROBE.md, "GC capture". Request 25's gc-oracle captures are a counterexample (``test_schedule_fixture_inventory``).
+GC_MODES = {"gc-short": GcMode("gc-request25", "short-machine", "31.6", 0, 24_225),
+            "gc-oracle": GcMode("gc-request26", "oracle", "36", 1_000_000, None),
+            "gc-full": GcMode("gc-request25", "full-machine", "33", 1_000_000, 176_550)}
+
+
+class Unusable(ValueError):
+    """A capture file that is absent, empty, unreadable or not of its capture's shape; the message names it."""
+
+
+class Capture(NamedTuple):
+    stdout: str
+    stderr: str
+    events: list
+
+
+def schedule_captures() -> Path:
+    """The private fixture store's folder of the real format-3 captures, ``probe/schedule-v3/``. A store without it
+    fails the calling test, which names the folder."""
+    folder = private_fixtures.root() / SCHEDULE
+    if not folder.is_dir():
+        pytest.fail(f"the real format-3 captures are not in the private fixture store: add {SCHEDULE} in a new store "
+                    "version (bench/README.md, 'The private fixture store')")
+    return folder
+
+
+def _bytes(path: Path, *, empty: bool = False) -> bytes:
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        raise Unusable(f"{path.name}: absent") from None
+    except OSError as error:
+        raise Unusable(f"{path.name}: unreadable: {error.strerror or error}") from None
+    if not data and not empty:
+        raise Unusable(f"{path.name}: empty")
+    return data
+
+
+def _file(path: Path, *, empty: bool = False) -> str:
+    data = _bytes(path, empty=empty)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Unusable(f"{path.name}: unreadable: not UTF-8") from None
+
+
+def _exit(path: Path) -> int:
+    text = _file(path)
+    if not re.fullmatch(r"[0-9]+\n", text):
+        raise Unusable(f"{path.name}: {text!r} is not an exit status")
+    return int(text)
+
+
+def _events(path: Path) -> tuple[str, list]:
+    """A capture's standard error and its events, read by a plain scan, apart from ``probe_read``: probe lines only,
+    each one JSON object, the last one ended, the first format 3's header, ``seq`` 0, 1, 2 and so on."""
+    text = _file(path)
+    if not text.endswith("\n"):
+        raise Unusable(f"{path.name}: its last line is not ended")
+    events = []
+    for number, line in enumerate(text[:-1].split("\n"), 1):
+        if not line.startswith(pr.PREFIX):
+            raise Unusable(f"{path.name} line {number} is not a probe line")
+        try:
+            event = json.loads(line[len(pr.PREFIX):])
+        except ValueError:
+            raise Unusable(f"{path.name} line {number} is not JSON") from None
+        if not isinstance(event, dict):
+            raise Unusable(f"{path.name} line {number} is not an object")
+        events.append(event)
+    if (events[0].get("ev"), events[0].get("seq"), events[0].get("format")) != ("probe", 0, 3):
+        raise Unusable(f"{path.name}: its first line is not the format-3 header at seq 0")
+    if [event.get("seq") for event in events] != list(range(len(events))):
+        raise Unusable(f"{path.name}: its seq is not 0, 1, 2 and so on")
+    return text, events
+
+
+def _hashes(folder: Path) -> set:
+    """The names that ``raw-sha256.txt`` lists (H1 wrote its /scratch paths), each file here of that sha256."""
+    names = set()
+    for line in _file(folder / "raw-sha256.txt").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  /scratch/\S*/([^/\s]+)", line)
+        if match is None:
+            raise Unusable(f"raw-sha256.txt: {line!r} is not '<sha256>  <path>'")
+        digest = hashlib.sha256(_bytes(folder / match.group(2), empty=True)).hexdigest()
+        if digest != match.group(1):
+            raise Unusable(f"{match.group(2)}: sha256 {digest}, not raw-sha256.txt's {match.group(1)}")
+        names.add(match.group(2))
+    return names
+
+
+def _writer_pin(folder: Path) -> None:
+    """Check the capture's archived writer identity and workbench provenance, not current source bytes."""
+    pins = {}
+    for line in _file(folder / "source-sha256.txt").splitlines():
+        digest, _, path = line.partition("  ")
+        pins[path.rsplit("/", 1)[-1]] = digest
+    writer = pins.get("bet2428_probe.ml")
+    if writer != CAPTURE_WRITER_SHA256:
+        raise Unusable(f"{folder.name}/source-sha256.txt gives bet2428_probe.ml {writer}, not the captured writer "
+                       f"{CAPTURE_WRITER_SHA256}")
+    request = int(folder.name[-2:])
+    provenance = json.loads(_file(folder.parent / "provenance" / f"capture-{request}-exit.json"))
+    if (provenance["n"], provenance["exit"]) != (request, 0):
+        raise Unusable(f"{folder.name}: its workbench request did not exit 0")
+    if provenance["tarball_sha256"] not in _file(folder.parent / "SOURCES.md"):
+        raise Unusable(f"{folder.name}: SOURCES.md does not identify its request input hash")
+    for name in ("Makefile", "schedule_probe.ml"):
+        if pins[name] not in provenance["cmd"]:
+            raise Unusable(f"{folder.name}: workbench command does not identify the captured {name} hash")
+
+
+def _row(folder: Path, row: str, side: str) -> Capture:
+    """One S-row capture (``make -C bench/schedule_probe capture``): exit 0, the harness's outcome line, the same exit
+    and stdout and an empty stderr with the probe off, and standard error of one declaration with one conversion."""
+    stem = f"{row}-{side}"
+    status, stdout = _exit(folder / f"{stem}.exit"), _file(folder / f"{stem}.stdout")
+    if status != 0:
+        raise Unusable(f"{stem}.exit is {status}, not 0")
+    if not re.fullmatch(rf"{re.escape(row)} {side} \S+\n", stdout):
+        raise Unusable(f"{stem}.stdout: {stdout!r} is not '{row} {side} <outcome>'")
+    off = (_exit(folder / f"{stem}.off.exit"), _file(folder / f"{stem}.off.stdout"),
+           _file(folder / f"{stem}.off.stderr", empty=True))
+    if off != (status, stdout, ""):
+        raise Unusable(f"{stem}: the run with the probe off differs: {off!r}")
+    stderr, events = _events(folder / f"{stem}.stderr")
+    shape = ["probe", "phase", "decl-start", "convert", "decl-end", "phase"]
+    if [event.get("ev") for event in events] != shape:
+        raise Unusable(f"{stem}.stderr: its events are not {shape}")
+    return Capture(stdout, stderr, events)
+
+
+def _gc(folder: Path, mode: str, side: str, variant: str) -> Capture:
+    """One GC capture (``make -C bench/schedule_probe capture-gc``): ``end`` exits 0 and prints the mode's line, then
+    ``<mode> <side> Checked``; ``cap`` exits 124 and prints the mode's line only. Standard error holds one gc line,
+    taken while the mode's attempt is open, then the conversion, declaration end and phase end (``end``) or nothing
+    more (``cap``)."""
+    stem = f"{mode}-{side}.{variant}"
+    status, stdout = _exit(folder / f"{stem}.exit"), _file(folder / f"{stem}.stdout")
+    expected = 0 if variant == "end" else 124
+    if status != expected:
+        raise Unusable(f"{stem}.exit is {status}, not {expected}")
+    lines = stdout.split("\n")
+    if not lines[0].startswith(f"{mode} {side}: GC-only, ") or lines[1:] != (
+            [f"{mode} {side} Checked", ""] if variant == "end" else [""]):
+        raise Unusable(f"{stem}.stdout: {stdout!r} is not the mode's line" + (" and its verdict" if variant == "end" else ""))
+    stderr, events = _events(folder / f"{stem}.stderr")
+    target = GC_MODES[mode].stage
+    stages = [event.get("conv_stage") for event in events if event.get("ev") == "gc"]
+    if not stages:
+        raise Unusable(f"{stem}.stderr: no gc line")
+    if stages != [target]:
+        raise Unusable(f"{stem}.stderr: gc lines in {stages}, not one in {target}")
+    shape = ["probe", "phase", "decl-start", "gc"] + (["convert", "decl-end", "phase"] if variant == "end" else [])
+    if [event.get("ev") for event in events] != shape:
+        raise Unusable(f"{stem}.stderr: its events are not {shape}")
+    return Capture(stdout, stderr, events)
+
+
+def _row_commands() -> list:
+    """An S-row capture's ``commands.txt``: the tiny SafeCheck, then each row and side with the probe on and off."""
+    off = "env -u BET2428_PROBE -u BET2428_PROBE_ALL "
+    return ["env -u BET2428_PROBE_ALL rocq compile -native-compiler no tiny.v"] + [
+        f"{prefix}./schedule_probe.exe {row} {side}" for row in S_ROWS for side in SIDES for prefix in ("", off)]
+
+
+def _gc_commands(modes) -> list:
+    """A GC capture's ``commands.txt``: each mode and side to its end (120 s at most), then capped."""
+    return [f"timeout --foreground --kill-after=5 {seconds} ./schedule_probe.exe {mode} {side}"
+            for mode in modes for side in SIDES for seconds in ("120", GC_MODES[mode].cap)]
+
+
+def test_schedule_fixture_inventory():
+    """plan.md v27, ``test_schedule_fixture_inventory``: the historical runs' header is format 2, and each real format-3
+    capture of the private store is listed with its source, exit and framing: the 18 S-row variants of requests 23 and
+    25 with their probe-off twins and the tiny SafeCheck, and the 12 accepted GC captures (requests 25 and 26), each
+    with its one gc line inside the target attempt. Request 25's gc-oracle captures are refused: the capped ones hold
+    no gc line and the complete ones first report the full machine. Each file has H1's sha256 (``raw-sha256.txt``).
+    Each capture identifies its historical writer (``source-sha256.txt``), independent of later source changes, and
+    retains its request input hash and command provenance. The events are read by a plain scan here."""
+    first_run = (private_fixtures.root() / pr.REAL_FIXTURE / "output.txt").read_text(encoding="utf-8")
+    header = next(line for line in first_run.splitlines() if line.startswith(pr.PREFIX))
+    assert json.loads(header[len(pr.PREFIX):])["format"] == 2
+    folder = schedule_captures()
+    for request in ROW_REQUESTS:
+        rows = folder / request
+        listed = _hashes(rows)
+        _writer_pin(rows)
+        assert _file(rows / "commands.txt").splitlines() == _row_commands()
+        for row, (stage, result, fuel, attempts, outcome) in S_ROWS.items():
+            for side in SIDES:
+                capture = _row(rows, row, side)
+                assert {f"{row}-{side}{part}" for part in _ROW_FILES} <= listed
+                convert = capture.events[3]
+                assert capture.stdout == f"{row} {side} {outcome}\n"
+                assert (convert["stage"], convert["result"], convert["fuel"]) == (stage, result, fuel)
+                assert [(a["stage"], a["answer"], a["why"]) for a in convert["attempts"]] == list(attempts)
+        assert {"tiny.v", "tiny.exit", "tiny.stdout", "tiny.stderr", "commands.txt", "source-sha256.txt"} <= listed
+        assert _exit(rows / "tiny.exit") == 0
+        assert _file(rows / "tiny.stdout").startswith("Environment is well-formed and ")
+        _text, tiny = _events(rows / "tiny.stderr")
+        assert [(e["phase"], e["edge"]) for e in tiny if e["ev"] == "phase"] == [
+            ("quoting", "start"), ("quoting", "end"), ("glue-checking", "start"), ("translation", "start"),
+            ("translation", "end"), ("checking", "start"), ("checking", "end"), ("glue-checking", "end")]
+        starts = [e["name"] for e in tiny if e["ev"] == "decl-start"]
+        assert starts and starts == [e["name"] for e in tiny if e["ev"] == "decl-end"]
+        assert [e for e in tiny if e["ev"] in ("convert", "gc")] == []  # no BET2428_PROBE_ALL, and each conversion < 1 s
+    for request, modes in (("gc-request25", ("gc-short", "gc-oracle", "gc-full")), ("gc-request26", ("gc-oracle",))):
+        listed = _hashes(folder / request)
+        _writer_pin(folder / request)
+        assert _file(folder / request / "commands.txt").splitlines() == _gc_commands(modes)
+        assert {f"{mode}-{side}.{variant}.{part}" for mode in modes for side in SIDES for variant in ("end", "cap")
+                for part in ("exit", "stdout", "stderr")} <= listed
+    for mode, spec in GC_MODES.items():
+        for side in SIDES:
+            for variant in ("end", "cap"):
+                (gc,) = [e for e in _gc(folder / spec.request, mode, side, variant).events if e["ev"] == "gc"]
+                active = gc["active_attempt"]
+                completed = sum(a["steps"] for a in gc["attempts"] if a["stage"] in OBSERVED_BUDGETS)
+                live = active["steps"] if active["stage"] in OBSERVED_BUDGETS else None
+                assert (completed, live) == (spec.completed, spec.live)
+    for side in SIDES:
+        with pytest.raises(Unusable, match="^" + re.escape(f"gc-oracle-{side}.cap.stderr: no gc line") + "$"):
+            _gc(folder / "gc-request25", "gc-oracle", side, "cap")
+        with pytest.raises(Unusable, match="^" + re.escape(
+                f"gc-oracle-{side}.end.stderr: gc lines in ['full-machine'], not one in oracle") + "$"):
+            _gc(folder / "gc-request25", "gc-oracle", side, "end")
+
+
+UNUSABLE = {
+    "absent": ("S3-Conv.stderr", lambda path: path.unlink(), "S3-Conv.stderr: absent"),
+    "empty": ("S3-Conv.stdout", lambda path: path.write_bytes(b""), "S3-Conv.stdout: empty"),
+    "unreadable": ("S3-Conv.exit", lambda path: (path.unlink(), path.mkdir()), "S3-Conv.exit: unreadable"),
+    "not UTF-8": ("S3-Conv.stderr", lambda path: path.write_bytes(path.read_bytes() + b"\xff\n"),
+                  "S3-Conv.stderr: unreadable: not UTF-8"),
+    "a line that is no probe line": ("S3-Conv.stderr", lambda path: path.write_bytes(path.read_bytes() + b"Error: x\n"),
+                                     "S3-Conv.stderr line 7 is not a probe line"),
+    "a format-2 header": ("S3-Conv.stderr",
+                          lambda path: path.write_bytes(path.read_bytes().replace(b'"format":3', b'"format":2', 1)),
+                          "S3-Conv.stderr: its first line is not the format-3 header at seq 0"),
+    "another exit": ("S3-Conv.exit", lambda path: path.write_bytes(b"1\n"), "S3-Conv.exit is 1, not 0"),
+    "a probe-off run that differs": ("S3-Conv.off.stdout", lambda path: path.write_bytes(b"S3 Conv NotCumulSmaller\n"),
+                                     "S3-Conv: the run with the probe off differs"),
+}
+
+
+@pytest.mark.parametrize("case", list(UNUSABLE))
+def test_schedule_fixture_inventory_refuses_unusable_captures(tmp_path, case):
+    """A capture file that is absent, empty, unreadable or of another shape is refused by name, never read as a
+    capture. Each case changes a copy, in a temporary folder, of a real S-row capture's files."""
+    source = schedule_captures() / "rows-request25"
+    for part in _ROW_FILES:
+        (tmp_path / f"S3-Conv{part}").write_bytes((source / f"S3-Conv{part}").read_bytes())
+    assert _row(tmp_path, "S3", "Conv").events[0]["format"] == 3  # the unchanged copy reads
+    name, change, reason = UNUSABLE[case]
+    change(tmp_path / name)
+    with pytest.raises(Unusable, match="^" + re.escape(reason)):
+        _row(tmp_path, "S3", "Conv")
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("row", list(S_ROWS))
+@pytest.mark.parametrize("folder", ROW_REQUESTS)
+def test_schedule_probe_table(folder, row, side):
+    """plan.md v27, ``test_schedule_probe_table``, the S rows: ``read_native_capture`` over each real capture gives
+    the row's decision and its attempts in order, both machine budgets as observed, the oracle's original direct or
+    nested fuel site, the full machine's rescue of an ordinary or a fuel error, and the refusals the harness printed.
+    The declaration's own counters (its decl-end line, written apart from the convert line) hold every attempt's
+    seconds and both machine passes. A native capture has no record: the read has no run, verdict or censoring."""
+    capture = _row(schedule_captures() / folder, row, side)
+    read = pr.read_native_capture(capture.stderr)
+    stage, result, fuel, attempts, outcome = S_ROWS[row]
+    assert set(read) == {"format", "declarations", "phases", "open_phases", "gc_lines", "lost_lines"}
+    assert (read["format"], read["open_phases"], read["gc_lines"], read["lost_lines"]) == (3, [], 0, 0)
+    (decl,) = read["declarations"]
+    (conversion,) = decl["conversions"]
+    assert (decl["end_line"], decl["result"], conversion["line"]) == (5, "ok", 4)
+    assert "censored" not in decl and "ended_by" not in decl
+    assert (conversion["stage"], conversion["result"], conversion["fuel"]) == (stage, result, fuel)
+    assert [(a["stage"], a["answer"], a["why"]) for a in conversion["attempts"]] == list(attempts)
+    assert [a["budget"] for a in conversion["attempts"]] == [OBSERVED_BUDGETS.get(a[0]) for a in attempts]
+    machine = [a for a in conversion["attempts"] if a["stage"] in OBSERVED_BUDGETS]
+    assert tuple(a["steps"] for a in machine) == OBSERVED_STEPS[row]
+    for attempt in machine:
+        if attempt["why"] == "CbnWSteps":
+            assert attempt["steps"] == attempt["budget"]
+        else:
+            assert isinstance(attempt["steps"], int) and 0 <= attempt["steps"] < attempt["budget"]
+    # Every attempt's seconds and both machine passes, in the declaration's own counters.
+    seconds = {a["stage"]: a["seconds"] for a in conversion["attempts"]}
+    counters = decl["conv"]
+    assert counters["decided"][stage] == {"n": 1, "s": conversion["s"]}
+    assert counters["stage_s"] == {name: seconds.get(name, 0.0) for name in SCHEDULE_STAGES}
+    assert conversion["s"] == pytest.approx(math.fsum(seconds.values()), rel=0, abs=5e-7 * (len(seconds) + 1) + 1e-9)
+    assert (conversion["syntactic_s"], conversion["oracle_s"]) == (seconds["syntactic"], seconds.get("oracle"))
+    if machine:
+        assert conversion["machine_s"] == pytest.approx(math.fsum(a["seconds"] for a in machine),
+                                                        rel=0, abs=5e-7 * (len(machine) + 1) + 1e-9)
+    else:
+        assert conversion["machine_s"] is None
+    assert (counters["machine"]["runs"], counters["machine"]["steps_sum"]) == (len(machine), sum(a["steps"] for a in machine))
+    assert counters["machine"]["answers"] == {
+        answer: sum(a["answer"] == answer for a in machine) for answer in ("CbnYes", "CbnNoRule", "CbnFail")}
+    assert counters["machine"]["why"] == dict(Counter(a["why"] for a in machine if a["why"]))
+    # Rescues and refusals: the harness prints its outcome from the saved diagnostic.
+    assert capture.stdout == f"{row} {side} {outcome}\n"
+    oracle = next((a for a in conversion["attempts"] if a["stage"] == "oracle"), None)
+    heads = [conversion[key] is not None for key in ("lhs_head", "rhs_head", "lhs_whnf_head", "rhs_whnf_head")]
+    if result == "ok":
+        assert heads == [False] * 4
+    elif fuel:
+        assert heads == [True, True, False, False] and outcome == f"NotEnoughFuel:{oracle['why']}"
+    else:
+        assert heads == [True] * 4 and oracle["answer"] == "error"
+    if result == "refused":
+        assert conversion["lhs_head"] == conversion["rhs_head"] == {"kind": "tProd"}
+        if not fuel:
+            assert conversion["lhs_whnf_head"] == conversion["rhs_whnf_head"] == {"kind": "tProd"}
+
+
+@pytest.mark.parametrize("variant", ["end", "cap"])
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("mode", list(GC_MODES))
+def test_schedule_probe_table_gc(mode, side, variant):
+    """plan.md v27, ``test_schedule_probe_table``, a gc line in an open short machine, oracle or full machine, complete
+    or capped there: the open attempt has no answer or why, only its own seconds and steps; the completed attempts
+    precede it in order; the machine steps count the completed ones once and the open one once, and the read keeps the
+    writer's ``decl_steps`` without adding ``conv_steps`` to it. A capped run's open declaration takes the gc line's
+    counters, and no conversion is made up for the open attempt."""
+    spec = GC_MODES[mode]
+    capture = _gc(schedule_captures() / spec.request, mode, side, variant)
+    raw = capture.events[3]
+    read = pr.read_native_capture(capture.stderr)
+    (decl,) = read["declarations"]
+    gc = decl["last_gc"]
+    assert (read["format"], read["gc_lines"], gc["line"], gc["conv_stage"]) == (3, 1, 4, spec.stage)
+    active = gc["active_attempt"]
+    assert (active["stage"], active["answer"], active["why"], active["budget"], active["steps"]) == (
+        spec.stage, None, None, OBSERVED_BUDGETS.get(spec.stage), spec.live)
+    stages = SCHEDULE_STAGES
+    assert [a["stage"] for a in gc["attempts"]] == list(stages[:stages.index(spec.stage)])
+    assert sum(a["steps"] for a in gc["attempts"] if a["stage"] in OBSERVED_BUDGETS) == spec.completed
+    assert (gc["conv_steps"], gc["decl_steps"], raw["decl_steps"]) == (spec.completed + (spec.live or 0),) * 3
+    assert gc["decl_conv"]["machine"]["steps_sum"] == spec.completed
+    assert gc["conv_stage_s"] == active["seconds"]
+    assert gc["conv_s"] == pytest.approx(math.fsum([a["seconds"] for a in gc["attempts"]] + [active["seconds"]]),
+                                         rel=0, abs=5e-7 * (len(gc["attempts"]) + 2) + 1e-9)
+    if variant == "cap":
+        assert (decl["end_line"], decl["conversions"], read["phases"], read["open_phases"]) == (None, [], [], ["checking"])
+        assert (decl["conv"], decl["stuck"], decl["wall_s"], decl["timing_basis"]) == (
+            gc["decl_conv"], gc["decl_stuck"], raw["decl_s"], "through last captured event")
+    else:
+        (conversion,) = decl["conversions"]
+        done = len(gc["attempts"])
+        assert (decl["end_line"], conversion["line"], read["open_phases"]) == (6, 5, [])
+        assert conversion["attempts"][:done] == gc["attempts"]
+        assert conversion["attempts"][done]["stage"] == spec.stage
+        assert (conversion["stage"], conversion["result"]) == ("oracle" if mode == "gc-short" else "full-machine", "ok")
+
+
+def _line(number: int, change):
+    """An edit of probe line ``number`` of a capture's lines: ``change`` of its object, written back compactly."""
+    def edit(lines):
+        doc = json.loads(lines[number - 1][len(pr.PREFIX):])
+        change(doc)
+        lines[number - 1] = pr.PREFIX + json.dumps(doc, separators=(",", ":"))
+    return edit
+
+
+def _put(*path, value):
+    def change(doc):
+        for key in path[:-1]:
+            doc = doc[key]
+        doc[path[-1]] = value
+    return change
+
+
+def _drop(*path):
+    def change(doc):
+        for key in path[:-1]:
+            doc = doc[key]
+        del doc[path[-1]]
+    return change
+
+
+def _both(*changes):
+    def change(doc):
+        for each in changes:
+            each(doc)
+    return change
+
+
+def _second_header(lines):
+    header = json.loads(lines[0][len(pr.PREFIX):])
+    lines.insert(-1, pr.PREFIX + json.dumps({**header, "seq": 6, "format": 2}, separators=(",", ":")))
+
+
+def _historical_convert(doc):
+    del doc["attempts"]
+    doc.update(machine_answer="CbnYes", machine_why=None, steps=2_621_556)
+
+
+def _historical_stages(doc):
+    doc["conv"]["decided"] = {"syntactic": {"n": 0, "s": 0.0}, "machine": {"n": 1, "s": 4.870684},
+                              "oracle": {"n": 0, "s": 0.0}}
+
+
+def _swap_oracle_and_full(doc):
+    doc["attempts"][2], doc["attempts"][3] = doc["attempts"][3], doc["attempts"][2]
+
+
+def _continue_after_equal(doc):
+    doc["attempts"].append({"stage": "short-machine", "budget": 1_000_000, "answer": "CbnYes", "why": None,
+                            "seconds": 0.000001, "steps": 9})
+    doc["stage"] = "short-machine"
+
+
+def _stop_after_short_exhaustion(doc):
+    del doc["attempts"][2]
+    doc["stage"] = "short-machine"
+
+
+def _no_conversion(doc):
+    doc.update(conv_stage=None, conv_s=None, conv_stage_s=None, conv_steps=None, active_attempt=None,
+               conv_lhs_head=None, conv_rhs_head=None)
+
+
+def _times(start, later, *, cut=False):
+    """An edit of an S-row capture: the ``t`` of its decl-start line (3) is ``start`` and that of its convert line (4)
+    is ``later``. With ``cut``, the lines after the convert line are removed, so the declaration stays open."""
+    def edit(lines):
+        _line(3, _put("t", value=start))(lines)
+        _line(4, _put("t", value=later))(lines)
+        if cut:
+            del lines[4:-1]
+    return edit
+
+
+_S1, _S3, _S4, _S5, _S6, _S7 = (f"rows-request25/{row}-Conv.stderr"
+                                for row in ("S1", "S3", "S4", "S5", "S6-direct", "S7-direct"))
+_FULL_CAP, _SHORT_CAP = "gc-request25/gc-full-Conv.cap.stderr", "gc-request25/gc-short-Conv.cap.stderr"
+_P4, _P5 = "probe line 4 does not parse: ", "probe line 5 does not parse: "
+#: Each case: a real capture, an edit of its lines, and the start of the refusal. The S4 capture's lines are 1 probe,
+#: 2 phase start, 3 decl-start, 4 convert, 5 decl-end, 6 phase end; a capped GC capture's line 4 is its gc line.
+MALFORMED = {
+    "unsupported header": (_S4, _line(1, _put("format", value=5)),
+                           "probe line 1 is not the probe line of format 2 or 3 or 4 at seq 0"),
+    "a format-2 header over format-3 lines": (_S4, _line(1, _put("format", value=2)), _P4 + "a convert line has the keys"),
+    "a format-2 convert line in a format-3 run": (_S4, _line(4, _historical_convert), _P4 + "a convert line has the keys"),
+    "a format-2 aggregate in a format-3 run": (_S4, _line(5, _historical_stages),
+                                               _P5 + "conv.decided has the keys ['machine', 'oracle', 'syntactic']"),
+    "a second header, of format 2": (_S4, _second_header, "probe line 7 does not parse: format 2 in a run of format 3"),
+    "missing attempts": (_S4, _line(4, _drop("attempts")), _P4 + "a convert line has the keys"),
+    "empty attempts": (_S4, _line(4, _put("attempts", value=[])), _P4 + "attempts is empty"),
+    "an attempt's missing field": (_S4, _line(4, _drop("attempts", 1, "budget")), _P4 + "attempt 2 has the keys"),
+    "an attempt's extra field": (_S4, _line(4, _put("attempts", 1, "left", value=0)), _P4 + "attempt 2 has the keys"),
+    "an extra field": (_S4, _line(4, _put("machine_answer", value="CbnYes")), _P4 + "a convert line has the keys"),
+    "an unknown stage": (_S4, _line(4, _put("attempts", 1, "stage", value="machine")),
+                         _P4 + "'machine' is not one of syntactic, short-machine, oracle, full-machine"),
+    "a budget that is a bool": (_S4, _line(4, _put("attempts", 1, "budget", value=True)), _P4 + "True is not a whole number"),
+    "a negative budget": (_S4, _line(4, _put("attempts", 3, "budget", value=-1)), _P4 + "-1 is not a whole number"),
+    "a budget on the oracle": (_S4, _line(4, _put("attempts", 2, "budget", value=0)),
+                               _P4 + "attempt 3 (oracle) has budget 0, not null"),
+    "negative seconds": (_S4, _line(4, _put("attempts", 0, "seconds", value=-0.000008)),
+                         _P4 + "-8e-06 is not a nonnegative number"),
+    "infinite seconds": (_S4, _line(4, _put("s", value=math.inf)), _P4 + "inf is not a number"),
+    "seconds as text": (_S4, _line(4, _put("s", value="4.870684")), _P4 + "'4.870684' is not a number"),
+    "negative steps": (_S4, _line(4, _put("attempts", 1, "steps", value=-1)), _P4 + "-1 is not a whole number"),
+    "steps as text": (_S4, _line(4, _put("attempts", 3, "steps", value="2621556")), _P4 + "'2621556' is not a whole number"),
+    "steps above the budget": (_S4, _line(4, _put("attempts", 3, "steps", value=4_000_000_001)),
+                               _P4 + "attempt 4 (full-machine) has steps 4000000001 above its budget 4000000000"),
+    "an exhaustion short of the budget": (_S4, _line(4, _put("attempts", 1, "steps", value=999_999)),
+                                          _P4 + "attempt 2 (short-machine, CbnWSteps) has steps 999999, not its budget "
+                                                "1000000"),
+    "an invalid answer": (_S4, _line(4, _put("attempts", 2, "answer", value="maybe")),
+                          _P4 + "'maybe' is not one of accepted, error, fuel"),
+    "an invalid failure reason": (_S4, _line(4, _put("attempts", 1, "why", value="CbnWSlow")),
+                                  _P4 + "'CbnWSlow' is not one of CbnWDepth"),
+    "a reason on a success": (_S4, _line(4, _put("attempts", 3, "why", value="CbnWSteps")),
+                              _P4 + "attempt 4 (full-machine, CbnYes) has why 'CbnWSteps', not null"),
+    "a fuel answer with no site": (_S6, _line(4, _put("attempts", 2, "why", value="")),
+                                   _P4 + "attempt 3 (oracle, fuel) has an empty fuel site"),
+    "a skipped stage": (_S4, _line(4, _drop("attempts", 1)), _P4 + "attempt 2 is oracle, not short-machine"),
+    "a reordered path": (_S4, _line(4, _swap_oracle_and_full), _P4 + "attempt 3 is full-machine, not oracle"),
+    "an attempt after success": (_S1, _line(4, _continue_after_equal),
+                                 _P4 + "attempt 1 (syntactic) answers equal, yet attempt 2 follows"),
+    "a stop on an answer that goes on": (_S3, _line(4, _stop_after_short_exhaustion),
+                                         _P4 + "the last attempt (short-machine) answers CbnFail, on which the schedule "
+                                               "goes on"),
+    "a deciding stage other than the last attempt's": (_S4, _line(4, _put("stage", value="oracle")),
+                                                       _P4 + "stage is oracle, not the last attempt's full-machine"),
+    "a result the last attempt contradicts": (_S4, _line(4, _put("result", value="refused")),
+                                              _P4 + "result is refused, yet the last attempt answers CbnYes"),
+    "a lost fuel flag": (_S7, _line(4, _put("fuel", value=False)), _P4 + "fuel is False, not True"),
+    "a fuel flag on a rescue": (_S6, _line(4, _put("fuel", value=True)), _P4 + "fuel is True, not False"),
+    "the heads of another refusal": (_S5, _line(4, _put("lhs_whnf_head", value=None)),
+                                     _P4 + "the heads set are ['lhs_head', 'rhs_head', 'rhs_whnf_head'], not those of an "
+                                           "ordinary refusal"),
+    "a total that leaves out the full pass": (_S4, _line(4, _put("s", value=1.031657)), _P4 + "s is 1.031657, not the sum"),
+    "a total beyond rounding tolerance": (_S4, _line(4, _put("s", value=4.870687)),
+                                          _P4 + "s is 4.870687, not the sum"),
+    "seconds outside the finite numeric range": (_S4, _line(4, _put("s", value=10 ** 400)),
+                                                 _P4 + "seconds is outside the finite numeric range"),
+    "an overflowing sum of finite durations": (
+        _S4, _line(4, _both(*(_put("attempts", index, "seconds", value=1e308) for index in range(4)))),
+        _P4 + "attempt seconds sum is outside the finite numeric range"),
+    "a header time beyond the float range": (_S4, _line(1, _put("t", value=10 ** 400)),
+                                             "probe line 1 does not parse: seconds is outside the finite numeric range"),
+    "a phase CPU clock beyond the float range": (_S4, _line(2, _put("cpu", value=10 ** 400)),
+                                                 "probe line 2 does not parse: seconds is outside the finite numeric "
+                                                 "range"),
+    "a declaration CPU clock below the float range": (_S4, _line(3, _put("cpu", value=-10 ** 400)),
+                                                      "probe line 3 does not parse: seconds is outside the finite "
+                                                      "numeric range"),
+    "a gc line time beyond the float range": (_FULL_CAP, _line(4, _put("t", value=10 ** 400)),
+                                              _P4 + "seconds is outside the finite numeric range"),
+    "a time that is a bool": (_S4, _line(3, _put("t", value=True)), "probe line 3 does not parse: True is not a number"),
+    "a CPU clock as text": (_S4, _line(2, _put("cpu", value="0.5")), "probe line 2 does not parse: '0.5' is not a number"),
+    "a time that is NaN": (_S4, _line(4, _put("t", value=math.nan)), _P4 + "nan is not a number"),
+    "an infinite CPU clock": (_S4, _line(3, _put("cpu", value=-math.inf)),
+                              "probe line 3 does not parse: -inf is not a number"),
+    "an elapsed time beyond the float range, of integer times": (
+        _S4, _times(-10 ** 308, 10 ** 308),
+        "probe line 4: the elapsed time since start line 3: seconds is outside the finite numeric range"),
+    "an elapsed time beyond the float range, of float times": (
+        _S4, _times(-1.7e308, 1.7e308), "probe line 4: the elapsed time since start line 3: inf is not a number"),
+    "a negative elapsed time beyond the float range": (
+        _S4, _times(10 ** 308, -10 ** 308),
+        "probe line 4: the elapsed time since start line 3: seconds is outside the finite numeric range"),
+    "an open declaration's elapsed time beyond the float range, of integer times": (
+        _S4, _times(-10 ** 308, 10 ** 308, cut=True),
+        "probe line 4: the elapsed time since start line 3: seconds is outside the finite numeric range"),
+    "an open declaration's elapsed time beyond the float range, of float times": (
+        _S4, _times(-1.7e308, 1.7e308, cut=True),
+        "probe line 4: the elapsed time since start line 3: inf is not a number"),
+    "attempts of another type": (_S4, _line(4, _put("attempts", value=None)), _P4 + "attempts is not a list"),
+    "an attempt of another type": (_S4, _line(4, _put("attempts", 1, value=None)), _P4 + "attempt 2 has the keys"),
+    "a success without known steps": (_S4, _line(4, _put("attempts", 3, "steps", value=None)),
+                                       _P4 + "None is not a whole number"),
+    "a failure without its reason": (_S4, _line(4, _put("attempts", 1, "why", value=None)),
+                                      _P4 + "None is not one of CbnWDepth"),
+    "state invented for another failure": (
+        _S4, _line(4, _put("attempts", 1, "why", value="CbnWDepth")),
+        _P4 + "attempt 2 (short-machine, CbnWDepth) has steps 1000000, not null"),
+    "steps on the oracle": (_S4, _line(4, _put("attempts", 2, "steps", value=0)),
+                            _P4 + "attempt 3 (oracle) has steps 0, not null"),
+    "negative declaration duration": (_S4, _line(5, _put("wall_s", value=-1)),
+                                       _P5 + "-1 is not a nonnegative number"),
+    "negative phase duration": (_S4, _line(6, _put("cpu_s", value=-1)),
+                                 "probe line 6 does not parse: -1 is not a nonnegative number"),
+    "negative open declaration duration": (_FULL_CAP, _line(4, _put("decl_s", value=-1)),
+                                            _P4 + "-1 is not a nonnegative number"),
+    "a machine total of one pass": (_S4, _line(4, _put("machine_s", value=1.031633)),
+                                    _P4 + "machine_s is 1.031633, not the sum"),
+    "an oracle total dropped after the full pass decides": (_S4, _line(4, _put("oracle_s", value=None)),
+                                                            _P4 + "oracle_s is None, not the oracle attempt's"),
+    "a syntactic total of another attempt": (_S4, _line(4, _put("syntactic_s", value=0.000016)),
+                                             _P4 + "syntactic_s is 1.6e-05, not the syntactic attempt's"),
+    "machine counters that are not their answers": (_S4, _line(5, _put("conv", "machine", "runs", value=3)),
+                                                    _P5 + "conv.machine.runs 3 is not the sum of its answers"),
+    "an answer made up for the open attempt": (_FULL_CAP, _line(4, _put("active_attempt", "answer", value="CbnYes")),
+                                               _P4 + "active_attempt has answer 'CbnYes'"),
+    "an open attempt after a missing one": (_FULL_CAP, _line(4, _drop("attempts", 2)),
+                                            _P4 + "attempts has 2 entries, not the 3 before full-machine"),
+    "an open attempt of another stage": (_FULL_CAP, _line(4, _put("active_attempt", "stage", value="short-machine")),
+                                         _P4 + "active_attempt is short-machine, not full-machine"),
+    "a completed attempt that ended the conversion": (
+        _FULL_CAP, _line(4, _both(_put("attempts", 1, "answer", value="CbnYes"), _put("attempts", 1, "why", value=None))),
+        _P4 + "attempt 2 (short-machine) answers CbnYes, yet the conversion goes on"),
+    "live steps counted twice in conv_steps": (_FULL_CAP, _line(4, _put("conv_steps", value=2_176_550)),
+                                               _P4 + "conv_steps is 2176550, not the 1000000 steps"),
+    "conv_steps added to decl_steps": (_FULL_CAP, _line(4, _put("decl_steps", value=2_176_550)),
+                                       _P4 + "decl_steps is 2176550, not decl_conv's 1000000 steps"),
+    "a conversion time that is not its attempts'": (_FULL_CAP, _line(4, _put("conv_s", value=32.076079)),
+                                                    _P4 + "conv_s is 32.076079, not the sum"),
+    "an attempt time that is not the open attempt's": (_FULL_CAP, _line(4, _put("conv_stage_s", value=0.075976)),
+                                                       _P4 + "conv_stage_s is 0.075976, not the active attempt's 0.075975"),
+    "attempts with no conversion running": (_FULL_CAP, _line(4, _no_conversion),
+                                            _P4 + "attempts, active_attempt or conv_steps is set while no conversion runs"),
+    "open steps above the budget": (_SHORT_CAP, _line(4, _put("active_attempt", "steps", value=1_000_001)),
+                                    _P4 + "active_attempt (short-machine) has steps 1000001 above its budget 1000000"),
+    "negative open seconds": (_SHORT_CAP, _line(4, _put("active_attempt", "seconds", value=-0.5)),
+                              _P4 + "-0.5 is not a nonnegative number"),
+}
+
+
+@pytest.mark.parametrize("case", list(MALFORMED))
+def test_schedule_probe_table_refuses_malformed_input(case):
+    """plan.md v27, ``test_schedule_probe_table``'s failure rows: an unsupported or mixed format, a missing or empty
+    attempt list, a missing or extra field, an unknown stage, a value of another type, below 0 or beyond the float
+    range (a time, a CPU clock, a duration, or the elapsed time from a declaration's start line to a later line), an
+    answer or why out of its list, a skipped, reordered or continued path, and a total, fuel flag, result or step count
+    that the attempts contradict. Each case changes lines of a real capture in memory: the read refuses it, naming the
+    line and the reason, never a zero cost, a result or an exception of another type. The unchanged capture reads, and
+    its stored bytes stay unchanged."""
+    name, edit, reason = MALFORMED[case]
+    path = schedule_captures() / name
+    original = path.read_bytes()
+    pr.read_native_capture(original.decode("utf-8"))
+    lines = original.decode("utf-8").split("\n")
+    edit(lines)
+    with pytest.raises(pr.Refused, match="^" + re.escape(reason)):
+        pr.read_native_capture("\n".join(lines))
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("output", ["absent", "empty", "the harness's stdout"])
+def test_read_native_capture_refuses_an_output_with_no_probe_line(output):
+    text = {"absent": None, "empty": "",
+            "the harness's stdout": _file(schedule_captures() / "rows-request25" / "S4-Conv.stdout")}[output]
+    reason = "the output is not text" if text is None else "not a probe run"
+    with pytest.raises(pr.Refused, match=f"^{reason}$"):
+        pr.read_native_capture(text)
+
+
+@pytest.mark.parametrize(("record", "reason"), [(None, "no record"), (b"", "no record"),
+                                                (record_bytes(build_commit=None), "no record: it names no build commit")],
+                         ids=["absent", "empty", "no-build-commit"])
+def test_read_probe_refuses_its_record_before_reading_format_3_lines(record, reason):
+    """5.4 row 10 comes before every probe-line check: a real format-3 capture, unchanged or with an unsupported
+    header, gives the record's refusal. A native capture has no record, and none is made for it here."""
+    text = _file(schedule_captures() / "rows-request25" / "S7-direct-Conv.stderr")
+    for output in (text, text.replace('"format":3', '"format":4', 1)):
+        with pytest.raises(pr.Refused, match=f"^{re.escape(reason)}$"):
+            pr.read_probe(output, "", record)
+
+
+def test_profile_cells_of_real_format_2_and_format_3_declarations():
+    """plan.md v27: ``profile_md``'s cells read real format-2 declarations (T2's first run, with its record) and real
+    format-3 ones (native captures, which have none) with no missing key. Format 2 keeps its three stages in their
+    order, unlabelled; format 3 keeps its four stages apart, so a short pass that spent its budget is never format 2's
+    single machine, and its machine counters say that they count both passes."""
+    folder = private_fixtures.root() / pr.REAL_FIXTURE
+    first = pr.read_probe((folder / "output.txt").read_text(encoding="utf-8"),
+                          (folder / "samples.jsonl").read_text(encoding="utf-8"), (folder / "record.json").read_bytes())
+    for d in first["declarations"]:
+        cells = (pr._stage_of(d["conv"]), pr._whys(d["conv"]), pr._steps_text(d))
+        assert cells[0].split(" ")[0] in ("syntactic", "machine", "oracle")
+        assert not any("both machine passes" in cell for cell in cells)
+
+    def native(name):
+        (decl,) = pr.read_native_capture(_file(schedule_captures() / name))["declarations"]
+        return decl
+
+    s3 = native("rows-request25/S3-Conv.stderr")
+    assert pr._stage_of(s3["conv"]).startswith("short-machine ")
+    assert pr._whys(s3["conv"]) == "CbnWSteps 1 (both machine passes)"
+    s4 = native("rows-request25/S4-Conv.stderr")
+    assert pr._stage_of(s4["conv"]).startswith("full-machine ")
+    assert pr._steps_text(s4) == f"{s4['conv']['machine']['steps_sum']:,} (both machine passes)"
+    capped = native("gc-request25/gc-full-Conv.cap.stderr")
+    assert pr._steps_text(capped) == "1,176,550 (both machine passes)"
+    text = pr._in_progress(capped["last_gc"])
+    assert text.startswith("The conversion in progress at the last gc line (probe line 4): stage full-machine, ")
+    for part in ("machine steps 1,176,550 (both machine passes)", "budget 4,000,000,000", "steps 176,550",
+                 "after the completed attempts: syntactic different, short-machine CbnFail, oracle error"):
+        assert part in text
+
+
+@pytest.mark.parametrize(("seconds", "expected"), [
+    ({"syntactic": 1.0, "machine": 1.0, "oracle": 1.0}, "syntactic 1.000 s"),
+    ({"syntactic": 0.0, "machine": 1.0, "oracle": 1.0}, "machine 1.000 s"),
+])
+def test_stage_of_preserves_historical_tie_order_after_sorted_json(seconds, expected):
+    historical_view = json.loads(json.dumps(conv(stage_s=seconds), sort_keys=True))
+    assert pr._stage_of(historical_view) == expected
+
+
+def test_profile_cells_refuse_an_unknown_aggregate_stage_set():
+    malformed = conv()
+    malformed["stage_s"] = {"syntactic": 0.0, "unknown": 0.0, "oracle": 0.0}
+    with pytest.raises(pr.Refused, match=r"^conversion aggregate has unknown stages: \['oracle', 'syntactic', 'unknown'\]$"):
+        pr._stage_of(malformed)

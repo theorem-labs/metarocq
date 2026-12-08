@@ -1,0 +1,22 @@
+diff --git a/safechecker-plugin/theories/Extraction.v b/safechecker-plugin/theories/Extraction.v
+index 10e0c333..258c3260 100644
+--- a/safechecker-plugin/theories/Extraction.v
++++ b/safechecker-plugin/theories/Extraction.v
+@@ -51,6 +51,7 @@ Extraction Inline PCUICPrimitive.prim_val_reflect_eq.
+     [MetaRocq Test Memo …] command arms one for its own duration. *)
+ Extract Constant TemplateToPCUICShared.memo_trans => "Trans_memo.memo".
+ Extract Constant TemplateToPCUICShared.trans_memo_release => "Trans_memo.release".
++Extract Inlined Constant PCUICCallByNeedEta.cbn_memo_find => "Cbn_memo.find".
+ 
+ Set Extraction Output Directory "src".
+ (** The extracted checker runs the real, executable guard check ([check_guard_gen]); on this FORECAST tree
+diff --git a/test-suite/trans_memo_cbn_find.v b/test-suite/trans_memo_cbn_find.v
+new file mode 100644
+index 00000000..c18c8f05
+--- /dev/null
++++ b/test-suite/trans_memo_cbn_find.v
+@@ -0,0 +1,4 @@
++(* A constructed test of the trans_memo kind for the constructed directive of bench/fixtures/record/diffs. *)
++From MetaRocq.SafeCheckerPlugin Require Import Loader.
++Definition two := 2.
++MetaRocq SafeCheck two.

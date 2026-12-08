@@ -1,0 +1,67 @@
+(* BET-2428's diagnostic-only plugin (plan.md v20, T3d, 5.10). Two commands, each of which ends in Rocq's error
+   reporter, for bench/capture_diagnostics.py's two captures. Never linked into the checker, never loaded by a
+   comparison run. Written against the repository's own plugins at F (safechecker-plugin/src/
+   g_metarocq_safechecker.mlg, template-rocq/src/tm_util.ml and constr_denoter.ml); not built in the issue pod. *)
+
+DECLARE PLUGIN "rocq-bet2428-diagnostic.plugin"
+
+{
+open Stdarg
+
+(* MetaRocq's bytestring constructors, registered by MetaRocq.Template.Constants (as template-rocq's
+   tm_util.gen_constant_in_modules resolves them). *)
+let resolve name =
+  lazy (UnivGen.constr_of_monomorphic_global (Global.env ()) (Rocqlib.lib_ref name))
+
+let string_nil = resolve "metarocq.string.nil"
+let string_cons = resolve "metarocq.string.cons"
+
+let rec app_full c acc =
+  match Constr.kind c with
+  | Constr.App (f, args) -> app_full f (Array.to_list args @ acc)
+  | _ -> (c, acc)
+
+let not_a_string c =
+  CErrors.anomaly Pp.(str "BET2428 Diagnostic Error: not a closed bytestring: " ++ Printer.pr_constr_env
+                        (Global.env ()) (Evd.from_env (Global.env ())) c)
+
+(* A byte: the constructor of index i of Init.Byte.byte is the byte i - 1 (template-rocq's
+   constr_denoter.unquote_char reads it the same way). *)
+let byte_of c =
+  match Constr.kind (fst (app_full c [])) with
+  | Constr.Construct ((_, index), _) when 1 <= index && index <= 256 -> Char.chr (index - 1)
+  | _ -> not_a_string c
+
+(* The OCaml string of a closed bytestring in normal form; the loop is a tail call. *)
+let caml_string_of_bytestring c =
+  let buffer = Buffer.create 256 in
+  let rec go c =
+    let head, args = app_full c [] in
+    if Constr.equal head (Lazy.force string_nil) && args = [] then Buffer.contents buffer
+    else if Constr.equal head (Lazy.force string_cons) then
+      match args with
+      | [ byte; rest ] -> Buffer.add_char buffer (byte_of byte); go rest
+      | _ -> not_a_string c
+    else not_a_string c
+  in
+  go c
+
+(* Not in tail position: each call keeps a frame until the runtime raises Stack_overflow. *)
+let rec deep n = if n <= 0 then 0 else 1 + deep (n - 1)
+}
+
+VERNAC COMMAND EXTEND Bet2428DiagnosticError CLASSIFIED AS QUERY
+| [ "BET2428" "Diagnostic" "Error" constr(c) ] -> {
+    let env = Global.env () in
+    let evm = Evd.from_env env in
+    let c, _ = Constrintern.interp_constr env evm c in
+    let c = EConstr.to_constr evm (Reductionops.nf_all env evm c) in
+    CErrors.user_err (Pp.str (caml_string_of_bytestring c))
+  }
+END
+
+VERNAC COMMAND EXTEND Bet2428DiagnosticStack CLASSIFIED AS QUERY
+| [ "BET2428" "Diagnostic" "Stack" "Overflow" ] -> {
+    Feedback.msg_info (Pp.int (deep max_int))
+  }
+END
