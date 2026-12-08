@@ -21,7 +21,8 @@ val phase : string -> (unit -> 'a) -> 'a
 type step = Check_fresh | Make_abstract_env_ext | Check_wf_decl | Check_prim_op_decl
 
 (* [decl_start kn decls]: the check of the declaration [kn] starts, [decls] being the older
-   declarations; prints [decl-start].  Its first step is [Check_fresh]. *)
+   declarations; prints [decl-start].  Its first step is [Check_fresh].  On, it first gives the
+   declaration's name and position to [Guard_profile.decl_start] (bench/PROBE.md, "BET2428-GUARD"). *)
 val decl_start : Kernames.kername -> 'a list -> unit
 
 (* [fresh_done r] returns [r], the result of [check_fresh]; on, it records the time. *)
@@ -31,7 +32,8 @@ val fresh_done : 'a -> 'a
 val decl_step : step -> unit
 
 (* [decl_end ok]: the open declaration's check returned, [ok] when it passed every step;
-   prints [decl-end], naming the current step when [ok] is false. *)
+   prints [decl-end], naming the current step when [ok] is false, then gives the declaration to
+   [Guard_profile.decl_end]. *)
 val decl_end : bool -> unit
 
 (* A conversion of [PCUICTypeCheckerEta.convert]: [conv_begin t u] when it is called on [t] and

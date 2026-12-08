@@ -36,6 +36,7 @@ TemplateToPCUIC
 Trans_memo
 TemplateToPCUICShared
 PCUICUnivSubst
+Guard_profile
 Bet2428_probe
 
 PCUICErrors

@@ -68,6 +68,12 @@ src/pCUICProgram.ml
 src/pCUICOnFreeVars.mli
 src/pCUICOnFreeVars.ml
 
+# BET-2428's guard profile (branch bet-2428/guard-profile only; bench/PROBE.md, "BET2428-GUARD"): called
+# by Bet2428_probe's declaration hooks and by the observed guard that guard_profile_patch.py writes into
+# pCUICCallByNeedEta.ml, so it comes first.
+src/guard_profile.mli
+src/guard_profile.ml
+
 # BET-2428's probe (branch bet-2428/probe only; bench/PROBE.md): called by the glue and by the hooks
 # that probe_patch.py writes into the extracted modules below.
 src/bet2428_probe.mli

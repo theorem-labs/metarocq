@@ -420,6 +420,7 @@ let phase name f =
 let decl_start kn decls =
   if on then begin
     let name = kn_name kn and pos = List.length decls in
+    Guard_profile.decl_start name pos;
     let t0 = wall () and c0 = cpu () in
     reset decl_acc;
     line ~t:t0 "decl-start" (fun w -> f_str w "name" name; f_int w "pos" pos; f_secs w "cpu" c0);
@@ -457,7 +458,8 @@ let decl_end ok =
           add_proc w;
           add_stuck w "stuck" decl_acc;
           add_conv w "conv" decl_acc);
-      reset decl_acc
+      reset decl_acc;
+      Guard_profile.decl_end d.name d.pos ok
 
 (* ---------------------------------------------------------------- conversions and the machine *)
 
