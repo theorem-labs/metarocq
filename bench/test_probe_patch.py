@@ -1,10 +1,22 @@
-"""``safechecker-plugin/probe_patch.py`` over F's real extracted OCaml (plan v31, G1 census; ``bench/PROBE.md``).
+"""Probe patches over F's and the same-suspension candidate's real extracted OCaml (plan v38, PTOOLS).
 
 The inputs are the extracted files that F's plugin is built from: ``extracted-src.tar.gz`` of F's build Job
 ``builds-bet/bet2428-bench-build-66799c56d6f7-d55f4`` (``gs://theorem-build-io/results/BET-2428/bench/build-outputs/
 66799c56d6f73adcaef876c1328b96e2180c5837/extracted-src.tar.gz``), its ``src/`` directory named by
 ``BET2428_EXTRACTED_SRC``. Each file's sha256 is pinned in ``F_SHA256``, so the tests read F's extraction and no other.
-A run without the variable, or with other files, fails this module: it is never skipped.
+A run without either extraction variable, or with other files, fails this module: it is never skipped.
+
+The candidate inputs are from build Job ``builds-bet/bet2428-bench-build-010abe00e20a-8vxwl`` (intent
+``ef79a3cc86ed``), completed attempt ``14aad9e2f14948a1b3340f6ae1c29d2a``:
+``gs://theorem-build-io/results/BET-2428/bench/build-outputs/010abe00e20ac01913321d9f2d02a14d1937e947-test-suite/attempts/14aad9e2f14948a1b3340f6ae1c29d2a/extracted-src.tar.gz``.
+The tarball's sha256 is ``1eba9101ae461a1dabe8d404791981d9dc558e903fa58c955ef173b7387bd0d9``.
+``BET2428_CANDIDATE_EXTRACTED_SRC`` names its ``src/``; ``CANDIDATE_SHA256`` pins the same six files as F.
+
+PCAND's format-2 patch is read from commit ``5838cecf2cc01b4ba8d502b9669a1aadb79df9c8`` with ``git show``.
+Its output over the candidate must match the files patched by ``clean_extraction.sh`` in PCAND's own build:
+``gs://theorem-build-io/results/BET-2428/bench/build-outputs/5838cecf2cc01b4ba8d502b9669a1aadb79df9c8/attempts/4eb64ed1bc094c3b8f86356de74aad49/extracted-src.tar.gz``.
+That tarball's sha256 is ``759a6b62e97f6fa2c31cdca762f9612fa72631482fb5f17096b61b80826cd157``;
+``PCAND_PATCHED_SHA256`` pins its six output files, including the unchanged interface.
 
 The patch runs as the build runs it: ``python3 probe_patch.py <src>`` in a subprocess, and ``clean_extraction.sh``
 over a copy of the plugin directory with the files as the extraction writes them (capitalized). The pre-force census
@@ -31,20 +43,28 @@ REPO = Path(__file__).resolve().parent.parent
 PLUGIN = REPO / "safechecker-plugin"
 PATCH = PLUGIN / "probe_patch.py"
 ENV = "BET2428_EXTRACTED_SRC"
+CANDIDATE_ENV = "BET2428_CANDIDATE_EXTRACTED_SRC"
+PCAND = "5838cecf2cc01b4ba8d502b9669a1aadb79df9c8"
 
 
-def _load_patch_module():
-    """``probe_patch`` run from its file into a module of its own: no entry in ``sys.modules`` and no bytecode file
+def _load_patch_module(path=PATCH, source=None):
+    """Run a patch into its own module: no entry in ``sys.modules`` and no bytecode file
     (the tests change no global state and write nothing into ``safechecker-plugin/``)."""
     module = types.ModuleType("probe_patch_under_test")
-    module.__file__ = str(PATCH)
-    exec(compile(PATCH.read_text(), str(PATCH), "exec"), module.__dict__)
+    module.__file__ = str(path)
+    exec(compile(path.read_text() if source is None else source, str(path), "exec"), module.__dict__)
     return module
 
 
 pp = _load_patch_module()
 REWRITES = pp.REWRITES
 FILES = sorted({rw.file for rw in REWRITES})
+FORMAT2_SOURCE = subprocess.run(
+    ["git", "show", f"{PCAND}:safechecker-plugin/probe_patch.py"],
+    cwd=REPO, capture_output=True, text=True, timeout=30, check=True,
+).stdout
+format2 = _load_patch_module(Path(f"{PCAND}:safechecker-plugin/probe_patch.py"), FORMAT2_SOURCE)
+FORMAT2_REWRITES = format2.REWRITES
 
 #: sha256 of each extracted file of F that the patch reads (from F's extracted-src.tar.gz).
 F_SHA256: dict[str, str] = {
@@ -55,34 +75,60 @@ F_SHA256: dict[str, str] = {
     "pCUICTypeCheckerEta.ml": "ee2bbdc498c750d8e61a2e8feb4eb22928efcaeb4c473fa4921a665351712eef",
     "safeTemplateCheckerEta.ml": "c49e57ac4c0fd982554ce292748bc86d802639d6046f5e26a6e79c89c40549ba",
 }
+#: The candidate build's unprobed files, from the object and attempt in the docstring.
+CANDIDATE_SHA256: dict[str, str] = {
+    "pCUICCallByNeedEta.ml": "294cad3552215347789a086ecdbd8422e6f4d45ef53080c37a7ae146f23b25fe",
+    "pCUICCallByNeedEta.mli": "605533a72a348afe83c857967fe3984abb2e197af4c0f5e3add2db1d57537132",
+    "pCUICSafeCheckerEta.ml": "c15d33cb3e2607872356c8a7d0e1581d8c85f652cc72d6767a67710a1c096cb0",
+    "pCUICSafeReduceEta.ml": "adebe535681b07e00410c96ab80ba7739c4056c59babe00d8a5786148b477394",
+    "pCUICTypeCheckerEta.ml": "ee2bbdc498c750d8e61a2e8feb4eb22928efcaeb4c473fa4921a665351712eef",
+    "safeTemplateCheckerEta.ml": "c49e57ac4c0fd982554ce292748bc86d802639d6046f5e26a6e79c89c40549ba",
+}
+#: PCAND's real build output after its format-2 patch, not expectations made by the patch under test.
+PCAND_PATCHED_SHA256: dict[str, str] = {
+    "pCUICCallByNeedEta.ml": "1a3af9642c0e931ed9a2d122b5137fa3ceff18dba5c47af8f951ff88fb3af5fc",
+    "pCUICCallByNeedEta.mli": "605533a72a348afe83c857967fe3984abb2e197af4c0f5e3add2db1d57537132",
+    "pCUICSafeCheckerEta.ml": "a20ecadc3ecffc11f939c379429b6ab044ccc5fb6acc5e20e06332fa1c1b2b73",
+    "pCUICSafeReduceEta.ml": "fad81eb02d5255b110aeec4746c670412f99926fcc77328d70da5b67e1eaaa84",
+    "pCUICTypeCheckerEta.ml": "9215876deb04a4c854867955211e70a301564e80ff9239bc44b7cb4c42800c3b",
+    "safeTemplateCheckerEta.ml": "a52682a6b8d544ecdf7f64ee4ac03a8da49b96a63989215229a7505ac69cc72c",
+}
 #: The rewrites of the pre-force census (plan v31, G1 census).
 CENSUS = [rw for rw in REWRITES if rw.name.startswith("pre-force census ")]
 
 
-def _extracted_dir() -> Path:
-    value = os.environ.get(ENV)
+def _extracted_dir(env: str) -> Path:
+    value = os.environ.get(env)
     if not value:
         raise RuntimeError(
-            f"{ENV} is not set: it names the src/ directory of F's extracted-src.tar.gz (see this module's docstring)"
+            f"{env} is not set: it names the src/ directory of the pinned extracted-src.tar.gz (see this module's docstring)"
         )
     path = Path(value)
     if not path.is_dir():
-        raise RuntimeError(f"{ENV}={value} is no directory")
+        raise RuntimeError(f"{env}={value} is no directory")
     return path
 
 
-SRC = _extracted_dir()
+SRC = _extracted_dir(ENV)
+CANDIDATE_SRC = _extracted_dir(CANDIDATE_ENV)
+
+
+@pytest.fixture
+def format2_patch(tmp_path):
+    patch = tmp_path / "probe_patch.py"
+    patch.write_text(FORMAT2_SOURCE)
+    return patch
 
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _copy_inputs(dst: Path) -> dict[str, bytes]:
+def _copy_inputs(dst: Path, src: Path = SRC) -> dict[str, bytes]:
     dst.mkdir(parents=True, exist_ok=True)
     out = {}
     for name in FILES:
-        data = (SRC / name).read_bytes()
+        data = (src / name).read_bytes()
         (dst / name).write_bytes(data)
         out[name] = data
     return out
@@ -92,9 +138,9 @@ def _snapshot(directory: Path) -> dict[str, bytes]:
     return {p.name: p.read_bytes() for p in sorted(directory.iterdir()) if p.is_file()}
 
 
-def _run_patch(directory: Path) -> subprocess.CompletedProcess:
+def _run_patch(directory: Path, patch: Path = PATCH) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, str(PATCH), str(directory)], capture_output=True, text=True, timeout=120, check=False
+        [sys.executable, str(patch), str(directory)], capture_output=True, text=True, timeout=120, check=False
     )
 
 
@@ -148,7 +194,7 @@ _CLOSES = {kind[1]: kind for kind in _KINDS}
 _CHAR_LITERAL = re.compile(r"'(?:[^\\'\n]|\n|\\(?:[\\\"'ntbr ]|[0-9]{3}|x[0-9A-Fa-f]{2}|o[0-3][0-7]{2}))'")
 _QUOTED_OPEN = re.compile(r"\{([a-z_]*)\|")
 #: A line in column 0 that starts a top-level phrase of the extracted code; each one must be at depth 0.
-_TOP_LEVEL = re.compile(r"(?:let|and|type|module|exception|open|include)\b|\(\*\*")
+_TOP_LEVEL = re.compile(r"(?:let|and|type|module|exception|open|include|val)\b|\(\*\*")
 
 
 class Scan(NamedTuple):
@@ -277,19 +323,14 @@ def test_the_rewrites_are_named_once_and_change_their_text():
         assert "Bet2428_probe." in rw.after and "Bet2428_probe." not in rw.before
 
 
-def test_the_patch_makes_each_rewrite_in_its_function(tmp_path):
-    originals = _copy_inputs(tmp_path)
-    result = _run_patch(tmp_path)
-    assert result.returncode == 0, result.stderr
-    assert result.stderr == ""
-    assert result.stdout.splitlines() == [f"probe_patch: {rw.file}: {rw.name}: made" for rw in REWRITES]
-    patched = _snapshot(tmp_path)
+def _assert_rewrites_in_functions(originals, patched, rewrites):
+    """Check each rewrite's placement and the complete bytes of every input file, including unmodified ones."""
     assert sorted(patched) == FILES
     for name in FILES:
         text = patched[name].decode()
         expected = originals[name].decode()
-        for rw in [rw for rw in REWRITES if rw.file == name]:
-            # Each text is found once in F's file; the patch replaces it, and only it.
+        for rw in [rw for rw in rewrites if rw.file == name]:
+            # Each text is found once in the input file; the patch replaces it, and only it.
             assert expected.count(rw.before) == 1, (name, rw.name)
             expected = expected.replace(rw.before, rw.after)
             assert text.count(rw.after) == 1, (name, rw.name)
@@ -297,15 +338,23 @@ def test_the_patch_makes_each_rewrite_in_its_function(tmp_path):
             if _defines(originals[name].decode(), rw.function):
                 assert rw.after in _top_level_definition(text, rw.function), (name, rw.name, rw.function)
             else:
-                # A new definition (the census observer): F's file has none, and the lines that the rewrite adds are
-                # that definition, in the patched file.
+                # A new definition (the census observer): the input has none, and the added lines define it.
                 added = _added_lines(rw.before, rw.after)
                 assert added.startswith(("let ", "val ")), (name, rw.name, added[:40])
                 assert added in _top_level_definition(text, rw.function), (name, rw.name, rw.function)
         assert text == expected, name
         # Every call of the probe in the file comes from a rewrite.
         assert originals[name].decode().count("Bet2428_probe.") == 0
-        assert text.count("Bet2428_probe.") == sum(rw.after.count("Bet2428_probe.") for rw in REWRITES if rw.file == name)
+        assert text.count("Bet2428_probe.") == sum(rw.after.count("Bet2428_probe.") for rw in rewrites if rw.file == name)
+
+
+def test_the_patch_makes_each_rewrite_in_its_function(tmp_path):
+    originals = _copy_inputs(tmp_path)
+    result = _run_patch(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert result.stdout.splitlines() == [f"probe_patch: {rw.file}: {rw.name}: made" for rw in REWRITES]
+    _assert_rewrites_in_functions(originals, _snapshot(tmp_path), REWRITES)
 
 
 def test_every_function_of_the_probe_is_called():
@@ -380,19 +429,21 @@ def test_each_rewrite_keeps_the_bracket_balance(rw):
     assert _rewrite_bracket_errors(rw.before, rw.after) == []
 
 
+def _assert_top_level_phrases(originals, patched, rewrites):
+    """Every bracket closes, and every top-level phrase stays at depth zero without losing a phrase."""
+    for name in FILES:
+        original, text = originals[name].decode(), patched[name].decode()
+        assert _file_bracket_errors(original) == [], name
+        assert _file_bracket_errors(text) == [], name
+        added = sum(_top_level_count(rw.after) - _top_level_count(rw.before) for rw in rewrites if rw.file == name)
+        assert _top_level_count(original) > 0, name
+        assert _top_level_count(text) == _top_level_count(original) + added, name
+
+
 def test_the_patched_files_keep_every_top_level_phrase_at_depth_zero(tmp_path):
-    """Over F's real files, as the build patches them: every bracket closed, and each top-level phrase (``let``,
-    ``and``, ``type``, ``(** val``, ...) at depth 0, and as many of them as in F's file plus those that the rewrites'
-    results add to their texts (the census observer's ``let``)."""
     originals = _copy_inputs(tmp_path)
     assert _run_patch(tmp_path).returncode == 0
-    for name in FILES:
-        original, patched = originals[name].decode(), (tmp_path / name).read_text()
-        assert _file_bracket_errors(original) == [], name
-        assert _file_bracket_errors(patched) == [], name
-        added = sum(_top_level_count(rw.after) - _top_level_count(rw.before) for rw in REWRITES if rw.file == name)
-        assert _top_level_count(original) > 0, name
-        assert _top_level_count(patched) == _top_level_count(original) + added, name
+    _assert_top_level_phrases(originals, _snapshot(tmp_path), REWRITES)
 
 
 def _without_last_close_paren(text: str) -> str:
@@ -610,3 +661,129 @@ def test_clean_extraction_fails_when_a_text_is_missing(tmp_path):
     assert result.returncode == 1
     assert f"probe_patch: refused: {rw.file}: rewrite {rw.name!r}" in result.stderr
     assert "Bet2428_probe." not in "".join(p.read_text() for p in (plugin / "src").iterdir())
+
+
+def test_the_candidate_inputs_are_the_pinned_extraction():
+    assert sorted(CANDIDATE_SHA256) == FILES
+    assert sorted({rw.file for rw in FORMAT2_REWRITES}) == sorted(set(FILES) - {"pCUICCallByNeedEta.mli"})
+    assert {name: _sha256((CANDIDATE_SRC / name).read_bytes()) for name in FILES} == CANDIDATE_SHA256
+
+
+@pytest.mark.parametrize("src", [SRC, CANDIDATE_SRC], ids=["F", "candidate"])
+def test_format2_makes_each_rewrite_in_its_function(tmp_path, format2_patch, src):
+    directory = tmp_path / "src"
+    originals = _copy_inputs(directory, src)
+    result = _run_patch(directory, format2_patch)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert result.stdout.splitlines() == [f"probe_patch: {rw.file}: {rw.name}: made" for rw in FORMAT2_REWRITES]
+    _assert_rewrites_in_functions(originals, _snapshot(directory), FORMAT2_REWRITES)
+
+
+@pytest.mark.parametrize("src", [SRC, CANDIDATE_SRC], ids=["F", "candidate"])
+def test_format2_keeps_every_top_level_phrase_at_depth_zero(tmp_path, format2_patch, src):
+    directory = tmp_path / "src"
+    originals = _copy_inputs(directory, src)
+    result = _run_patch(directory, format2_patch)
+    assert result.returncode == 0, result.stderr
+    _assert_top_level_phrases(originals, _snapshot(directory), FORMAT2_REWRITES)
+
+
+@pytest.mark.parametrize("src", [SRC, CANDIDATE_SRC], ids=["F", "candidate"])
+def test_format2_second_run_reports_already_made_and_writes_nothing(tmp_path, format2_patch, src):
+    directory = tmp_path / "src"
+    _copy_inputs(directory, src)
+    assert _run_patch(directory, format2_patch).returncode == 0
+    patched = _snapshot(directory)
+    mtimes = {p.name: p.stat().st_mtime_ns for p in directory.iterdir()}
+    result = _run_patch(directory, format2_patch)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert result.stdout.splitlines() == [f"probe_patch: {rw.file}: {rw.name}: already made" for rw in FORMAT2_REWRITES]
+    assert _snapshot(directory) == patched
+    assert {p.name: p.stat().st_mtime_ns for p in directory.iterdir()} == mtimes
+
+
+def test_format2_candidate_output_matches_pcands_build(tmp_path, format2_patch):
+    directory = tmp_path / "src"
+    _copy_inputs(directory, CANDIDATE_SRC)
+    result = _run_patch(directory, format2_patch)
+    assert result.returncode == 0, result.stderr
+    assert sorted(PCAND_PATCHED_SHA256) == FILES
+    assert {name: _sha256(data) for name, data in _snapshot(directory).items()} == PCAND_PATCHED_SHA256
+
+
+def test_the_census_patch_refuses_the_candidate_and_writes_nothing(tmp_path):
+    before = _copy_inputs(tmp_path, CANDIDATE_SRC)
+    mtimes = {p.name: p.stat().st_mtime_ns for p in tmp_path.iterdir()}
+    result = _run_patch(tmp_path)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == (
+        "probe_patch: refused: pCUICCallByNeedEta.ml: rewrite 'pre-force census observer' in "
+        "bet2428_preforce_observe: the text to rewrite is found 0 times and its result 0 times "
+        "(an extraction has 1 and 0; a patched file has the result once and the text only inside it)\n"
+    )
+    assert _snapshot(tmp_path) == before
+    assert {p.name: p.stat().st_mtime_ns for p in tmp_path.iterdir()} == mtimes
+
+
+def test_candidate_changes_are_confined_to_the_guard_and_slot():
+    original = {name: (SRC / name).read_text() for name in FILES}
+    candidate = {name: (CANDIDATE_SRC / name).read_text() for name in FILES}
+    assert [name for name in FILES if original[name] != candidate[name]] == [
+        "pCUICCallByNeedEta.ml", "pCUICCallByNeedEta.mli",
+    ]
+    name = "pCUICCallByNeedEta.ml"
+    for function in ("cbn_run", "cbn_tick", "cbn_delta"):
+        assert _top_level_definition(candidate[name], function) == _top_level_definition(original[name], function), function
+    guard = """\
+(** val cbn_susp_same : cbn_haddr -> cbn_haddr -> cbn_state -> bool **)
+
+let cbn_susp_same a1 a2 s =
+  match cbn_heap_get a1 s with
+  | Some c ->
+    (match c with
+     | CbnCSusp (vs1, n1, o1, c1) ->
+       (match cbn_heap_get a2 s with
+        | Some c0 ->
+          (match c0 with
+           | CbnCSusp (vs2, n2, o2, c2) ->
+             (&&)
+               ((&&) ((&&) (Nat.eqb n1 n2) (Nat.eqb o1 o2))
+                 (cbn_same_id c1 c2))
+               (forallb2 cbn_slot_same vs1 vs2)
+           | _ -> false)
+        | None -> false)
+     | _ -> false)
+  | None -> false
+
+"""
+    anchor = "(** val cbn_conv_term :"
+    assert candidate[name].count(guard) == 1
+    assert original[name].count(anchor) == 1
+    expected = original[name].replace(anchor, guard + anchor)
+    start, end = "  let rec cbn_conv_slot ", "  and cbn_conv_eval "
+    old_slot = original[name].split(start)[1].split(end)[0]
+    new_slot = candidate[name].split(start)[1].split(end)[0]
+    old_arm = "            else cbn_conv_eval d0 lvl le x1 x2 rs s\n"
+    new_arm = (
+        "            else if cbn_susp_same a1 a2 s\n"
+        "                 then CbnCOk ((true, rs), s)\n"
+        "                 else cbn_conv_eval d0 lvl le x1 x2 rs s\n"
+    )
+    assert old_slot.count(old_arm) == 1
+    expected_slot = old_slot.replace(old_arm, new_arm)
+    # These two extraction differences are in cbn_conv_slot's inline/inline roots checks,
+    # not in the address/address arm guarded above. No other part of the function differs.
+    for indent in (19, 25):
+        roots_arm = "\n" + " " * indent + "| CbnRA _ -> CbnCFail CbnWRoots\n"
+        assert expected_slot.count(roots_arm) == 1
+        expected_slot = expected_slot.replace(roots_arm, "\n")
+    assert new_slot == expected_slot
+    assert candidate[name] == expected.replace(old_slot, new_slot)
+    signature = "val cbn_slot_same : cbn_slot -> cbn_slot -> bool\n"
+    assert original["pCUICCallByNeedEta.mli"].count(signature) == 1
+    assert candidate["pCUICCallByNeedEta.mli"] == original["pCUICCallByNeedEta.mli"].replace(
+        signature, signature + "\nval cbn_susp_same : cbn_haddr -> cbn_haddr -> cbn_state -> bool\n"
+    )

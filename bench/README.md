@@ -735,10 +735,30 @@ such visit, the pair of cell kinds and, for two suspensions, one class: `shape_m
 census"). `decl-end`, the `phase` end line, `convert` and `gc` carry the counts of the declaration, the running
 conversion and the time outside a declaration in their `preforce` envelope.
 
-`test_probe_patch.py` requires F's real extraction, from `BET2428_EXTRACTED_SRC` (the `src/` of
-`extracted-src.tar.gz` of F's build, `results/BET-2428/bench/build-outputs/66799c56d6f73adcaef876c1328b96e2180c5837/`),
-each file it patches pinned by its sha256, the `.mli` included. Without it the test fails; it never skips. It runs
-the production `probe_patch.py` and `clean_extraction.sh` over copies of those files.
+`test_probe_patch.py` requires two real extractions, each file pinned by sha256, the `.mli` included:
+
+- `BET2428_EXTRACTED_SRC`: the `src/` of F's `extracted-src.tar.gz`,
+  `gs://theorem-build-io/results/BET-2428/bench/build-outputs/66799c56d6f73adcaef876c1328b96e2180c5837/extracted-src.tar.gz`.
+- `BET2428_CANDIDATE_EXTRACTED_SRC`: the `src/` of the same-suspension candidate build's tarball,
+  `gs://theorem-build-io/results/BET-2428/bench/build-outputs/010abe00e20ac01913321d9f2d02a14d1937e947-test-suite/attempts/14aad9e2f14948a1b3340f6ae1c29d2a/extracted-src.tar.gz`.
+
+Missing variables or different bytes fail the module; it never skips. The tests run the census patch and
+`clean_extraction.sh` over copies of F's files. They load PCAND's format-2 patch with
+`git show 5838cecf2cc01b4ba8d502b9669a1aadb79df9c8:safechecker-plugin/probe_patch.py` (that commit must be
+available locally), run it over both extractions, and check rewrite placement, top-level bracket depth and
+second-run idempotence. The candidate's patched bytes must match `PCAND_PATCHED_SHA256`, taken from PCAND's
+own build output; both tarballs' provenance and hashes are in the test module's docstring. The census patch
+must refuse the candidate without writing, because its observer anchors on F's text.
+
+From the repository root, with each extraction unpacked under a separate directory:
+
+```sh
+BET2428_EXTRACTED_SRC=/path/to/F/src \
+BET2428_CANDIDATE_EXTRACTED_SRC=/path/to/candidate/src \
+BET2428_GT_E68F=/path/to/grading-tools-e68f \
+PYTHONDONTWRITEBYTECODE=1 UV_CACHE_DIR="$TMPDIR/uv-cache" \
+uv run --with pytest --no-project pytest -q -p no:cacheprovider bench/test_probe_patch.py
+```
 
 The native census rows (`PROBE.md`, "Native census rows") are captured in the H1 build Job by `BET2428_PROBE=1 make
 -C bench/preforce_probe capture`: the harness runs every row P1–P12 of the plan through the actual observer, `cbn_run`
