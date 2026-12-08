@@ -62,10 +62,13 @@ val fuel_request : bool -> int -> bool
    conversion or machine aggregates. Requires explicit capture mode and observation. *)
 val capture_fuel :
   ?limit:float -> string -> (unit -> 'e option) -> ('e -> Bytestring.String.t option) -> 'e -> unit
-(* One-shot noncritical sample failure, native negative captures only. Never enabled by
-   configuration or benchmark inputs. The supplied exception must propagate unchanged. *)
+(* One-shot noncritical sample failure, native negative captures only. Requires capture
+   mode and observation, and cannot be enabled by configuration or benchmark inputs.
+   [capture_fail_sample site fail] clears the armed callback before calling [fail ()]
+   at [site]. The callback must raise (returning is rejected). Its exception and original
+   backtrace must propagate unchanged. The harness supplies a debug-enabled origin. *)
 type sample_site = Conversion_start | Machine_end | Conversion_end
-val capture_fail_sample : sample_site -> exn -> unit
+val capture_fail_sample : sample_site -> (unit -> unit) -> unit
 val conv_abort : unit -> unit
 val conv_ok : unit -> unit
 val conv_refused_fuel : PCUICAst.term -> PCUICAst.term -> unit

@@ -354,13 +354,43 @@ still stops the target on failure; both targets hash the same raw filenames in t
 
 `sampling-ok` and `sampling-fail` run real extracted conversions with one-shot noncritical
 sample failures at initialization, machine completion and syntactic finalization.
-The native `capture_fail_sample` API requires both capture mode and observation.
-Each injected exception must escape unchanged with a backtrace. The next actual conversion
-must accept, proving cleanup. `sampling-fail` uses short budget zero to exercise `machine_fail`,
-while `sampling-ok` exercises `machine_ok`. Both run at Conv and Cumul.
+The native `capture_fail_sample site fail` API requires both capture mode and observation.
+It arms a callback, clears that callback before calling it at the selected hook, and rejects
+a callback that returns. The only caller is `sampling_cases` in `schedule_probe.ml`.
+The capture Makefile compiles that harness with `-g`, not the benchmark checker or plugin.
+Its non-inlined `raise_sample_failure` supplies the controlled origin inside the actual conversion.
+The callback saves the original raw backtrace immediately and reraises the same exception with it.
+
+The receiving handler saves the transported trace before any assertions. It requires:
+
+- Physical identity with the injected exception.
+- A nonempty original trace whose first entry is a raise in `Schedule_probe.raise_sample_failure`.
+- Exact equality of every original raw entry with the transported trace's prefix.
+
+Reraises may append frames, but cannot remove or replace that prefix. Raw entries are compared
+only within the capturing process, as the OCaml 4.14.2
+[`Printexc` contract](https://github.com/ocaml/ocaml/blob/4.14.2/stdlib/printexc.mli#L144-L166) requires.
+The next actual conversion must accept, proving the one-shot reset and exception cleanup.
+`sampling-fail` uses short budget zero to exercise `machine_fail`, while `sampling-ok` exercises
+`machine_ok`. Both run at Conv and Cumul. Stdout retains exactly `begin propagated cleaned`,
+`machine propagated cleaned` and `final propagated cleaned`, in that order.
 These files intentionally contain sticky `observer_fault:true` events after the failures.
 They are negative evidence, never successful reader fixtures or benchmark input.
 `test_format5_native_sampling_failure_propagates_and_cleans` reads their actual retained output.
+
+Backtrace recording alone does not guarantee a recorded native raise. In OCaml 4.14.2,
+[`raise_prim`](https://github.com/ocaml/ocaml/blob/4.14.2/asmcomp/cmm_helpers.ml#L2115-L2119)
+uses `Raise_notrace` without `-g`. The
+[`amd64` emitter](https://github.com/ocaml/ocaml/blob/4.14.2/asmcomp/amd64/emit.mlp#L842-L856)
+then jumps to the handler without recording a trace. The old exception-value injection
+did not save an original trace, so an empty received trace alone cannot locate a transport failure.
+The controlled origin above removes that ambiguity without changing benchmark compilation.
+
+For an H1-only negative control, replace only `measuring`'s
+`let bt = Printexc.get_raw_backtrace () in` with `let bt = Printexc.get_callstack 32 in`
+in a separate mutant checkout. Keep `Printexc.raise_with_backtrace e bt` unchanged.
+Rebuild its plugin and rerun the four sampling rows there. The witness must reject that replacement,
+even if the replacement trace is nonempty. Keep mutant artifacts separate from the real capture.
 
 ## Patch checks, baseline and reader ownership
 

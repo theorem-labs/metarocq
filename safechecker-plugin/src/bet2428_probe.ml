@@ -438,16 +438,20 @@ let conv_idx = ref (-1)
 let conv_key = ref (-1)
 let machine_ticks = ref 0
 
-(* One-shot failures are armed only by the negative native capture, never by a benchmark. *)
+(* One-shot callbacks let the native harness supply a debug-enabled exception origin
+   without changing how the benchmark checker is compiled. *)
 type sample_site = Conversion_start | Machine_end | Conversion_end
-let sample_failure : (sample_site * exn) option ref = ref None
-let capture_fail_sample site error =
+let sample_failure : (sample_site * (unit -> unit)) option ref = ref None
+let capture_fail_sample site fail =
   if not capture || not on then invalid_arg "capture_fail_sample: requires native capture and observation";
   if !sample_failure <> None then invalid_arg "capture_fail_sample: another failure is armed";
-  sample_failure := Some (site, error)
+  sample_failure := Some (site, fail)
 let check_sample_failure site =
   if capture then match !sample_failure with
-  | Some (expected, error) when site = expected -> sample_failure := None; raise error
+  | Some (expected, fail) when site = expected ->
+    sample_failure := None;
+    fail ();
+    invalid_arg "capture_fail_sample: failure callback returned"
   | _ -> ()
 let m_ran = ref false
 

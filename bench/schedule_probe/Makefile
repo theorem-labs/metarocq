@@ -53,8 +53,9 @@ endef
 
 .PHONY: capture capture-gc
 
-schedule_probe.exe: schedule_probe.ml ../../safechecker-plugin/src/metarocq_safechecker_plugin.cmxa
-	$(OCAMLFIND) ocamlopt -thread -rectypes -linkpkg -package rocq-metarocq-safechecker.plugin,unix -o $@ $<
+# Debug information belongs only to the capture harness's controlled exception origin.
+schedule_probe.exe: schedule_probe.ml Makefile ../../safechecker-plugin/src/metarocq_safechecker_plugin.cmxa
+	$(OCAMLFIND) ocamlopt -g -thread -rectypes -linkpkg -package rocq-metarocq-safechecker.plugin,unix -o $@ $<
 
 capture: schedule_probe.exe
 	@test "$$BET2428_PROBE" = 1 && test "$$BET2428_PROBE_ALL" = 1

@@ -365,6 +365,11 @@ F1–F7, supplemental positive-limit precision rows and the four GC-only modes a
 `PROBE.md`, “Native captures and exact retained artifacts”. Configured limits round-trip at
 17 significant digits; measured durations keep six decimals. Precision rows cover verdict,
 shadow and uncaptured positive limits without replacing the original cases.
+The negative `sampling-{ok,fail}-{Conv,Cumul}` rows check exception identity and the original
+backtrace through real conversion hooks, followed by an accepting conversion.
+Only the capture harness receives `-g`. A non-inlined harness callback supplies and saves the
+origin before transport. The receiver checks the original raw entries, not only trace length.
+The three stdout labels remain unchanged. `PROBE.md` specifies the witness and H1-only negative control.
 GC-only idle waits and runtime collections are not benchmark measurements.
 Missing captures fail tests. No successful traces are manufactured.
 

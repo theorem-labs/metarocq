@@ -237,20 +237,51 @@ let identity_cases pb =
        [], prop, prop];
     Bet2428_probe.decl_end true)
 
+(* Only the capture harness has [-g]. Keep this origin out of line so a replacement
+   trace cannot pass merely because a later transport or assertion has debug info. *)
+let[@inline never] raise_sample_failure error : unit = raise error
+
+let check_sample_backtrace label original transported =
+  let expected = Printexc.raw_backtrace_entries original in
+  if Array.length expected = 0 then
+    failwith (label ^ ": injected sample backtrace is empty");
+  (match Printexc.backtrace_slots_of_raw_entry expected.(0) with
+   | Some slots when Array.length slots > 0 &&
+       Printexc.Slot.is_raise slots.(0) &&
+       Printexc.Slot.name slots.(0) = Some "Schedule_probe.raise_sample_failure" -> ()
+   | _ -> failwith (label ^ ": injected sample backtrace has the wrong origin"));
+  let actual = Printexc.raw_backtrace_entries transported in
+  if Array.length actual < Array.length expected then
+    failwith (label ^ ": sample failure lost its original backtrace");
+  (* Reraises can append frames. Every raw entry captured at the origin must remain
+     an identical prefix within this process, not just a nonempty printable trace. *)
+  Array.iteri (fun i entry ->
+    if entry <> actual.(i) then
+      failwith (label ^ ": sample failure replaced its original backtrace")) expected
+
 (* Negative captures use the actual extracted hooks. Each one-shot noncritical sample
-   failure must escape with its identity/backtrace and leave the next conversion usable. *)
+   failure must preserve its exception/origin and leave the next conversion usable. *)
 let sampling_cases pb =
   let name = (Kernames.MPfile [coq_string "Bet2428ScheduleProbe"], coq_string "sampling") in
   Bet2428_probe.phase "checking" (fun () ->
     Bet2428_probe.decl_start name [];
     List.iter (fun (label, site, context, lhs, rhs) ->
       let failure = Failure ("capture sample: " ^ label) in
-      Bet2428_probe.capture_fail_sample site failure;
+      let original = ref None in
+      Bet2428_probe.capture_fail_sample site (fun () ->
+        try raise_sample_failure failure with e ->
+          let bt = Printexc.get_raw_backtrace () in
+          original := Some bt;
+          Printexc.raise_with_backtrace e bt);
       (match convert cf implementation empty_ext real_oracle pb context lhs rhs with
        | _ -> failwith (label ^ ": noncritical sample failure was swallowed")
-       | exception e when e == failure ->
-         if Printexc.raw_backtrace_length (Printexc.get_raw_backtrace ()) = 0 then
-           failwith (label ^ ": sample failure lost its backtrace"));
+       | exception e ->
+         let transported = Printexc.get_raw_backtrace () in
+         if e != failure then
+           failwith (label ^ ": sample failure changed exception identity");
+         (match !original with
+          | None -> failwith (label ^ ": sample failure did not reach its injected origin")
+          | Some bt -> check_sample_backtrace label bt transported));
       (match convert cf implementation empty_ext real_oracle pb context lhs rhs with
        | Checked_c _ -> ()
        | _ -> failwith (label ^ ": conversion did not recover after sample failure"));
