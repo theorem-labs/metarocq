@@ -1067,11 +1067,32 @@ Plan.md v20, 5.5 to 5.9, T9 and k3, k6, k7: pure functions over plain data, no c
   is read: a head read of BET-2432's drivers in another form is refused (row 10) until its first real read is a
   fixture (plan 6.2).
 - `check_record(record, objects, *, object_outcome, outcome_inputs, drivers_hours, pre_drivers_hours, diff_text,
-  rocq_project_files)`: every refusal of 5.7's rows 1 to 19 (empty: pass). BET-2432's `goal.object_outcome` and the
-  drivers' `submit.ledger_hours` are injected callables until BET-2432 merges (the module docstring gives their
-  signatures); the record's form is `RECORD_KEYS`, `OBJECT_KEYS` and `ROW_FIELDS`. The header's `pod_hours` figures
-  and a price's `agent_hours` must be `_number`'s too: another value gives `no pod-hours` or row 4's refusal, never an
-  `OverflowError`.
+  rocq_project_files)`: every refusal of 5.7's rows 1 to 22 (empty: pass), including plan v40's cost fields.
+  BET-2432's `goal.object_outcome` and the drivers' `submit.ledger_hours` are injected callables until BET-2432 merges
+  (the module docstring gives their signatures). The record has exactly `RECORD_KEYS`:
+  `format`, `head_commit`, `base_commit`, `sibling_merges`, `drivers_commit`, `print_assumptions`,
+  `extraction_directives`, `pod_hours` and `objects`. Each object has exactly `OBJECT_KEYS`, and its run rows use
+  `ROW_FIELDS`.
+  The `pod_hours` mapping has exactly these seven required keys. No missing field receives a default.
+
+  | Key | Meaning and rule |
+  | --- | --- |
+  | `drivers` | Actual total pod-hours. Must equal the live drivers' `submit.ledger_hours` over `results/BET-2428/jobs/`. |
+  | `pre_drivers` | Pre-drivers pod-hours. Must equal `budget_snapshot`'s live spent hours over `results/BET-2428/pre-drivers/jobs/`. |
+  | `pre_drivers_pods` | Nonnegative integer count of pre-drivers pods, not a bool. Allows one second per pod when comparing the two totals. |
+  | `spec_estimate` | Spec v4's estimate. Must be a number numerically equal to `300`, not a bool. This is not the actual total. |
+  | `projection` | The plan projection current when the record is written. Must be finite and nonnegative, not a bool. It is not pinned to `359.7`. |
+  | `projection_reason` | Nonblank text explaining that projection. Plan v38 reserves at least `84.24` pod-hours for the same-suspension stage. |
+  | `x4_price` | X4's price in pod-hours. Must be finite, nonnegative and numerically equal to `drivers`, not the estimate or projection. |
+
+  `drivers`, `pre_drivers`, `spec_estimate`, `projection`, `x4_price` and each object's `price.agent_hours` use
+  `_number`: an int or float, not a bool, finite and nonnegative. Integers beyond the float range refuse without
+  `OverflowError`. Invalid actual totals give `no pod-hours`. Invalid cost fields name the field.
+  An invalid object price gives row 4's refusal.
+  A drivers' total below the pre-drivers total less one second per pre-drivers pod still refuses.
+  The price must match the actual total exactly, with no tolerance. Thus `x4_price=300` passes only when the actual is `300`.
+  Historical records remain unchanged. New records and callers must supply all seven pod-hour fields.
+
   `outcome_inputs[name]` has one mapping contract: `run_dir` is the selected local driver-read directory;
   `source_run_dir` is its original reported GCS directory; `expected_checker` is the selected checker identity.
   For a local reported directory, `source_run_dir` may be omitted and the resolved local paths must match.

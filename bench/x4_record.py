@@ -882,7 +882,7 @@ def _number(value: object) -> bool:
 
 def _check_header(record: Mapping, *, diff_text: str, drivers_hours: Callable[[], float],
                   pre_drivers_hours: Callable[[], float]) -> list[str]:
-    """5.7 rows 6, 18 and 19."""
+    """5.7 rows 6 and 18 to 22."""
     out = []
     for key in ("head_commit", "base_commit", "drivers_commit"):
         if not (isinstance(record.get(key), str) and _COMMIT.fullmatch(record[key])):
@@ -895,7 +895,9 @@ def _check_header(record: Mapping, *, diff_text: str, drivers_hours: Callable[[]
         if not isinstance(assumptions, Mapping) or not _text(assumptions.get(side)):
             out.append(f"no Print Assumptions at {side}")
     hours = record.get("pod_hours")
-    if not isinstance(hours, Mapping) or set(hours) != {"drivers", "pre_drivers", "pre_drivers_pods"} \
+    if not isinstance(hours, Mapping) \
+            or set(hours) - {"spec_estimate", "projection", "projection_reason", "x4_price"} \
+            != {"drivers", "pre_drivers", "pre_drivers_pods"} \
             or not _number(hours["drivers"]) or not _number(hours["pre_drivers"]) \
             or isinstance(hours["pre_drivers_pods"], bool) or not isinstance(hours["pre_drivers_pods"], int) \
             or hours["pre_drivers_pods"] < 0:
@@ -913,6 +915,17 @@ def _check_header(record: Mapping, *, diff_text: str, drivers_hours: Callable[[]
         if Fraction(str(hours["drivers"])) < Fraction(str(hours["pre_drivers"])) - Fraction(hours["pre_drivers_pods"], 3600):
             out.append(f"pod-hours: the drivers' figure {hours['drivers']} is below the pre-drivers figure "
                        f"{hours['pre_drivers']} less one second a pre-drivers pod ({hours['pre_drivers_pods']} pods)")
+    if isinstance(hours, Mapping):
+        if not _number(hours.get("spec_estimate")) or hours["spec_estimate"] != 300:
+            out.append("pod-hours: spec_estimate must equal 300")
+        if not _number(hours.get("projection")):
+            out.append("pod-hours: projection must be a finite nonnegative number")
+        if not _text(hours.get("projection_reason")):
+            out.append("pod-hours: projection_reason must be nonblank text")
+        if not _number(hours.get("x4_price")):
+            out.append("pod-hours: x4_price must be a finite nonnegative number")
+        elif _number(hours.get("drivers")) and hours["x4_price"] != hours["drivers"]:
+            out.append(f"pod-hours: x4_price {hours['x4_price']} differs from actual drivers pod-hours ({hours['drivers']})")
     out += directive_refusals(record.get("extraction_directives"), diff_text)
     return out
 

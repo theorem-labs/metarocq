@@ -709,7 +709,10 @@ def _passing_record():
         "drivers_commit": "8" * 40,
         "print_assumptions": {"F": "results/BET-1402/w5/guard-axioms/F-H1-r2/", "head": "results/BET-2428/bench/guard-axioms/h/"},
         "extraction_directives": "none",
-        "pod_hours": {"drivers": 250.5, "pre_drivers": 140.25, "pre_drivers_pods": 300},
+        "pod_hours": {"drivers": 250.5, "pre_drivers": 140.25, "pre_drivers_pods": 300,
+                      "spec_estimate": 300, "projection": 359.7,
+                      "projection_reason": "The same-suspension stage reserves at least 84.24 pod-hours.",
+                      "x4_price": 250.5},
         "objects": {name: _entry(name, index) for index, name in enumerate(NAMES)},
     }
 
@@ -822,7 +825,7 @@ def test_check_record_row5_one_of_the_15_with_no_r1_cause():
      (lambda r: r["print_assumptions"].update(head=""), "no Print Assumptions at head"),
      (lambda r: r.update(extraction_directives=None), "no extraction-directive list"),
      (lambda r: r.update(pod_hours=None), "no pod-hours"),
-     (lambda r: r["pod_hours"].update(drivers=250.6),
+     (lambda r: r["pod_hours"].update(drivers=250.6, x4_price=250.6),
       "pod-hours: the record's drivers figure 250.6 differs from the drivers' submit.ledger_hours (250.5)"),
      (lambda r: r["pod_hours"].update(pre_drivers=140.0),
       "pod-hours: the record's pre-drivers figure 140.0 differs from budget_snapshot's spent hours (140.25)"),
@@ -838,7 +841,7 @@ def test_check_record_row6_the_header(change, refusal):
 
 def test_check_record_row6_drivers_below_pre_drivers_less_a_second_a_pod():
     record = _passing_record()
-    record["pod_hours"] = {"drivers": 140.0, "pre_drivers": 140.25, "pre_drivers_pods": 300}
+    record["pod_hours"].update(drivers=140.0, x4_price=140.0)
     assert _check(record, drivers=140.0) == (
         "pod-hours: the drivers' figure 140.0 is below the pre-drivers figure 140.25 less one second a pre-drivers pod (300 pods)",)
     record["pod_hours"]["pre_drivers_pods"] = 900  # 900 s = 0.25 h: at the limit
@@ -948,6 +951,70 @@ def test_check_record_row19_a_list_other_than_the_diffs(listed, diff, refusals):
     record = _passing_record()
     record["extraction_directives"] = listed
     assert _check(record, diff=diff) == refusals
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "refusal"),
+    [
+        *[pytest.param("spec_estimate", value, "pod-hours: spec_estimate must equal 300", id=f"estimate-{label}")
+          for label, value in [
+              ("null", None), ("empty", ""), ("blank", " "), ("299", 299), ("301", 301),
+              ("bool", True), ("false", False), ("text", "300"), ("nan", float("nan")),
+              ("inf", float("inf")), ("negative", -1), ("overflow", 10 ** 400), ("list", []), ("mapping", {}),
+          ]],
+        *[pytest.param(field, value, f"pod-hours: {field} must be a finite nonnegative number", id=f"{field}-{label}")
+          for field in ("projection", "x4_price")
+          for label, value in [
+              ("null", None), ("empty", ""), ("blank", " "), ("text", "359.7"), ("bool", True),
+              ("false", False), ("nan", float("nan")), ("inf", float("inf")), ("minus-inf", -float("inf")),
+              ("negative", -1), ("overflow", 10 ** 400), ("list", []), ("mapping", {}),
+          ]],
+        *[pytest.param("projection_reason", value, "pod-hours: projection_reason must be nonblank text", id=f"reason-{label}")
+          for label, value in [
+              ("null", None), ("empty", ""), ("blank", " \t\n"), ("number", 84.24), ("bool", True),
+              ("nan", float("nan")), ("inf", float("inf")), ("list", []), ("mapping", {}),
+          ]],
+    ],
+)
+def test_check_record_row21_invalid_cost_field(field, value, refusal):
+    assert _changed(lambda r: r["pod_hours"].update({field: value})) == (refusal,)
+
+
+@pytest.mark.parametrize(
+    ("field", "refusal"),
+    [
+        ("spec_estimate", "pod-hours: spec_estimate must equal 300"),
+        ("projection", "pod-hours: projection must be a finite nonnegative number"),
+        ("projection_reason", "pod-hours: projection_reason must be nonblank text"),
+        ("x4_price", "pod-hours: x4_price must be a finite nonnegative number"),
+    ],
+)
+def test_check_record_row21_missing_cost_field(field, refusal):
+    assert _changed(lambda r: r["pod_hours"].pop(field)) == (refusal,)
+
+
+@pytest.mark.parametrize(
+    ("actual", "price", "refusals"),
+    [
+        (250.5, 250.5, ()),
+        (250.5, 300, ("pod-hours: x4_price 300 differs from actual drivers pod-hours (250.5)",)),
+        (300, 300, ()),
+        (300, 299.999, ("pod-hours: x4_price 299.999 differs from actual drivers pod-hours (300)",)),
+        (300, 300.001, ("pod-hours: x4_price 300.001 differs from actual drivers pod-hours (300)",)),
+        (250.5, 359.7, ("pod-hours: x4_price 359.7 differs from actual drivers pod-hours (250.5)",)),
+        (250.5, 140.25, ("pod-hours: x4_price 140.25 differs from actual drivers pod-hours (250.5)",)),
+    ],
+)
+def test_check_record_rows20_and22_price_uses_actual(actual, price, refusals):
+    record = _passing_record()
+    record["pod_hours"].update(drivers=actual, x4_price=price)
+    assert _check(record, drivers=actual) == refusals
+
+
+@pytest.mark.parametrize("projection", [0, 359.7, 400, 10 ** 300])
+@pytest.mark.parametrize("estimate", [300, 300.0])
+def test_check_record_row20_projection_is_not_pinned(projection, estimate):
+    assert _changed(lambda r: r["pod_hours"].update(projection=projection, spec_estimate=estimate)) == ()
 
 
 def test_check_record_refuses_another_objects_json_and_reports_a_failed_injected_reader():
