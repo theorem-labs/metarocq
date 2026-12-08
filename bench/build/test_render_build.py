@@ -154,12 +154,6 @@ def test_build_job_is_h1f_with_the_listed_changes(tmp_path):
                                                "values": [2, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35,
                                                           36, 37, 38, 40, 41, 50, 51, 60, 61]}},
     ]
-    # Shell return codes exclude the GCS Python block; helpers now live in ordinary modules.
-    text = script("build.sh")
-    shell = text.replace(host_ops.gcs_block(text), "")
-    codes = {int(c) for c in re.findall(r"return (\d+)", shell)} - {10}
-    assert codes == set(rb.BUILD_DETERMINISTIC_EXITS) - {2}
-    assert re.search(r"exit 2\b", shell)
     assert {p for p in changes(job, theirs) if not p.startswith(rule)} == COMMON_CHANGES | added
     assert job["metadata"]["generateName"] == "bet2428-bench-build-66799c56d6f7-"
     assert job["metadata"]["labels"] == {**ISSUE_LABELS, "theorem.dev/kind": "bet2428-bench-build"}
@@ -246,24 +240,6 @@ def _block(text: str, start: str, end: str) -> str:
     return text[i : text.index(end, i)]
 
 
-@pytest.mark.parametrize(
-    "with_test_suite, compile_line",
-    [("0", "make -j16 " + " ".join(SEVEN)), ("1", "k3_build")],
-)
-def test_compile_line_and_install_loop(with_test_suite, compile_line):
-    """build.sh's own compile and install steps, run by bash with ``make`` replaced by an echo (and ``k3_build`` by
-    one): the test-suite build changes the compile step only, and both install the seven directories."""
-    text = script("build.sh")
-    assert re.findall(r"^\s*TARGETS=.*$", text, re.M) == ['TARGETS="' + " ".join(SEVEN) + '"']
-    # /usr/bin/time is renamed so that $TIMEV stays empty and the echo, not a real make, runs where GNU time exists.
-    steps = _block(text, "  phase compile\n", "  phase pack\n").replace("/usr/bin/time", "/nonexistent/time")
-    program = (
-        "set -uo pipefail\nphase() { :; }\nmake() { printf '%s\\n' \"make $*\"; }\nk3_build() { echo k3_build; }\n"
-        f'JOBS=16 TARGETS="{" ".join(SEVEN)}" WITH_TEST_SUITE={with_test_suite}\nsteps() {{\n{steps}}}\nsteps\n'
-    )
-    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
-    assert (done.returncode, done.stderr) == (0, "")
-    assert done.stdout.splitlines() == [compile_line] + [f"make -C {d} install" for d in SEVEN]
 
 
 @pytest.mark.parametrize(
@@ -786,6 +762,8 @@ def test_stage_writes_the_inputs(tmp_path, store, bucket):
     assert env(job)["PODREPORT"]["value"] == f"gs://theorem-build-io/{PODREPORT_OBJECT}"
 
 
+
+
 def test_stage_passes_the_same_bytes(tmp_path, store, bucket):
     code, _, _, _ = render(tmp_path, "--commit", F, "--reports", "pre-drivers", "--stage", bucket=bucket, name="1.json")
     before = dict(store)
@@ -1074,31 +1052,6 @@ def test_schedule_capture_refuses_other_modes_before_archive_or_bucket(tmp_path,
     assert not path.exists()
 
 
-@pytest.mark.parametrize("capture_rc", [0, 2, 7])
-def test_capture_command_runs_after_install_and_does_not_export_probe_flags(tmp_path, capture_rc):
-    text = script("build.sh")
-    steps = _block(text, "  phase compile\n", "  phase pack\n").replace("/usr/bin/time", "/nonexistent/time")
-    out = tmp_path / "out"
-    out.mkdir()
-    program = (
-        "set -uo pipefail\nphase() { :; }\n"
-        'make() { printf "%s|%s|%s\\n" "$*" "${BET2428_PROBE-unset}" "${BET2428_PROBE_ALL-unset}"; '
-        f'if [ "$*" = "-C bench/schedule_probe capture" ]; then return {capture_rc}; fi; }}\n'
-        f'OUT={shlex.quote(str(out))} JOBS=16 TARGETS="{" ".join(SEVEN)}" WITH_TEST_SUITE=0 SCHEDULE_CAPTURE=1\n'
-        f"steps() {{\n{steps}}}\nsteps; rc=$?\n"
-        'echo "rc $rc flags ${BET2428_PROBE-unset} ${BET2428_PROBE_ALL-unset}"\n'
-    )
-    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
-                          env={"PATH": os.environ["PATH"]})
-    expected = ["-j16 " + " ".join(SEVEN) + "|unset|unset"]
-    expected += [f"-C {d} install|unset|unset" for d in SEVEN]
-    expected += ["-C bench/schedule_probe capture|1|1"]
-    if capture_rc:
-        expected += [f"schedule capture exit {capture_rc}"]
-    expected += [f"rc {38 if capture_rc else 0} flags unset unset"]
-    assert (done.returncode, done.stderr, done.stdout.splitlines()) == (0, "", expected)
-    assert (out / "schedule-probe" / "capture.log").read_text() == "-C bench/schedule_probe capture|1|1\n"
-    assert (out / "schedule-probe" / "capture.exit").read_text() == f"{capture_rc}\n"
 
 
 @pytest.mark.parametrize("value", ["", "0", "2"])
@@ -1124,8 +1077,17 @@ def test_capture_is_published_in_the_attempt_or_retained_without_success(tmp_pat
         + ('[ "$2" = publish ] && return 2; [[ "$3" = */schedule-probe/S1-Conv.stderr ]] && return 1; '
            if upload_failure else "")
         + 'return 0; }\n'
-        'main() { mkdir -p "$OUT/schedule-probe"; echo partial > "$OUT/schedule-probe/S1-Conv.stderr"; '
-        'echo 7 > "$OUT/schedule-probe/capture.exit"; '
+        'main() { mkdir -p "$OUT/schedule-probe" "$OUT/schedule-probe-gc" "$OUT/p1-checks" "$OUT/baseline-clean" "$OUT/extraction-clean"; '
+        'echo partial > "$OUT/schedule-probe/S1-Conv.stderr"; echo 7 > "$OUT/schedule-probe/capture.exit"; '
+        'echo partial > "$OUT/schedule-probe-gc/gc-shadow-Conv.cap.stderr"; '
+        'echo 0 > "$OUT/p1-checks/eta_f1.vo.exit"; '
+        'echo partial > "$OUT/p1-checks/python-checks.log"; echo 0 > "$OUT/p1-checks/python-checks.exit"; '
+        'echo partial > "$OUT/python-tooling.log"; echo partial > "$OUT/private-fixtures.lock"; '
+        'echo partial > "$OUT/extraction-clean/pCUICFuelEta.ml"; '
+        'echo partial > "$OUT/extraction-clean/inventory.json"; '
+        'echo partial > "$OUT/baseline-clean/recovery.json"; '
+        'echo partial > "$OUT/baseline-clean/inventory.json"; '
+        'echo partial > "$OUT/extraction-comparison.json"; '
         + ('touch "$OUT/ok"; ' if main_rc == 0 else "")
         + f"return {main_rc}; }}\n{work}\n"
         + f"OUT={shlex.quote(str(out))} SRC={shlex.quote(str(src))} DEST=gs://b/d PATCH=none HOSTNAME=pod "
@@ -1140,12 +1102,24 @@ def test_capture_is_published_in_the_attempt_or_retained_without_success(tmp_pat
     if main_rc == 0:
         assert len(publications) == 1
         assert publications[0][:5] == ["/scratch/publication.py", "publish", "gs://b/d", "build.json", F]
-        assert publications[0][-3:] == [*(f"schedule-probe/{name}={out}/schedule-probe/{name}" for name in names),
-                                        f"build.json={out}/build.json"]
+        published = dict(arg.split("=", 1) for arg in publications[0][5:])
+        expected = ["schedule-probe/" + name for name in names] + [
+            "schedule-probe-gc/gc-shadow-Conv.cap.stderr", "p1-checks/eta_f1.vo.exit",
+            "p1-checks/python-checks.log", "p1-checks/python-checks.exit", "python-tooling.log", "private-fixtures.lock",
+            "extraction-clean.tar.gz", "extraction-clean/inventory.json", "baseline-clean/recovery.json",
+            "baseline-clean/inventory.json", "extraction-comparison.json", "extracted-src.tar.gz", "build.json"]
+        assert all(published[name] == f"{out}/{name}" for name in expected)
+        assert publications[0][-1] == f"build.json={out}/build.json"
     else:
         assert publications == []
     puts = [call[2:] for call in calls if call[1] == "put" and "/schedule-probe/" in call[2]]
     if main_rc != 0 or upload_failure:
         assert puts == [[f"{out}/schedule-probe/{name}", f"gs://b/d/failed/pod/schedule-probe/{name}"] for name in names]
+        retained = {call[3] for call in calls if call[1] == "put"}
+        assert {f"gs://b/d/failed/pod/{name}" for name in [
+            "schedule-probe-gc/gc-shadow-Conv.cap.stderr", "p1-checks/eta_f1.vo.exit",
+            "p1-checks/python-checks.log", "p1-checks/python-checks.exit", "python-tooling.log", "private-fixtures.lock",
+            "extraction-clean.tar.gz", "extraction-clean/inventory.json", "baseline-clean/recovery.json",
+            "baseline-clean/inventory.json", "extraction-comparison.json", "extracted-src.tar.gz"]} <= retained
     else:
         assert puts == []

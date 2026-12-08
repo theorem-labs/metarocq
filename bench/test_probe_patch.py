@@ -28,6 +28,8 @@ from typing import NamedTuple
 
 import pytest
 
+import extraction_compare
+
 REPO = Path(__file__).resolve().parent.parent
 PLUGIN = REPO / "safechecker-plugin"
 PATCH = PLUGIN / "probe_patch.py"
@@ -65,8 +67,7 @@ F_SHA256: dict[str, str] = {
 #: outputs gs://theorem-build-io/results/BET-2428/bench/workbench/45880eb9ea16/2/outputs.tar.gz (sha256 053ee6c2...).
 CANDIDATE_SHA256: dict[str, str] = {
     **F_SHA256,
-    "pCUICCallByNeedEta.ml": "9002600fd5040560a6aec2a48f8ceaf175b395a7a7e5758fcf55b6a1f07e5bd8",
-    "pCUICTypeCheckerEta.ml": "752ce9f75de565ae87567bc1c50f73396ee9a1f902599e80f9b1b0477bc27964",
+    **extraction_compare.CANDIDATE_SHA256,
 }
 
 
@@ -679,6 +680,8 @@ def test_format5_native_artifact_inventory():
         for setting in ("unset", "empty", "zero", "positive", "negative", "nan", "infinite", "malformed"):
             required.update(f"F7-{setting}-{side}.{part}" for part in ("stdout", "stderr", "exit"))
         required.update(f"identity-{side}.{part}" for part in ("stdout", "stderr", "exit"))
+        for row in ("sampling-ok", "sampling-fail"):
+            required.update(f"{row}-{side}.{part}" for part in ("stdout", "stderr", "exit"))
     assert required <= listed
     assert (folder / "tiny.exit").read_text() == "0\n"
     commands = (folder / "commands.txt").read_text()
@@ -765,3 +768,136 @@ def test_format5_native_zero_entry_and_cross_dimension_cut(side):
     assert entry["conversion_depth"] == entry["reduction_depth"] == 0
     assert samples["nested-reducer"]["reduction_units"] == 16
     assert samples["caught-cut"]["reduction_units"] == 0
+
+
+def _snapshot_inputs(directory):
+    directory.mkdir()
+    for name in pp.SNAPSHOT_FILES:
+        shutil.copy2(CANDIDATE_SRC / name, directory / name)
+
+
+def _snapshot_patch(src, snapshot):
+    return subprocess.run([sys.executable, str(PATCH), str(src), "--snapshot-clean", str(snapshot)],
+                          capture_output=True, text=True, timeout=120, check=False)
+
+
+def test_snapshot_clean_first_and_repeat(tmp_path):
+    src, snapshot = tmp_path / "src", tmp_path / "clean"
+    _snapshot_inputs(src)
+    clean = _snapshot(src)
+    first = _snapshot_patch(src, snapshot)
+    assert first.returncode == 0, first.stderr
+    assert len(pp.SNAPSHOT_FILES) == 14
+    assert {name: (snapshot / name).read_bytes() for name in pp.SNAPSHOT_FILES} == clean
+    record = json.loads((snapshot / "inventory.json").read_bytes())
+    assert record == {"format": 1, "files": {name: _sha256(clean[name]) for name in pp.SNAPSHOT_FILES}}
+    before = _snapshot(snapshot), _snapshot(src)
+    times = {str(p): p.stat().st_mtime_ns for folder in (src, snapshot) for p in (folder, *folder.iterdir())}
+    second = _snapshot_patch(src, snapshot)
+    assert second.returncode == 0, second.stderr
+    assert (_snapshot(snapshot), _snapshot(src)) == before
+    assert {str(p): p.stat().st_mtime_ns for folder in (src, snapshot) for p in (folder, *folder.iterdir())} == times
+
+
+@pytest.mark.parametrize("case", ["absent", "conflicting", "partial", "mixed-modules", "missing-interface",
+                                  "bad-anchor", "conflicting-clean", "overlap"])
+def test_snapshot_clean_refusal_is_atomic(tmp_path, case):
+    src, snapshot = tmp_path / "src", tmp_path / "clean"
+    _snapshot_inputs(src)
+    if case in ("absent", "conflicting", "partial", "mixed-modules"):
+        assert _snapshot_patch(src, snapshot).returncode == 0
+    if case == "absent":
+        shutil.rmtree(snapshot)
+    elif case == "conflicting":
+        path = snapshot / "pCUICFuelEta.ml"
+        path.write_bytes(path.read_bytes() + b"\n(* conflict *)\n")
+    elif case == "partial":
+        (snapshot / "pCUICFuelEta.mli").unlink()
+    elif case == "mixed-modules":
+        shutil.copy2(CANDIDATE_SRC / REWRITES[0].file, src / REWRITES[0].file)
+    elif case == "missing-interface":
+        (src / "pCUICFuelEta.mli").unlink()
+    elif case == "bad-anchor":
+        rw = REWRITES[0]
+        path = src / rw.file
+        path.write_bytes(path.read_bytes().replace(rw.before.encode(), b""))
+    elif case == "conflicting-clean":
+        snapshot.mkdir()
+        (snapshot / "evidence").write_bytes(b"first evidence must survive")
+    elif case == "overlap":
+        snapshot = src
+    folders = [src] + ([snapshot] if snapshot.exists() and snapshot != src else [])
+    before = {str(folder): _snapshot(folder) for folder in folders}
+    times = {str(p): p.stat().st_mtime_ns for folder in folders for p in (folder, *folder.iterdir())}
+    result = _snapshot_patch(src, snapshot)
+    assert result.returncode == 1 and "refused" in result.stderr
+    assert {str(folder): _snapshot(folder) for folder in folders} == before
+    assert {str(p): p.stat().st_mtime_ns for folder in folders for p in (folder, *folder.iterdir())} == times
+    if case in ("absent", "missing-interface", "bad-anchor"):
+        assert not snapshot.exists()
+
+
+@pytest.mark.parametrize("failure", ["stage", "install", "snapshot-install"])
+def test_snapshot_io_failure_restores_originals(tmp_path, monkeypatch, failure):
+    src, snapshot = tmp_path / "src", tmp_path / "clean"
+    _snapshot_inputs(src)
+    before = _snapshot(src)
+    original = pp._stage if failure == "stage" else pp.os.replace
+    calls = 0
+
+    def fail(*args):
+        nonlocal calls
+        calls += 1
+        if (failure == "snapshot-install" and Path(args[1]) == snapshot) or (
+                failure != "snapshot-install" and calls == 2):
+            raise OSError("injected snapshot transaction failure")
+        return original(*args)
+
+    monkeypatch.setattr(pp if failure == "stage" else pp.os,
+                        "_stage" if failure == "stage" else "replace", fail)
+    with pytest.raises(pp.Refused, match="originals restored"):
+        pp.apply(src, snapshot_clean=snapshot)
+    assert _snapshot(src) == before
+    assert not snapshot.exists()
+
+
+def test_cleanup_snapshot_uses_renamed_complete_modules(tmp_path):
+    plugin = _plugin_tree(tmp_path, CANDIDATE_SRC)
+    for name in set(pp.SNAPSHOT_FILES) - set(FILES):
+        shutil.copy2(CANDIDATE_SRC / name, plugin / "src" / (name[0].upper() + name[1:]))
+    snapshot = tmp_path / "clean"
+    result = subprocess.run(["bash", "clean_extraction.sh"], cwd=plugin,
+                            env={**os.environ, "BET2428_CLEAN_SNAPSHOT": str(snapshot)},
+                            capture_output=True, text=True, timeout=120, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert {name: (snapshot / name).read_bytes() for name in pp.SNAPSHOT_FILES} == {
+        name: (CANDIDATE_SRC / name).read_bytes() for name in pp.SNAPSHOT_FILES}
+    # Exercise the "Extraction up-to date" path without rebuilding a plugin.
+    (plugin / "theories").mkdir()
+    (plugin / "theories" / "Extraction.vo").touch()
+    (plugin / "src" / "metarocq_safechecker_plugin.cmxs").touch()
+    times = {p.name: p.stat().st_mtime_ns for p in snapshot.iterdir()}
+    result = subprocess.run(["bash", "clean_extraction.sh"], cwd=plugin,
+                            env={**os.environ, "BET2428_CLEAN_SNAPSHOT": str(snapshot)},
+                            capture_output=True, text=True, timeout=120, check=False)
+    assert result.returncode == 0 and "Extraction up-to date" in result.stdout, result.stderr
+    assert {p.name: p.stat().st_mtime_ns for p in snapshot.iterdir()} == times
+
+
+@pytest.mark.parametrize("side", ("Conv", "Cumul"))
+@pytest.mark.parametrize("row", ("sampling-ok", "sampling-fail"))
+def test_format5_native_sampling_failure_propagates_and_cleans(side, row):
+    folder = _format5_capture()
+    stem = f"{row}-{side}"
+    assert (folder / f"{stem}.exit").read_text() == "0\n"
+    assert (folder / f"{stem}.stdout").read_text().splitlines() == [
+        "begin propagated cleaned", "machine propagated cleaned", "final propagated cleaned"]
+    events = [json.loads(line.removeprefix("BET2428-PROBE "))
+              for line in (folder / f"{stem}.stderr").read_text().splitlines()
+              if line.startswith("BET2428-PROBE ")]
+    assert events[0]["ev"] == "probe" and events[0]["format"] == 5
+    assert [event["seq"] for event in events] == list(range(len(events)))
+    conversions = [event for event in events if event["ev"] == "convert"]
+    assert [event["idx"] for event in conversions] == [1, 3, 5]
+    assert all(event["observer_fault"] is True for event in conversions)
+    assert all(event["result"] == "ok" for event in conversions)

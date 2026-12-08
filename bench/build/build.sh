@@ -93,6 +93,12 @@ PY
 python3 /scratch/gcs.py get "$PUBLICATION" /scratch/publication.py || exit 2
 echo "$PUBLICATION_SHA256  /scratch/publication.py" | sha256sum -c - || exit 2
 
+# The P1 comparison helper is from the renderer checkout, independently digest-staged.
+if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
+  python3 /scratch/gcs.py get "$EXTRACTION_COMPARE" /scratch/extraction_compare.py || exit 2
+  echo "$EXTRACTION_COMPARE_SHA256  /scratch/extraction_compare.py" | sha256sum -c - || exit 2
+fi
+
 # k3's inventory helper is the same ordinary module the host imports, staged by content digest.
 if [ "$WITH_TEST_SUITE" = 1 ]; then
   [ "${ADDED_TESTS+set}" = set ] || { echo "ADDED_TESTS is unset: a build with the test-suite takes it (empty for none); refusing"; exit 2; }
@@ -111,6 +117,7 @@ cpu_usec() { awk '$1 == "usage_usec" {print $2}' /sys/fs/cgroup/cpu.stat 2>/dev/
 # dispatch://BET-2428/comment/38c670de-5bfb-492d-ac43-d1fc05db8500): these eight targets must build; erasure,
 # erasure-plugin and the test-suite are built keep-going, and bench/k3.py compares their inventory BASE to head.
 K3_REQUIRED="utils common template-rocq pcuic safechecker template-pcuic safechecker-plugin quotation"
+if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then TARGETS=$K3_REQUIRED; fi
 # test-suite/Makefile's checks at F, each run alone in test-suite/ in this order: the recipe lines of `bugs` but its
 # suite make, then `all`'s plugin-demo ($(MAKE) -C plugin-demo). test_render_build.py holds this list equal to F's
 # Makefile read by the inventory helper's makefile_checks, which records each tree's own list for k3.py too.
@@ -170,6 +177,35 @@ k3_build() (
     "${inherited[@]}" --added-tests="$ADDED_TESTS" --out="$OUT/k3-inventory.json" || return 37
 )
 
+# P1 receipts use actual command output and exits. A failed required target blocks the remaining targets.
+p1_run() {
+  local name=$1
+  shift
+  printf '+ %s\n' "$*" > "$OUT/p1-checks/$name.log"
+  "$@" >> "$OUT/p1-checks/$name.log" 2>&1
+  P1_RC=$?
+  echo "$P1_RC" > "$OUT/p1-checks/$name.exit"
+  printf '%s\t%s\t%s\n' "$name" "$P1_RC" "$*" >> "$OUT/p1-checks/commands.tsv"
+  cat "$OUT/p1-checks/$name.log"
+}
+
+p1_compile() {
+  mkdir -p "$OUT/p1-checks" && : > "$OUT/p1-checks/commands.tsv" || return 38
+  local target failed=0 command
+  for target in $K3_REQUIRED; do
+    if [ "$failed" = 0 ]; then
+      p1_run "required-$target" $TIMEV make -j"$JOBS" "$target"
+      [ "$P1_RC" = 0 ] || failed=1
+    else
+      command="$TIMEV make -j$JOBS $target"
+      echo "blocked by an earlier required target failure" > "$OUT/p1-checks/required-$target.log"
+      echo blocked > "$OUT/p1-checks/required-$target.exit"
+      printf '%s\tblocked\t%s\n' "required-$target" "$command" >> "$OUT/p1-checks/commands.tsv"
+    fi
+  done
+  [ "$failed" = 0 ] || return 33
+}
+
 main() {
   phase start
   echo "pod=$HOSTNAME node=${NODE_NAME:-unknown} host=$HOST checker=$CHECKER commit=$COMMIT patch=$PATCH image_digest=$IMAGE_DIGEST jobs=$JOBS"
@@ -179,12 +215,54 @@ main() {
   start_s=$(date +%s); start_cpu=$(cpu_usec)
 
   phase inputs
+  if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
+    { command -v uv && uv --version; } > "$OUT/python-tooling.log" 2>&1
+    tooling_rc=$?
+    echo "$tooling_rc" > "$OUT/python-tooling.exit"
+    cat "$OUT/python-tooling.log"
+    [ "$tooling_rc" = 0 ] || { echo "P1 requires uv before compilation"; return 38; }
+  fi
   while read -r sha name; do
     [ -n "$name" ] || continue
     python3 /scratch/gcs.py get "$IN/$name" "/scratch/in/$name" || { echo "download $name failed"; return 10; }
     echo "$sha  /scratch/in/$name" | sha256sum -c - || return 11
   done <<< "$INPUTS"
+  if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
+    {
+      printf 'BASE_ARCHIVE=%s\nBASE_ARCHIVE_SHA256=%s\nBASE_ARCHIVE_NAME=%s\n' \
+        "$BASE_ARCHIVE" "$BASE_ARCHIVE_SHA256" "$BASE_ARCHIVE_NAME"
+      printf 'BASE_PATCH=%s\nBASE_PATCH_SHA256=%s\nBASE_PATCH_NAME=%s\n' \
+        "$BASE_PATCH" "$BASE_PATCH_SHA256" "$BASE_PATCH_NAME"
+      printf 'EXTRACTION_COMPARE=%s\nEXTRACTION_COMPARE_SHA256=%s\n' \
+        "$EXTRACTION_COMPARE" "$EXTRACTION_COMPARE_SHA256"
+      printf 'PRIVATE_FIXTURES_ARCHIVE=%s\nPRIVATE_FIXTURES_SHA256=%s\nPRIVATE_FIXTURES_NAME=%s\nPRIVATE_FIXTURES_LOCK_SHA256=%s\n' \
+        "$PRIVATE_FIXTURES_ARCHIVE" "$PRIVATE_FIXTURES_SHA256" "$PRIVATE_FIXTURES_NAME" "$PRIVATE_FIXTURES_LOCK_SHA256"
+    } > "$OUT/extraction-inputs.txt"
+    python3 /scratch/gcs.py get "$BASE_ARCHIVE" "/scratch/in/$BASE_ARCHIVE_NAME" || return 10
+    echo "$BASE_ARCHIVE_SHA256  /scratch/in/$BASE_ARCHIVE_NAME" | sha256sum -c - || return 11
+    python3 /scratch/gcs.py get "$BASE_PATCH" "/scratch/in/$BASE_PATCH_NAME" || return 10
+    echo "$BASE_PATCH_SHA256  /scratch/in/$BASE_PATCH_NAME" | sha256sum -c - || return 11
+    python3 /scratch/extraction_compare.py recover --archive "/scratch/in/$BASE_ARCHIVE_NAME" \
+      --patch-table "/scratch/in/$BASE_PATCH_NAME" --out "$OUT/baseline-clean" > "$OUT/baseline-recovery.log" 2>&1
+    recovery_rc=$?
+    echo "$recovery_rc" > "$OUT/baseline-recovery.exit"
+    cat "$OUT/baseline-recovery.log"
+    [ "$recovery_rc" = 0 ] || return 38
+  fi
   tar -xzf "/scratch/in/metarocq-$COMMIT.tar.gz" -C "$SRC" || return 12
+  if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
+    echo "$PRIVATE_FIXTURES_LOCK_SHA256  $SRC/metarocq/bench/private_fixtures.lock" | sha256sum -c - || return 11
+    cp "$SRC/metarocq/bench/private_fixtures.lock" "$OUT/private-fixtures.lock" || return 38
+    python3 /scratch/gcs.py get "$PRIVATE_FIXTURES_ARCHIVE" "/scratch/in/$PRIVATE_FIXTURES_NAME" || return 10
+    echo "$PRIVATE_FIXTURES_SHA256  /scratch/in/$PRIVATE_FIXTURES_NAME" | sha256sum -c - || return 11
+    export BET2428_PRIVATE_FIXTURES="/scratch/private-fixtures/$PRIVATE_FIXTURES_SHA256"
+    python3 "$SRC/metarocq/bench/private_fixtures.py" fetch --tarball "/scratch/in/$PRIVATE_FIXTURES_NAME" \
+      > "$OUT/private-fixtures.log" 2>&1
+    fixtures_rc=$?
+    echo "$fixtures_rc" > "$OUT/private-fixtures.exit"
+    cat "$OUT/private-fixtures.log"
+    [ "$fixtures_rc" = 0 ] || return 38
+  fi
 
   phase env
   export OPAMROOT=/opt/opam-root
@@ -233,14 +311,20 @@ main() {
     git apply --check -v "/scratch/in/$PATCH" && git apply -v "/scratch/in/$PATCH" || return 31
   fi
 
+  if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
+    export BET2428_CLEAN_SNAPSHOT="$OUT/extraction-clean"
+  fi
+
   phase configure
   ./configure.sh local || return 32
 
   phase compile
   TIMEV=; [ -x /usr/bin/time ] && TIMEV="/usr/bin/time -v"
-  if [ "$WITH_TEST_SUITE" = 1 ]; then
-    # k3's build of this tree (k3_build above): the eight targets, then the keep-going builds and the inventory. The
-    # install loop below keeps the seven TARGETS. TIMED=1 prints each file's time.
+  if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
+    p1_compile || return $?
+    if [ "$WITH_TEST_SUITE" = 1 ]; then k3_build || return $?; fi
+  elif [ "$WITH_TEST_SUITE" = 1 ]; then
+    # k3's full build is not used to obtain P1's eight targets.
     k3_build || return $?
   else
     $TIMEV make -j"$JOBS" $TARGETS || return 33
@@ -252,14 +336,53 @@ main() {
   done
 
   if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
+    phase clean-comparison
+    python3 /scratch/extraction_compare.py compare --baseline "$OUT/baseline-clean" \
+      --candidate "$BET2428_CLEAN_SNAPSHOT" --out "$OUT/extraction-comparison.json" \
+      > "$OUT/extraction-comparison.log" 2>&1
+    comparison_rc=$?
+    echo "$comparison_rc" > "$OUT/extraction-comparison.exit"
+    cat "$OUT/extraction-comparison.log"
+    [ "$comparison_rc" = 0 ] || return 38
+
+    phase named-checks
+    p1_run test-suite-makefile make -C test-suite Makefile.rocq
+    [ "$P1_RC" = 0 ] || return 38
+    checks_failed=0
+    for target in eta_fuel.vo eta_f1.vo; do
+      p1_run "$target" make -C test-suite -f Makefile.rocq "$target"
+      [ "$P1_RC" = 0 ] || checks_failed=1
+    done
+    [ "$checks_failed" = 0 ] || return 38
+
     phase schedule-capture
-    mkdir -p "$OUT/schedule-probe" || return 38
-    BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture \
+    mkdir -p "$OUT/schedule-probe" "$OUT/schedule-probe-gc" || return 38
+    BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture CAPTURE_DIR=/scratch/out/schedule-probe \
       > "$OUT/schedule-probe/capture.log" 2>&1
     capture_rc=$?
     echo "$capture_rc" > "$OUT/schedule-probe/capture.exit"
     cat "$OUT/schedule-probe/capture.log"
     [ "$capture_rc" = 0 ] || { echo "schedule capture exit $capture_rc"; return 38; }
+    BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-gc GC_CAPTURE_DIR=/scratch/out/schedule-probe-gc \
+      > "$OUT/schedule-probe-gc/capture.log" 2>&1
+    capture_rc=$?
+    echo "$capture_rc" > "$OUT/schedule-probe-gc/capture.exit"
+    cat "$OUT/schedule-probe-gc/capture.log"
+    [ "$capture_rc" = 0 ] || { echo "schedule GC capture exit $capture_rc"; return 38; }
+
+    phase python-checks
+    BET2428_BASE_ARCHIVE="/scratch/in/$BASE_ARCHIVE_NAME" \
+    BET2428_BASE_PATCH="/scratch/in/$BASE_PATCH_NAME" \
+    BET2428_BASE_CLEAN="$OUT/baseline-clean" \
+    BET2428_CANDIDATE_EXTRACTED_SRC="$OUT/baseline-clean" \
+    BET2428_FORMAT5_CAPTURE="$OUT/schedule-probe" \
+    BET2428_FORMAT5_GC_CAPTURE="$OUT/schedule-probe-gc" \
+    p1_run python-checks uv run --with pytest --no-project pytest -p no:cacheprovider \
+      bench/test_probe_read.py::test_format5_capture_rows \
+      bench/test_m2_shadow.py::test_decision_rows \
+      bench/test_extraction_compare.py::test_recovery_round_trip \
+      bench/test_extraction_compare.py::test_clean_comparison_rows
+    [ "$P1_RC" = 0 ] || return 38
   fi
 
   phase pack
@@ -344,19 +467,48 @@ work() {
   else
     echo "no $SRC/metarocq/safechecker-plugin/src: no extracted-src.tar.gz"
   fi
+  if [ "${SCHEDULE_CAPTURE-}" = 1 ] && [ -d "$OUT/extraction-clean" ]; then
+    tar -czf "$OUT/extraction-clean.tar.gz" -C "$OUT" extraction-clean || {
+      echo "the tar of extraction-clean failed"
+      rm -f "$OUT/extraction-clean.tar.gz"
+    }
+  fi
   put() { python3 /scratch/gcs.py put "$1" "$2"; }
-  upload_capture() {
-    local prefix=$1 f failed=0
-    for f in "$OUT"/schedule-probe/*; do
-      if [ -f "$f" ]; then
-        put "$f" "$prefix/schedule-probe/${f##*/}" || failed=1
-      fi
+  p1_artifacts() {
+    local f
+    for f in "$OUT"/schedule-probe/* "$OUT"/schedule-probe-gc/* "$OUT"/p1-checks/* \
+      "$OUT"/baseline-clean/* "$OUT"/extraction-clean/* "$OUT"/extraction-clean.tar.gz \
+      "$OUT"/extraction-inputs.txt "$OUT"/baseline-recovery.* "$OUT"/extraction-comparison.* \
+      "$OUT"/python-tooling.* "$OUT"/private-fixtures.*; do
+      [ -f "$f" ] && printf '%s\n' "${f#"$OUT"/}"
     done
+    return 0
+  }
+  retain_failure() {
+    local prefix=$1 f failed=0
+    for f in build.log build.exit smoke.out smoke.exit host-facts.txt deps-find.txt cmxs.txt measure.txt extracted-src.tar.gz; do
+      if [ -f "$OUT/$f" ]; then put "$OUT/$f" "$prefix/$f" || failed=1; fi
+    done
+    if [ "$WITH_TEST_SUITE" = 1 ]; then
+      if [ -f "$OUT/k3-inventory.json" ]; then put "$OUT/k3-inventory.json" "$prefix/k3-inventory.json" || failed=1; fi
+      for f in "$OUT"/k3/*; do
+        if [ -f "$f" ]; then put "$f" "$prefix/k3/${f##*/}" || failed=1; fi
+      done
+    fi
+    if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
+      while IFS= read -r f; do put "$OUT/$f" "$prefix/$f" || failed=1; done < <(p1_artifacts)
+    fi
     [ "$failed" = 0 ]
   }
   if [ "$rc" = 0 ] && [ -f "$OUT/ok" ]; then
     phase upload
-    [ -f "$OUT/extracted-src.tar.gz" ] || { echo "extracted-src.tar.gz was not made"; exit 4; }
+    if [ ! -f "$OUT/extracted-src.tar.gz" ] || {
+      [ "${SCHEDULE_CAPTURE-}" = 1 ] && [ ! -f "$OUT/extraction-clean.tar.gz" ];
+    }; then
+      echo "a required extraction archive was not made"
+      retain_failure "$DEST/failed/$HOSTNAME"
+      exit 4
+    fi
     artifacts=("metarocq.tar.gz=/scratch/metarocq.tar.gz")
     for f in metarocq.tar.gz.sha256 build.log build.exit smoke.out smoke.exit host-facts.txt deps-find.txt added.lst modified.lst cmxs.txt measure.txt extracted-src.tar.gz $([ "$PATCH" != none ] && echo "$PATCH"); do
       artifacts+=("$f=$OUT/$f")
@@ -368,31 +520,18 @@ work() {
       done
     fi
     if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
-      for f in "$OUT"/schedule-probe/*; do
-        [ -f "$f" ] && artifacts+=("schedule-probe/${f##*/}=$f")
-      done
+      while IFS= read -r f; do artifacts+=("$f=$OUT/$f"); done < <(p1_artifacts)
     fi
     artifacts+=("build.json=$OUT/build.json")
     python3 /scratch/publication.py publish "$DEST" build.json "$COMMIT" "${artifacts[@]}" || {
-      if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then upload_capture "$DEST/failed/$HOSTNAME"; fi
+      retain_failure "$DEST/failed/$HOSTNAME"
       exit 4
     }
     phase done
     exit 0
   fi
   phase upload-failed
-  for f in build.log build.exit smoke.out smoke.exit host-facts.txt deps-find.txt cmxs.txt measure.txt extracted-src.tar.gz; do
-    [ -f "$OUT/$f" ] && put "$OUT/$f" "$DEST/failed/$HOSTNAME/$f"
-  done
-  if [ "$WITH_TEST_SUITE" = 1 ]; then
-    [ -f "$OUT/k3-inventory.json" ] && put "$OUT/k3-inventory.json" "$DEST/failed/$HOSTNAME/k3-inventory.json"
-    for f in "$OUT"/k3/*; do
-      [ -f "$f" ] && put "$f" "$DEST/failed/$HOSTNAME/k3/${f##*/}"
-    done
-  fi
-  if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
-    upload_capture "$DEST/failed/$HOSTNAME" || exit 4
-  fi
+  retain_failure "$DEST/failed/$HOSTNAME" || exit 4
   exit "$rc"
 }
 

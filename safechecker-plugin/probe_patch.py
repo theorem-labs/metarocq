@@ -26,8 +26,12 @@ extraction, which ``bench/test_probe_patch.py`` reads from BET2428_CANDIDATE_EXT
 
 from __future__ import annotations
 
+import argparse
+import hashlib
+import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -129,8 +133,8 @@ _CONVERT = Rewrite(
     before="let convert cf x_type x cO le _UU0393_ t0 u =\n",
     after="""\
 let convert cf x_type x cO le _UU0393_ t0 u =
-  Bet2428_probe.conv_begin le _UU0393_ t0 u;
   match begin
+  Bet2428_probe.conv_begin t0 u;
 """,
 )
 
@@ -147,7 +151,8 @@ _CONVERT_SHORT = Rewrite(
           if bet2428_answer && Bet2428_probe.shadow_due () then begin
             let bet2428_cut = ConvNotEnoughFuel
               (Caml_bytestring.bytestring_of_caml_string "bet2428-oracle-cpu-cut") in
-            ignore (Bet2428_probe.run_oracle ~shadow:true
+            let bet2428_key = Bet2428_probe.oracle_key le _UU0393_ t0 u in
+            ignore (Bet2428_probe.run_oracle ~key:bet2428_key ~shadow:true
               (fun () -> oracle_conv cf cO
                 x_type x _UU0393_ le t0 u)
               conv_error_fuel bet2428_cut)
@@ -165,7 +170,8 @@ _CONVERT_ORACLE = Rewrite(
           else
             let bet2428_cut = ConvNotEnoughFuel
               (Caml_bytestring.bytestring_of_caml_string "bet2428-oracle-cpu-cut") in
-            Bet2428_probe.run_oracle ~shadow:false
+            let bet2428_key = Bet2428_probe.oracle_key le _UU0393_ t0 u in
+            Bet2428_probe.run_oracle ~key:bet2428_key ~shadow:false
               (fun () -> oracle_conv cf cO x_type x _UU0393_ le t0 u)
               conv_error_fuel bet2428_cut)""",
 )
@@ -426,6 +432,10 @@ REWRITES: tuple[Rewrite, ...] = (
 )
 
 # ---------------------------------------------------------------------------------------------------- the patch
+SNAPSHOT_STEMS = ("pCUICCallByNeedEta", "pCUICSafeCheckerEta", "pCUICSafeReduceEta", "pCUICTypeCheckerEta",
+                  "safeTemplateCheckerEta", "pCUICSafeConversionEta", "pCUICFuelEta")
+SNAPSHOT_FILES = tuple(sorted(stem + suffix for stem in SNAPSHOT_STEMS for suffix in (".ml", ".mli")))
+
 
 
 def _in_function(text: bytes, anchor: bytes, rw: Rewrite) -> None:
@@ -492,6 +502,8 @@ def plan(src: Path, rewrites: tuple[Rewrite, ...] = REWRITES) -> list[tuple[Path
             raise Refused(f"{path}: does not read: {error}") from None
         patched, states = _plan(text, file_rewrites)
         out.append((path, text, patched, states))
+    if len({state for _, _, _, states in out for state in states}) > 1:
+        raise Refused("partly patched extraction: clean and patched modules are mixed; extract again")
     return out
 
 
@@ -508,18 +520,76 @@ def _stage(path: Path, data: bytes) -> Path:
         raise
 
 
-def apply(src: Path, rewrites: tuple[Rewrite, ...] = REWRITES) -> list[str]:
-    """Validate all anchors, stage all outputs, then install; roll back an installation failure."""
+def _snapshot_plan(src, snapshot, planned, rewrites):
+    """Validate complete clean evidence against all current modules without writing anything."""
+    source, destination = src.resolve(), snapshot.resolve()
+    if source == destination or source in destination.parents or destination in source.parents:
+        raise Refused(f"{snapshot}: clean snapshot and source directories must not overlap")
+    if snapshot.is_symlink():
+        raise Refused(f"{snapshot}: a clean snapshot must not be a symbolic link")
+    current = {}
+    for name in SNAPSHOT_FILES:
+        path = src / name
+        if path.is_symlink() or not path.is_file():
+            raise Refused(f"{path}: clean snapshot requires a regular module or interface")
+        current[name] = path.read_bytes()
+    patched = any(state == "already made" for _, _, _, states in planned for state in states)
+    if snapshot.exists():
+        expected_names = {*SNAPSHOT_FILES, "inventory.json"}
+        if not snapshot.is_dir() or {p.name for p in snapshot.iterdir()} != expected_names:
+            raise Refused(f"{snapshot}: partial or conflicting clean snapshot inventory")
+        for name in expected_names:
+            if (snapshot / name).is_symlink() or not (snapshot / name).is_file():
+                raise Refused(f"{snapshot / name}: expected regular clean evidence")
+        clean = {name: (snapshot / name).read_bytes() for name in SNAPSHOT_FILES}
+        try:
+            inventory = json.loads((snapshot / "inventory.json").read_bytes())
+        except (ValueError, UnicodeError) as error:
+            raise Refused(f"{snapshot}: unreadable clean inventory: {error}") from error
+        if inventory != {"format": 1, "files": {name: hashlib.sha256(data).hexdigest() for name, data in clean.items()}}:
+            raise Refused(f"{snapshot}: conflicting clean snapshot hashes")
+        if patched:
+            saved_plan = plan(snapshot, rewrites)
+            if any(state != "made" for _, _, _, states in saved_plan for state in states):
+                raise Refused(f"{snapshot}: saved snapshot is not clean")
+            expected = dict(clean)
+            expected.update({path.name: after for path, _, after, _ in saved_plan})
+        else:
+            expected = clean
+        if current != expected:
+            raise Refused(f"{snapshot}: clean snapshot conflicts with the current extraction")
+        return None
+    if patched:
+        raise Refused(f"{snapshot}: clean snapshot is absent for an already patched extraction")
+    return current
+
+
+def apply(src: Path, rewrites: tuple[Rewrite, ...] = REWRITES, *, snapshot_clean: Path | None = None) -> list[str]:
+    """Validate, stage and install modules plus optional first clean evidence; roll back installation failure."""
     planned = plan(src, rewrites)
+    try:
+        clean = _snapshot_plan(src, snapshot_clean, planned, rewrites) if snapshot_clean is not None else None
+    except OSError as error:
+        raise Refused(f"clean snapshot does not read: {error}") from error
     staged: list[tuple[Path, Path, bytes]] = []
     installed: list[tuple[Path, bytes]] = []
+    staged_snapshot = None
     try:
+        if clean is not None:
+            snapshot_clean.parent.mkdir(parents=True, exist_ok=True)
+            staged_snapshot = Path(tempfile.mkdtemp(prefix=f".{snapshot_clean.name}.probe-", dir=snapshot_clean.parent))
+            for name, data in clean.items():
+                (staged_snapshot / name).write_bytes(data)
+            inventory = {"format": 1, "files": {name: hashlib.sha256(data).hexdigest() for name, data in clean.items()}}
+            (staged_snapshot / "inventory.json").write_text(json.dumps(inventory, indent=2, sort_keys=True) + "\n")
         for path, text, patched, _ in planned:
             if patched != text:
                 staged.append((path, _stage(path, patched), text))
         for path, temporary, text in staged:
             os.replace(temporary, path)
             installed.append((path, text))
+        if staged_snapshot is not None:
+            os.replace(staged_snapshot, snapshot_clean)
     except OSError as error:
         rollback_errors = []
         for path, text in reversed(installed):
@@ -537,6 +607,8 @@ def apply(src: Path, rewrites: tuple[Rewrite, ...] = REWRITES) -> list[str]:
     finally:
         for _, temporary, _ in staged:
             temporary.unlink(missing_ok=True)
+        if staged_snapshot is not None and staged_snapshot.exists():
+            shutil.rmtree(staged_snapshot)
     states = {
         (rw.file, rw.name): state
         for path, _, _, file_states in planned
@@ -546,12 +618,13 @@ def apply(src: Path, rewrites: tuple[Rewrite, ...] = REWRITES) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        print("usage: probe_patch.py <src dir>", file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], allow_abbrev=False)
+    parser.add_argument("src", type=Path)
+    parser.add_argument("--snapshot-clean", type=Path)
+    args = parser.parse_args(argv[1:])
     try:
-        lines = apply(Path(argv[1]))
-    except Refused as error:
+        lines = apply(args.src, snapshot_clean=args.snapshot_clean)
+    except (Refused, OSError) as error:
         print(f"probe_patch: refused: {error}", file=sys.stderr)
         return 1
     print("\n".join(lines))

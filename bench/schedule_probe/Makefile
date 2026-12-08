@@ -101,6 +101,14 @@ capture: schedule_probe.exe
 	  $$cmd > "$$stem.stdout" 2> "$$stem.stderr"; \
 	  rc=$$?; echo $$rc > "$$stem.exit"; test $$rc = 0 || failed=1; \
 	done; \
+	for row in sampling-ok sampling-fail; do for pb in Conv Cumul; do \
+	  controls=""; if [ $$row = sampling-fail ]; then controls="BET2428_CAPTURE_SHORT_STEPS=0"; fi; \
+	  stem="$(CAPTURE_DIR)/$$row-$$pb"; \
+	  cmd="$(CAPTURE_ENV) $$controls ./schedule_probe.exe $$row $$pb"; \
+	  printf '%s\n' "$$cmd" >> "$(CAPTURE_DIR)/commands.txt"; \
+	  $$cmd > "$$stem.stdout" 2> "$$stem.stderr"; \
+	  rc=$$?; echo $$rc > "$$stem.exit"; test $$rc = 0 || failed=1; \
+	done; done; \
 	$(CAPTURE_RAW_SHA256); hashes=$$?; \
 	test $$failed = 0 && test $$hashes = 0
 

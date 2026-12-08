@@ -335,7 +335,7 @@ def minimal_checkout(tmp_path, renderer):
     (target / "build").mkdir(parents=True)
     for name in ("bet1402.py", "h1.py", "ledger.py", "podreport.py", "host_ops.py", "publication.py",
                  "check_run.py", "private_fixtures.py", "private_fixtures.lock", "workbench.py", "workbench_sync.py",
-                 "node_types.py", "k3_inventory.py", "diagnostic_fuel.v", "diagnostic_stack.v", renderer):
+                 "node_types.py", "k3_inventory.py", "extraction_compare.py", "diagnostic_fuel.v", "diagnostic_stack.v", renderer):
         shutil.copyfile(source / name, target / name)
     for name in ("build.sh", "guard.sh", "workbench.sh", "reports.sh", "test_build_end.sh"):
         shutil.copyfile(source / "build" / name, target / "build" / name)
@@ -367,10 +367,22 @@ def test_capture_prefix_binds_its_commit_without_an_explicit_argument(tmp_path, 
     assert str(refused.value) == f"build.json: completion record is not of commit {COMMIT}"
 
 
+def capture_evidence(artifacts):
+    """Deliberately partial publication bytes, not successful traces or comparison reports."""
+    for name in ("extraction-clean.tar.gz", "extraction-clean/inventory.json", "baseline-clean/recovery.json",
+                 "baseline-clean/inventory.json", "extraction-comparison.json", "p1-checks/commands.tsv",
+                 "schedule-probe-gc/gc-shadow-Conv.cap.stderr"):
+        path = artifacts["build.log"].parent / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"partial publication evidence\n")
+        artifacts[name] = path
+    return artifacts
+
+
 @pytest.mark.parametrize("suite", [False, True])
 def test_capture_files_belong_to_one_complete_attempt(tmp_path, bucket, store, suite):
     prefix = host_ops.build_output(COMMIT, suite, schedule_capture=True)
-    artifacts = files(tmp_path, "capture")
+    artifacts = capture_evidence(files(tmp_path, "capture"))
     # Deliberately partial raw bytes, not a fabricated valid trace fixture.
     raw = artifacts["build.log"].parent / "raw.stderr"
     raw.write_bytes(b"partial raw capture\n")
@@ -383,6 +395,9 @@ def test_capture_files_belong_to_one_complete_attempt(tmp_path, bucket, store, s
     writes = [key for operation, key in bucket.writes()]
     assert writes[-2:] == [winner + "/build.json", prefix + "/complete.json"]
     assert writes.index(winner + "/schedule-probe/S1-Conv.stderr") < writes.index(winner + "/build.json")
+    for name in artifacts:
+        assert store[f"{winner}/{name}"] == artifacts[name].read_bytes()
+        assert writes.index(f"{winner}/{name}") <= writes.index(winner + "/build.json")
     assert host_ops.resolve_output(bucket, prefix, "build.json") == winner
     del store[winner + "/schedule-probe/S1-Conv.stderr"]
     store[prefix + "/schedule-probe/S1-Conv.stderr"] = raw.read_bytes()
@@ -394,7 +409,7 @@ def test_capture_files_belong_to_one_complete_attempt(tmp_path, bucket, store, s
 
 def test_failed_capture_upload_keeps_partial_attempt_without_completion(tmp_path, bucket, store):
     prefix = host_ops.build_output(COMMIT, False, schedule_capture=True)
-    artifacts = files(tmp_path, "capture")
+    artifacts = capture_evidence(files(tmp_path, "capture"))
     raw = artifacts["build.log"].parent / "raw.stderr"
     raw.write_bytes(b"partial raw capture\n")
     artifacts["schedule-probe/S1-Conv.stderr"] = raw
@@ -410,3 +425,5 @@ def test_failed_capture_upload_keeps_partial_attempt_without_completion(tmp_path
     io.fail_upload = None
     winner = pub.publish(io, prefix, "build.json", COMMIT, artifacts, attempt="replacement")
     assert host_ops.resolve_output(bucket, prefix, "build.json") == winner
+    for name in artifacts:
+        assert store[f"{winner}/{name}"] == artifacts[name].read_bytes()

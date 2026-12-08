@@ -57,6 +57,13 @@ it cannot supply a checker acceptance. Original checker exceptions keep their ba
 Exception cleanup releases retained terms and closes the counting scope without measuring or
 writing another event that could replace the original exception.
 
+Machine-result and final-conversion hooks use the propagating measurement boundary, not
+best-effort event output. Conversion initialization is inside the generated exception handler.
+Final-hook failures also clear the conversion without replacing their exception or backtrace.
+The key helper hashes the four exact inputs only at the two oracle call sites, after the
+machine closes and before the oracle starts. `conv_begin t u` retains no key-input closure.
+`run_oracle ~key` receives the computed integer. A verdict transition starts its clock once.
+
 Wall time is `Unix.gettimeofday ()`; CPU is `Sys.time ()` (process user plus system seconds).
 Seconds have six decimal places; words and counts are integers. Strings escape quotes,
 backslashes and bytes below 0x20; other bytes are emitted as held by the checker. Event order
@@ -273,6 +280,7 @@ Retain, unchanged, from the **same build and selected immutable attempt**:
   problems as `<row>-<Conv|Cumul>.{stdout,stderr,exit}`; S and F1–F4 off twins as
   `<row>-<Conv|Cumul>.off.{stdout,stderr,exit}`; `F7-<setting>-<problem>.*` for all eight
   settings; `identity-<problem>.*`; `commands.txt`, `source-sha256.txt`, `raw-sha256.txt`.
+  Also retain `sampling-{ok,fail}-<problem>.{stdout,stderr,exit}`: negative sampling captures.
 - `schedule-probe-gc/`: `<mode>-<problem>.{end,cap}.{stdout,stderr,exit}` for all four modes;
   `commands.txt`, `source-sha256.txt`, `raw-sha256.txt`.
 - Build provenance: exact commit/tree/image, resolved `complete.json`/attempt identity,
@@ -286,28 +294,142 @@ A failed tiny capture stops before the rows but retains its raw files, exits and
 failed row keeps all rows that ran and fails the target. Missing captures fail tests, never
 skip. No successful captures are stored in source or manufactured for tests.
 
+`sampling-ok` and `sampling-fail` run real extracted conversions with one-shot noncritical
+sample failures at initialization, machine completion and syntactic finalization.
+The native `capture_fail_sample` API requires both capture mode and observation.
+Each injected exception must escape unchanged with a backtrace. The next actual conversion
+must accept, proving cleanup. `sampling-fail` uses short budget zero to exercise `machine_fail`,
+while `sampling-ok` exercises `machine_ok`. Both run at Conv and Cumul.
+These files intentionally contain sticky `observer_fault:true` events after the failures.
+They are negative evidence, never successful reader fixtures or benchmark input.
+`test_format5_native_sampling_failure_propagates_and_cleans` reads their actual retained output.
+
 ## Patch checks, baseline and reader ownership
 
 The patcher validates all anchors, required constructor lists and top-level functions before
 writing. Missing, doubled, wrong-function or partial patches refuse without partial writes.
 It stages all changed files before replacement, restores originals on an installation I/O
 failure, and reports rollback failures rather than claiming success. A second invocation is
-idempotent. `apply(src, rewrites=REWRITES)` remains the public API for the later snapshot slice.
+idempotent. `apply(src, rewrites=REWRITES)` remains supported, with optional keyword-only `snapshot_clean`.
 Structural OCaml bracket tests are lexical checks, not parser/type/link checks; successful
 behavior comes from real native captures, not copied-source or hook-count assertions.
 
+## Clean extraction comparison
+
 Historical first-trial build: `925fb26e8372e84045fdc78f6b4c0547503b3595`.
-Its retained **post-patch** `extracted-src.tar.gz` has sha256
-`33ac84565ebfe116ba86bde4e98601604fcf094a457830db5d839986aa5e48d1`;
-selected attempt `253d5274576d4f4a84f5edb7f64a357f` under its `-schedule-capture` build prefix.
-Its exact `safechecker-plugin/probe_patch.py` is git blob
-`6e6a6ef37052bf56a5ac4054dc3474288c0a44ce`, sha256
+Its retained **post-patch** `extracted-src.tar.gz` has SHA-256
+`33ac84565ebfe116ba86bde4e98601604fcf094a457830db5d839986aa5e48d1`.
+The selected attempt is `253d5274576d4f4a84f5edb7f64a357f`, under its `-schedule-capture` prefix.
+Its historical `safechecker-plugin/probe_patch.py` is Git blob
+`6e6a6ef37052bf56a5ac4054dc3474288c0a44ce`, with SHA-256
 `a95df9171499d3d97ab3ea1e7593c513de6f0afd6f5b7eca17dc4d6edb127eed`.
-Recover clean baseline bytes only by the approved later recovery helper and round-trip test;
-never patch the retained archive in place. The original five `CANDIDATE_SHA256` pins remain
-unchanged; the new fuel module/interface pins come from F's real extraction. The two fuel
-anchors are present in both F and the historical archive; P1's own fresh extraction and
-native interface/type/link behavior still require H1 verification.
+The existing stored archive and completion record never change.
+
+`bench/extraction_compare.py recover` verifies both complete hashes before using the inputs.
+It streams only these selected stems, each with `.ml` and `.mli`:
+
+```text
+pCUICCallByNeedEta
+pCUICSafeCheckerEta
+pCUICSafeReduceEta
+pCUICTypeCheckerEta
+safeTemplateCheckerEta
+pCUICSafeConversionEta
+pCUICFuelEta
+```
+
+Recovery reverses the historical table in reverse order, not the current format-5 table.
+Each reversal requires one expected patched region in the correct function.
+Recovery reapplies the same historical table and requires the original bytes for every selected file.
+It also requires the five original `.ml` pins owned by `extraction_compare.py::CANDIDATE_SHA256`.
+The output contains fourteen files, `inventory.json` and `recovery.json`.
+The report records original/recovered hashes, historical pins, candidate pins and the round-trip result.
+An existing output directory is preserved, never overwritten.
+A refusal creates only a refusal report in a fresh output directory, with no accepted modules.
+
+P1's build exports `BET2428_CLEAN_SNAPSHOT` before compilation.
+After renaming modules and removing template duplicates, `clean_extraction.sh` passes
+`--snapshot-clean "$BET2428_CLEAN_SNAPSHOT"` to the patcher, including its up-to-date path.
+The patcher validates all rewrites and the complete snapshot state before any module or snapshot changes.
+The snapshot contains exactly the fourteen selected files and `inventory.json`.
+An already-patched invocation must match the saved clean snapshot after applying the current hooks.
+It preserves that first snapshot's bytes and mtimes.
+An absent, partial or conflicting snapshot with patched modules refuses.
+The patcher never reconstructs clean evidence from patched source.
+Clean/partly-patched mixtures also refuse without writes.
+Staging or replacement failures restore installed modules where possible and report rollback failures.
+
+`compare` requires complete, matching inventories and valid baseline recovery provenance.
+It parses `cbn_short_steps` as an extracted binary `coq_N` literal using
+`Npos`, `Coq_xO`, `Coq_xI` and `Coq_xH`. It never evaluates source code.
+The sole permitted difference is that literal's 1,000,000-to-2,000,000,000 change.
+Every byte outside that literal and every other module/interface must match.
+Absent or malformed definitions, wrong budgets, missing modules and other drift refuse.
+Both success and refusal reports contain the full archive/table pins.
+Refusal exits nonzero and does not report equality.
+
+```sh
+python3 bench/extraction_compare.py recover --archive "$BASE_ARCHIVE" --patch-table "$BASE_PATCH" --out "$BASE_CLEAN"
+python3 bench/extraction_compare.py compare --baseline "$BASE_CLEAN" --candidate "$P1_CLEAN" --out "$COMPARE_REPORT"
+```
+
+For the build Job, `BASE_ARCHIVE` and `BASE_PATCH` are resolved remote input URIs.
+The renderer supplies their full hashes and distinct local basenames through `*_SHA256` and `*_NAME`.
+The shell downloads them below `/scratch/in/` before invoking these commands with local paths.
+The historical table is separate from `PATCH`, the optional Git diff.
+`bench/README.md`, “Pinned P1 inputs”, records every staged name and the selected archive URI.
+
+`--schedule-capture` compiles all eight required targets and records each result.
+After installation, it compares clean states, generates `Makefile.rocq`, and runs only
+`eta_fuel.vo` and `eta_f1.vo`. It then runs `capture`, followed by `capture-gc`.
+The build checks `uv` before compilation. It fetches the store pinned by the final fixture lock
+with `gcs.py`, then uses `private_fixtures.py fetch --tarball` on the local pinned archive.
+After both captures, it unconditionally runs the four approved Python nodes before publication.
+Missing tests or fixtures fail. `p1-checks/python-checks.{log,exit}` retains the full result.
+All of these commands run on H1, never in the issue pod.
+Success publishes clean/post-patch archives, clean inventory, baseline recovery evidence,
+comparison reports, target/check receipts and both raw capture directories in one immutable attempt.
+The publisher uploads these before `build.json` and `complete.json`.
+Ordinary and publication failures retain every available evidence file under `failed/<pod>/`.
+An upload failure still fails the pod. No artifact-finalizer guarantee applies after TERM or abrupt pod loss.
+See the README failure table for exact exits and retained states.
+
+### Focused checks
+
+The parent may run these small named files in one capped pytest process, without native captures:
+
+```sh
+BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/gt-e68f \
+BET2428_EXTRACTED_SRC=/legion/scratch/tmp/bet2428-impl/f-extraction/src \
+BET2428_CANDIDATE_EXTRACTED_SRC=/legion/scratch/tmp/bet2428-cand45880.MXfn3b/safechecker-plugin/src \
+prlimit --as=2147483648 uv run --with pytest --no-project pytest -p no:cacheprovider \
+  bench/test_probe_patch.py bench/build/test_render_build.py bench/test_publication.py \
+  -k 'not format5_native' -q
+```
+
+The named recovery/comparison tests invoke the actual helper CLI.
+They fail rather than skip when a retained input is missing.
+Recovery reads the compressed historical archive, so it runs only on H1.
+Use the local staged archive/table, the recovered baseline and the same build's raw outputs:
+
+```sh
+export BET2428_BASE_ARCHIVE="/scratch/in/$BASE_ARCHIVE_NAME"
+export BET2428_BASE_PATCH="/scratch/in/$BASE_PATCH_NAME"
+export BET2428_BASE_CLEAN=/scratch/out/baseline-clean
+export BET2428_CANDIDATE_EXTRACTED_SRC="$BET2428_BASE_CLEAN"
+export BET2428_FORMAT5_CAPTURE=/scratch/out/schedule-probe
+export BET2428_FORMAT5_GC_CAPTURE=/scratch/out/schedule-probe-gc
+uv run --with pytest --no-project pytest -p no:cacheprovider \
+  bench/test_probe_read.py::test_format5_capture_rows \
+  bench/test_m2_shadow.py::test_decision_rows \
+  bench/test_extraction_compare.py::test_recovery_round_trip \
+  bench/test_extraction_compare.py::test_clean_comparison_rows
+```
+
+The reader/selector slice must be present before submission. The build never skips its required nodes.
+Run the existing patch/native checks below with F's retained clean extraction available as well.
+Source-level checks do not establish native interface, type or link correctness.
+
 
 In that checked-out H1 environment, after retaining/downloading the exact build's captures:
 
@@ -326,10 +448,10 @@ The reader/selector and clean-comparison/publication slices are separate from P1
 | Runtime wire writer and extracted hook API | `bet2428_probe.ml/.mli`, `probe_patch.py` |
 | Actual native conversion and F5 factory callers | `bench/schedule_probe/schedule_probe.ml` |
 | Phase callers | `g_metarocq_safechecker.mlg`, extracted `safeTemplateCheckerEta` |
-| Patch CLI caller | `clean_extraction.sh`; its build scripts remain unchanged in this slice |
+| Patch CLI caller | `clean_extraction.sh`, including `BET2428_CLEAN_SNAPSHOT` after cleanup |
 | Format-5 validation/normalization | P1B: `bench/probe_read.py`, `test_probe_read.py::test_format5_capture_rows` |
 | Candidate selection (capture mode refused) | P1B: `bench/m2_shadow.py`, `test_m2_shadow.py::test_decision_rows` |
-| Clean extraction recovery/snapshot/comparison and build publication | Later slice; not implemented by P1A |
+| Clean recovery/snapshot/comparison and immutable publication | `extraction_compare.py`, `probe_patch.py`, `build/build.sh`, and their focused tests |
 
 Stored formats 2, 3 and 4 retain their bytes and decoding. Historical format-2 semantics are
 in [8bb102f3's protocol](https://github.com/theorem-labs/metarocq/blob/8bb102f33bdd89d3b0aebd301e3f484cac7c705d/bench/PROBE.md);

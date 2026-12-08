@@ -38,7 +38,11 @@ else
     echo "Extraction up-to date"
 fi
 
-# BET-2428's probe (branch bet-2428/probe only; bench/PROBE.md): write the hooks into the extracted
-# modules, or check that they are there.  probe_patch.py fails when a text it rewrites is not found
-# exactly once, and then the build stops here.
-python3 probe_patch.py src || exit 1
+# P1 diagnostic hooks, after module renaming and template-duplicate removal (bench/PROBE.md).
+# The patcher validates all modules and clean evidence before either state changes.
+snapshot_args=()
+if [[ ${BET2428_CLEAN_SNAPSHOT+set} == set ]]; then
+    [[ -n $BET2428_CLEAN_SNAPSHOT ]] || { echo "BET2428_CLEAN_SNAPSHOT is empty" >&2; exit 1; }
+    snapshot_args=(--snapshot-clean "$BET2428_CLEAN_SNAPSHOT")
+fi
+python3 probe_patch.py src "${snapshot_args[@]}" || exit 1

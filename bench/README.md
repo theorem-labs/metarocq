@@ -197,35 +197,133 @@ for `TIMED=1`, else the build stops at exit 35), and the install loop keeps the 
 build's `build.json` names checker `F` (BET-1402's `build_record.py` takes only its checkers), and its `commit` is the
 commit built.
 
-**Probe-only schedule captures** (plan.md v25, G1; `PROBE.md`): add `--schedule-capture` to a build render.
-It refuses guard, workbench, report-TERM-test and planted modes. The renderer adds `SCHEDULE_CAPTURE=1` only for
-this mode and uses a separate destination, `<commit>[-test-suite]-schedule-capture/`; ordinary builds and the
-frozen format-2 F tarball are unchanged. After plugin install, build.sh runs
-`BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture`, with those variables on this command
-only. Missing target, harness link failure or a failed capture gives deterministic exit 38. The plugin reads
-`BET2428_PROBE_ALL` in any process that loads it; only the commands that run `capture` and `capture-gc` set it.
+### P1 diagnostic capture and clean extraction comparison
 
-The harness calls actual extracted `convert` on schedule_rows' synthetic inputs, for S1–S7 and Conv/Cumul, and
-checks the saved ordinary/nested-fuel diagnostic and full-machine rescue. It uses real phase/declaration hooks,
-compares verdict output with the probe off, and first captures a tiny synthetic SafeCheck. Raw output, exits,
-the commands as executed, and hashes are included as `schedule-probe/` files in the selected immutable build
-attempt. A failed tiny run stops the target before the S rows and keeps its exit, stdout, stderr,
-`source-sha256.txt` and `raw-sha256.txt`. The files upload before that attempt's `build.json` and the final
-`complete.json` reference. A capture or publication failure retains partial raw files under
-`<output>/failed/<pod>/schedule-probe/`, without publishing a success marker. A failed upload of the attempt, or of
-the retained `schedule-probe/` files, ends the pod with exit 4, which is retryable: with `backoffLimit` 3, the Job
-can start up to three more pods, each a cold build, within its deadline. Shared `host_ops` build-path resolution
-recognizes both capture suffixes and checks their encoded commit, including legacy direct layouts. No compiler runs
-in the issue pod. The implementer runs H1 capture and preserves its raw files and provenance privately before any
-format-3 parser/valid-fixture work; no successful traces are fabricated.
+The approved P1 invocation needs no additional options:
 
-The S-row processes end before the writer's first 30-s `gc` line, so their captures hold no `gc` line. A separate
-target, `BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-gc GC_CAPTURE_DIR=<dir>`, run by
-an explicit command in the H1 Job (build.sh does not run it), captures actual writer `gc` lines inside an open
-short-machine, oracle and full-machine attempt. Its modes `gc-short`, `gc-oracle` and `gc-full` reuse S3's and S4's
-typed inputs, add only idle waits and runtime GC calls, and are labelled GC-only: no benchmark figure comes from
-them. Each runs to its end (exit 0) and under a cap inside its target attempt (exit 124); `PROBE.md`, "GC capture",
-gives the modes, the expected lines and the caps.
+```sh
+python3 bench/build/render_build.py --commit "$P1" --schedule-capture \
+  --reports pre-drivers --session "$SESSION" --stage --out "$MANIFEST"
+```
+
+Submit only through the `ledger.py create` command that the renderer prints. The source archive comes from
+`--commit`. Inlined scripts and digest-staged helpers come from the renderer checkout. Use the intended P1
+checkout for both. This diagnostic branch never merges.
+
+The renderer refuses guard, workbench, report-TERM-test and planted modes with `--schedule-capture`.
+It sets `SCHEDULE_CAPTURE=1` and selects `<commit>[-test-suite]-schedule-capture/`.
+Ordinary builds and historical outputs retain their existing layout and required artifact set.
+Do not add `--with-test-suite` to obtain P1's eight targets. That option still requests the full k3 build.
+
+Before compilation, the Job checks `uv` availability and version. It downloads the fixture store pinned by
+the renderer checkout's final `private_fixtures.lock`. The source checkout must contain that exact lock file.
+The existing `private_fixtures.py fetch --tarball` validates and extracts the local download without `gcloud`.
+The build does not substitute another available store.
+
+P1's build performs these steps:
+
+1. Download and verify the pinned historical archive and patch table. Recover fourteen clean files with
+   `extraction_compare.py recover`, using only that historical table. Require exact reverse/reapply equality.
+2. Export `BET2428_CLEAN_SNAPSHOT=/scratch/out/extraction-clean` before configuration and compilation.
+   `clean_extraction.sh` passes it to `probe_patch.py --snapshot-clean`, after renaming and duplicate removal.
+3. Compile `utils common template-rocq pcuic safechecker template-pcuic safechecker-plugin quotation`.
+   Each target has an actual output log and exit receipt under `p1-checks/`. A failed target blocks the rest.
+   Every blocked target receives a `blocked` receipt. Install all eight directories.
+4. Compare the recovered baseline with the first clean snapshot. Only the binary `cbn_short_steps` literal
+   may change, from 1,000,000 to 2,000,000,000. All remaining bytes, including every interface, must match.
+5. Generate `test-suite/Makefile.rocq`. Run only `eta_fuel.vo` and `eta_f1.vo`, each with its own output and exit.
+6. Run native `capture`, then `capture-gc`, after installation. Probe variables are command-local:
+
+```sh
+BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture CAPTURE_DIR=/scratch/out/schedule-probe
+BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-gc GC_CAPTURE_DIR=/scratch/out/schedule-probe-gc
+```
+
+7. Run the four approved Python nodes unconditionally before publication:
+   `test_format5_capture_rows`, `test_decision_rows`, `test_recovery_round_trip` and `test_clean_comparison_rows`.
+   The command uses the actual capture directories, recovered baseline and pinned historical fixture store.
+   Missing tooling, nodes or fixtures fail the build. The log and exit are `p1-checks/python-checks.{log,exit}`.
+
+
+The harness calls the actual extracted checker. S1–S7 retain their original 1e6 capture budget.
+F1–F7 and the four GC-only modes are specified in `PROBE.md`, “Native captures and exact retained artifacts”.
+GC-only idle waits and runtime collections are not benchmark measurements.
+Missing captures fail tests. No successful traces are manufactured.
+
+#### Pinned P1 inputs
+
+`extraction_compare.py::PINS` records the complete historical identities:
+
+| Input | Identity |
+| --- | --- |
+| Historical commit | `925fb26e8372e84045fdc78f6b4c0547503b3595` |
+| Selected immutable attempt | `253d5274576d4f4a84f5edb7f64a357f` |
+| Archive SHA-256 | `33ac84565ebfe116ba86bde4e98601604fcf094a457830db5d839986aa5e48d1` |
+| Historical patch Git blob | `6e6a6ef37052bf56a5ac4054dc3474288c0a44ce` |
+| Historical patch SHA-256 | `a95df9171499d3d97ab3ea1e7593c513de6f0afd6f5b7eca17dc4d6edb127eed` |
+
+The resolved archive is
+`gs://theorem-build-io/results/BET-2428/bench/build-outputs/925fb26e8372e84045fdc78f6b4c0547503b3595-schedule-capture/attempts/253d5274576d4f4a84f5edb7f64a357f/extracted-src.tar.gz`.
+H1 downloads it directly with the shared `gcs.py`, not `gcloud`.
+`BASE_ARCHIVE`, `BASE_ARCHIVE_SHA256` and `BASE_ARCHIVE_NAME` identify this input.
+Its local name is `baseline-925fb26e8372e84045fdc78f6b4c0547503b3595-extracted-src.tar.gz` under `/scratch/in/`.
+
+The renderer reads the historical patch with configuration-free `git show` at the pinned revision.
+It verifies the full SHA-256, then stages it create-only through `host_ops.stage` as
+`in/bet/bet2428/bench/a95df9171499d3d97ab3ea1e7593c513de6f0afd6f5b7eca17dc4d6edb127eed/historical-probe-patch-6e6a6ef37052bf56a5ac4054dc3474288c0a44ce.py`.
+`BASE_PATCH`, `BASE_PATCH_SHA256` and `BASE_PATCH_NAME` identify that input.
+Its local basename is unchanged under `/scratch/in/`. It is not `PATCH`, the optional source Git diff.
+The comparison helper is staged as `in/bet/bet2428/bench/<sha256>/extraction_compare.py`.
+`EXTRACTION_COMPARE` and `EXTRACTION_COMPARE_SHA256` locate and verify `/scratch/extraction_compare.py`.
+Publication continues to use `PUBLICATION` and `PUBLICATION_SHA256`.
+The Job records these resolved inputs and pins in `extraction-inputs.txt`.
+`PRIVATE_FIXTURES_ARCHIVE`, `PRIVATE_FIXTURES_SHA256` and `PRIVATE_FIXTURES_NAME` select the store
+`gs://theorem-build-io/results/BET-2428/bench/private-fixtures/<locked-sha256>.tar.gz`.
+Its local name is `/scratch/in/private-fixtures-<locked-sha256>.tar.gz`.
+`PRIVATE_FIXTURES_LOCK_SHA256` binds the source lock to the renderer checkout.
+`BET2428_PRIVATE_FIXTURES=/scratch/private-fixtures/<locked-sha256>` selects the extracted store.
+The lock, fetch output/exit and early tooling output/exit are retained as
+`private-fixtures.{lock,log,exit}` and `python-tooling.{log,exit}`.
+
+
+#### Evidence and failure retention
+
+One immutable success attempt contains the existing installation and post-patch archives, plus:
+
+- `extraction-clean.tar.gz` and `extraction-clean/`, including all fourteen files and `inventory.json`.
+- `baseline-clean/`, including the recovered fourteen files, `inventory.json` and `recovery.json`.
+  Recovery records original/recovered hashes, the five historical candidate pins, and the round-trip result.
+- `baseline-recovery.{log,exit}`, `extraction-comparison.{json,log,exit}` and `extraction-inputs.txt`.
+  The comparison report includes the complete archive/table pins and recovery provenance.
+- `p1-checks/commands.tsv`, `required-<target>.{log,exit}`, `test-suite-makefile.{log,exit}`,
+  `eta_fuel.vo.{log,exit}`, `eta_f1.vo.{log,exit}` and `python-checks.{log,exit}`.
+- All `schedule-probe/` and `schedule-probe-gc/` files, including each target's `capture.{log,exit}`.
+
+All artifacts upload before that attempt's `build.json` and final `complete.json`.
+Resolve one complete attempt and retrieve its extraction, recovery, comparison and capture artifacts together.
+Do not fill missing evidence from another attempt or claim equality before retrieving its reports.
+
+| Failure state | Exit and retained evidence |
+| --- | --- |
+| Helper absent or corrupt | 2, before compilation. No clean or capture evidence exists yet |
+| `uv` absent or unusable | 38, deterministic before compilation. Early tooling output/exit and available build logs |
+| Private store download, hash or extraction fails | 10 / 11 / 38 respectively. Available input pins, exact lock, fetch output/exit and recovery evidence |
+| Historical download fails | 10, retryable. Available build logs and resolved input pins |
+| An input digest is wrong | 11, deterministic. Available logs and resolved pins, no accepted recovery |
+| Recovery refuses | 38, deterministic. Refusal report, recovery log/exit and any available extraction state |
+| Extraction anchors or snapshot state refuse | Compile exit 33, deterministic. Required-target receipts, recovery evidence and available clean/post-patch states |
+| Other required target fails | 33, deterministic. Failed/blocked receipts and available clean/post-patch/recovery evidence |
+| Comparison refuses | 38, deterministic. Refusal JSON, log/exit, both extraction states and recovery evidence |
+| Checker makefile or named check fails | 38, deterministic. Outputs/exits for attempted checks and all existing comparison evidence |
+| Native capture fails | 38, deterministic. Partial raw files, target output/exit and all existing extraction/comparison evidence |
+| A required Python node fails or is absent | 38, deterministic. Full pytest output/exit, both capture directories and all available extraction/comparison evidence |
+| Packaging or publication fails | 4, retryable. Available artifacts are also uploaded below `failed/<pod>/`. Partial immutable attempts remain untouched |
+| A failure-retention upload fails | 4, retryable. Other available files are still attempted. No success reference is created by retention |
+| Abrupt pod loss, TERM or beat-loop death | No artifact-finalizer guarantee. Existing report behavior is unchanged |
+
+Ordinary failures and publication failures use the same retention path, including both capture directories.
+Missing artifacts are not synthesized. Failure reports never establish clean equality.
+The generic publisher's `REQUIRED` set is unchanged, so historical completed builds remain readable.
 
 **k3's build** (Verification document v4, k3; plan.md v25, T6; the architect's target set,
 dispatch://BET-2428/comment/38c670de-5bfb-492d-ac43-d1fc05db8500), build.sh's `k3_build`, after `configure.sh local`,

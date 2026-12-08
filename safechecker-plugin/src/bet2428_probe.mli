@@ -33,9 +33,11 @@ val decl_step : step -> unit
 val decl_end : bool -> unit
 
 (* The declaration-local index counts ALL conversion entries, starting at zero.
-   Hash (le, gamma, t, u) with bounded traversal before starting any attempt clock.
+   Only the terms needed for an open GC snapshot are retained. *)
+val conv_begin : PCUICAst.term -> PCUICAst.term -> unit
+(* Call after the machine closes and before either oracle opens, only for routed calls.
    A bounded hash match is a candidate repeat, never proof of equal inputs. *)
-val conv_begin : 'le -> 'gamma -> PCUICAst.term -> PCUICAst.term -> unit
+val oracle_key : 'le -> 'gamma -> PCUICAst.term -> PCUICAst.term -> int
 (* Capture-only override, also used with observation off for verdict parity. Otherwise
    returns the very same extracted budget. It does not change the full-machine budget. *)
 val short_budget : BinNums.coq_N -> BinNums.coq_N
@@ -48,7 +50,7 @@ val shadow_due : unit -> bool
    A cut dominates even a caught-fuel success. On the verdict path the returned error
    forces the ACTUAL full-machine fallback; off, just calls f and returns its value. *)
 val run_oracle :
-  shadow:bool -> (unit -> 'e option) -> ('e -> Bytestring.String.t option) -> 'e -> 'e option
+  key:int -> shadow:bool -> (unit -> 'e option) -> ('e -> Bytestring.String.t option) -> 'e -> 'e option
 (* Only open oracle scopes replace default_fuel. All other type-checker reductions,
    including observation-off calls, receive the original extracted fuel unchanged. *)
 val counting_fuel_active : unit -> bool
@@ -60,6 +62,10 @@ val fuel_request : bool -> int -> bool
    conversion or machine aggregates. Requires explicit capture mode and observation. *)
 val capture_fuel :
   ?limit:float -> string -> (unit -> 'e option) -> ('e -> Bytestring.String.t option) -> 'e -> unit
+(* One-shot noncritical sample failure, native negative captures only. Never enabled by
+   configuration or benchmark inputs. The supplied exception must propagate unchanged. *)
+type sample_site = Conversion_start | Machine_end | Conversion_end
+val capture_fail_sample : sample_site -> exn -> unit
 val conv_abort : unit -> unit
 val conv_ok : unit -> unit
 val conv_refused_fuel : PCUICAst.term -> PCUICAst.term -> unit

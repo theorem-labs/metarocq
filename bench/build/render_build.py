@@ -31,7 +31,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -42,11 +44,13 @@ if __name__ == "__main__":  # run as a script: ledger.py and podreport.py are in
     sys.path.insert(1, str(BENCH))
 
 import bet1402  # noqa: E402
+import extraction_compare  # noqa: E402
 import h1  # noqa: E402
 import host_ops  # noqa: E402
 import k3_inventory  # noqa: E402
 import ledger  # noqa: E402
 import podreport  # noqa: E402
+import private_fixtures  # noqa: E402
 import publication  # noqa: E402
 import workbench  # noqa: E402
 
@@ -104,6 +108,25 @@ def inputs_text(commit: str, source_sha256: str) -> str:
     """build.sh's ``INPUTS``: ``<sha256> <name>`` of each object it downloads from ``BUILD_INPUTS``, one a line."""
     rows = ((source_sha256, host_ops.source_tarball(commit).rsplit("/", 1)[-1]), *FIXED_INPUTS)
     return "".join(f"{sha} {name}\n" for sha, name in rows)
+
+def historical_patch(repo: Path) -> tuple[str, bytes]:
+    """Read the exact historical Git blob without caller Git configuration or worktree conversion."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    revision = extraction_compare.BASE_COMMIT + ":safechecker-plugin/probe_patch.py"
+    try:
+        done = subprocess.run(["git", "-C", str(repo), "show", revision], env=env,
+                              capture_output=True, stdin=subprocess.DEVNULL, timeout=host_ops.GIT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Refused(f"historical probe table {revision}: {error}") from error
+    if done.returncode != 0:
+        raise Refused(f"historical probe table {revision}: git show exited {done.returncode}: "
+                      + done.stderr.decode("utf-8", "replace").strip())
+    actual = hashlib.sha256(done.stdout).hexdigest()
+    if actual != extraction_compare.PATCH_SHA256:
+        raise Refused(f"historical probe table: sha256 {actual}, expected {extraction_compare.PATCH_SHA256}")
+    return host_ops.helper_object(actual, extraction_compare.PATCH_NAME), done.stdout
+
 
 
 def _script(name: str) -> str:
@@ -229,6 +252,7 @@ def _build_env(commit: str, *, with_test_suite: bool, schedule_capture: bool, so
     """The build's variables before the pod reports' (H1-F.yaml's, with ``WITH_TEST_SUITE``, ``IN`` and ``DEST``, and
     with the test-suite ``ADDED_TESTS``, the added targets space-separated, empty for none). A schedule capture adds
     ``SCHEDULE_CAPTURE=1`` and has its own ``DEST``."""
+    fixtures = private_fixtures.read_lock(BENCH / "private_fixtures.lock") if schedule_capture else None
     return [
         _value("BASH_ENV", ""),
         _value("HOST", HOST),
@@ -243,7 +267,20 @@ def _build_env(commit: str, *, with_test_suite: bool, schedule_capture: bool, so
         _value("IN", host_ops.gs(host_ops.BUILD_INPUTS.rstrip("/"))),
         _value("DEST", host_ops.gs(host_ops.build_output(commit, with_test_suite, schedule_capture=schedule_capture))),
         *([_value("ADDED_TESTS", " ".join(added_tests))] if with_test_suite else []),
-        *([_value("SCHEDULE_CAPTURE", "1")] if schedule_capture else []),
+        *([
+            _value("SCHEDULE_CAPTURE", "1"),
+            _value("BASE_ARCHIVE", extraction_compare.ARCHIVE_URI),
+            _value("BASE_ARCHIVE_SHA256", extraction_compare.ARCHIVE_SHA256),
+            _value("BASE_ARCHIVE_NAME", extraction_compare.ARCHIVE_NAME),
+            _value("BASE_PATCH", host_ops.gs(host_ops.helper_object(
+                extraction_compare.PATCH_SHA256, extraction_compare.PATCH_NAME))),
+            _value("BASE_PATCH_SHA256", extraction_compare.PATCH_SHA256),
+            _value("BASE_PATCH_NAME", extraction_compare.PATCH_NAME),
+            _value("PRIVATE_FIXTURES_ARCHIVE", host_ops.gs(fixtures.object)),
+            _value("PRIVATE_FIXTURES_SHA256", fixtures.sha256),
+            _value("PRIVATE_FIXTURES_NAME", f"private-fixtures-{fixtures.sha256}.tar.gz"),
+            _value("PRIVATE_FIXTURES_LOCK_SHA256", hashlib.sha256(host_ops.helper_bytes("private_fixtures.lock")).hexdigest()),
+        ] if schedule_capture else []),
     ]
 
 
@@ -270,6 +307,7 @@ def build_manifest(
         *_reports_env(podreport_sha256, planted),
         *host_ops.helper_env("publication.py", "PUBLICATION"),
         *(host_ops.helper_env("k3_inventory.py", "K3_INVENTORY") if with_test_suite else []),
+        *(host_ops.helper_env("extraction_compare.py", "EXTRACTION_COMPARE") if schedule_capture else []),
     ]
     return _job(
         BUILD,
@@ -525,6 +563,9 @@ def main(
                 objects.append(host_ops.helper_input("publication.py"))
             if kind == BUILD and args.with_test_suite:
                 objects.append(host_ops.helper_input("k3_inventory.py"))
+            if kind == BUILD and args.schedule_capture:
+                objects.append(host_ops.helper_input("extraction_compare.py"))
+                objects.append(historical_patch(repo))
             if kind == WORKBENCH:
                 objects.append(host_ops.helper_input("workbench_sync.py"))
             if kind == BUILD:
@@ -555,7 +596,8 @@ def main(
         if args.stage:
             host_ops.stage(bucket or ledger.GcloudBucket(), objects, say)
         host_ops.write_out(args.out, data)
-    except (Refused, host_ops.Refused, publication.Refused, ledger.Refused, bet1402.Refused, h1.Refused) as refusal:
+    except (Refused, host_ops.Refused, publication.Refused, private_fixtures.Refused,
+            ledger.Refused, bet1402.Refused, h1.Refused) as refusal:
         say(f"refused: {refusal}")
         return 1
     deadline = manifest["spec"]["activeDeadlineSeconds"]
@@ -565,6 +607,9 @@ def main(
     say(line)
     say("inputs: " + "; ".join(f"{host_ops.gs(name)} sha256 {hashlib.sha256(data_).hexdigest()}" for name, data_ in objects)
         + ("" if args.stage else " (not staged here: --stage writes them, create-only)"))
+    if args.schedule_capture:
+        say(f"baseline input: {extraction_compare.ARCHIVE_URI} sha256 {extraction_compare.ARCHIVE_SHA256} "
+            f"(downloaded directly in H1 as {extraction_compare.ARCHIVE_NAME})")
     out_path = args.out.resolve()
     say(f"wrote {out_path} ({len(data)} bytes): sha256 {hashlib.sha256(data).hexdigest()}")
     if folder == ledger.PRE_DRIVERS:

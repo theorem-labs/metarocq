@@ -7,6 +7,7 @@ let all = on && Sys.getenv_opt "BET2428_PROBE_ALL" = Some "1"
 (* Validate before the first event or checker attempt, including with observation off.
    Only the native harness may opt into capture controls; benchmarks never set them. *)
 let capture = Sys.getenv_opt "BET2428_CAPTURE" = Some "1"
+let all_digits s = s <> "" && String.for_all (fun c -> c >= '0' && c <= '9') s
 let bad_control name = invalid_arg (name ^ ": expected a finite nonnegative decimal number")
 let number name text =
   if text = "" || text.[0] = '-' ||
@@ -36,7 +37,7 @@ let short_steps =
   match capture_control "BET2428_CAPTURE_SHORT_STEPS" with
   | None -> None
   | Some text ->
-    if text = "" || not (String.for_all (function '0'..'9' -> true | _ -> false) text) then
+    if not (all_digits text) then
       invalid_arg "BET2428_CAPTURE_SHORT_STEPS: expected a nonnegative machine integer";
     Some (try int_of_string text with Failure _ ->
       invalid_arg "BET2428_CAPTURE_SHORT_STEPS: exceeds the machine integer range")
@@ -159,7 +160,6 @@ let short_override = Option.map (function
   | 0 -> BinNums.N0 | n -> BinNums.Npos (positive_of_int n)) short_steps
 let short_budget original = match short_override with None -> original | Some n -> n
 
-let all_digits s = s <> "" && String.for_all (fun c -> c >= '0' && c <= '9') s
 
 (* A line of /proc/self/status against the field [name]: [`Other] when it is another field,
    [`Kb n] for "<name>:<blanks><n> kB", [`Bad] for another form of that field. *)
@@ -433,9 +433,19 @@ let conv_idx = ref (-1)
    after the machine attempt closed and before the oracle attempt opens: never inside a
    timed region and never for the many conversions that need no key. -1: not computed. *)
 let conv_key = ref (-1)
-let no_key () = -1
-let conv_key_input = ref no_key
 let machine_ticks = ref 0
+
+(* One-shot failures are armed only by the negative native capture, never by a benchmark. *)
+type sample_site = Conversion_start | Machine_end | Conversion_end
+let sample_failure : (sample_site * exn) option ref = ref None
+let capture_fail_sample site error =
+  if not capture || not on then invalid_arg "capture_fail_sample: requires native capture and observation";
+  if !sample_failure <> None then invalid_arg "capture_fail_sample: another failure is armed";
+  sample_failure := Some (site, error)
+let check_sample_failure site =
+  if capture then match !sample_failure with
+  | Some (expected, error) when site = expected -> sample_failure := None; raise error
+  | _ -> ()
 let m_ran = ref false
 
 let is_machine stage = stage = 1 || stage = 3
@@ -445,6 +455,7 @@ let live_ticks stage = if is_machine stage && not !m_ran then !machine_ticks els
    every conversion makes, keeps the format-3 cost of one wall-clock read at each edge. *)
 let start_attempt ?(full = true) a = measuring (fun () ->
   a.full <- full;
+  if not full then check_sample_failure Conversion_start;
   if full then begin
     let g = Gc.quick_stat () in
     a.cpu0 <- cpu (); a.minor0 <- g.Gc.minor_words; a.major0 <- g.Gc.major_words
@@ -454,6 +465,7 @@ let start_attempt ?(full = true) a = measuring (fun () ->
 
 let finish_attempt a =
   if not a.closed then measuring (fun () ->
+    check_sample_failure (if a.full then Machine_end else Conversion_end);
     let t = wall () in
     a.seconds <- elapsed t a.wall0;
     if a.full then begin
@@ -467,8 +479,8 @@ let finish_attempt a =
 
 let f_key w k = if k < 0 then f_null w "key" else f_int w "key" k
 
-let ensure_key () =
-  if !conv_key < 0 then measuring (fun () -> conv_key := !conv_key_input ())
+let oracle_key le gamma t u =
+  measuring (fun () -> Hashtbl.hash_param 1000 100000 (le, gamma, t, u))
 
 (* The extracted modules own the typed FuelS/FuelO construction. These int refs and
    the callback need no dependency on PCUICFuelEta (which is later in the mlpack).
@@ -489,18 +501,10 @@ let oracle_limit = Array.make 1 0.0
 let timer_check () =
   (* Set the alarm guard before any allocation at the boundary. A GC snapshot must
      not see unit 4096 with its timer check still pending. *)
-  let previous = !observing in
-  observing := true;
-  match
-    (if !timer_checks = max_int then failwith "probe timer counter overflow";
-     incr timer_checks;
-     if elapsed (cpu ()) oracle_cpu0.(0) >= oracle_limit.(0) then oracle_cut_flag := true)
-  with
-  | () -> observing := previous
-  | exception e ->
-    let bt = Printexc.get_raw_backtrace () in
-    observer_fault := true; observing := previous;
-    Printexc.raise_with_backtrace e bt
+  measuring (fun () ->
+    if !timer_checks = max_int then failwith "probe timer counter overflow";
+    incr timer_checks;
+    if elapsed (cpu ()) oracle_cpu0.(0) >= oracle_limit.(0) then oracle_cut_flag := true)
 
 let fuel_request conversion depth =
   if not !oracle_active then true
@@ -737,16 +741,12 @@ let decl_end ok =
 
 (* ---------------------------------------------------------------- conversions and the machine *)
 
-let conv_begin le gamma t u =
+let conv_begin t u =
   if on then measuring (fun () ->
     if !conv_stage >= 0 || !oracle_active then begin
       observer_fault := true; failwith "probe: reentrant conversion"
     end;
-    (* Keep the four inputs for the key; ensure_key hashes them only when a shadow or a
-       verdict oracle is about to run. Equal bounded hashes are candidate repeats, not
-       proof of identical inputs. *)
     conv_key := -1;
-    conv_key_input := (fun () -> Hashtbl.hash_param 1000 100000 (le, gamma, t, u));
     let a = cur_acc () in
     if a.entries = max_int then begin observer_fault := true; failwith "probe conversion index overflow" end;
     conv_idx := a.entries; a.entries <- a.entries + 1;
@@ -763,23 +763,22 @@ let conv_begin le gamma t u =
 let conv_abort () =
   if on then begin
     oracle_active := false; shadow_active := false;
-    conv_stage := -1; conv_lhs := no_term; conv_rhs := no_term; conv_key_input := no_key
+    conv_stage := -1; conv_lhs := no_term; conv_rhs := no_term
   end
 
-let conv_next stage = measuring (fun () ->
+let conv_next stage =
   let previous = !conv_stage in
   if previous >= 0 then finish_attempt attempts.(previous);
-  conv_stage := stage; m_ran := false; machine_ticks := 0;
-  start_attempt attempts.(stage))
+  conv_stage := stage; m_ran := false; machine_ticks := 0
 
 let conv_to_machine budget =
-  if on then begin
+  if on then measuring (fun () ->
     attempts.(0).answer <- "different"; attempts.(1).budget <- int_of_n budget;
-    conv_next 1
-  end
+    conv_next 1; start_attempt attempts.(1))
 
 let conv_to_full_machine budget =
-  if on then begin attempts.(3).budget <- int_of_n budget; conv_next 3 end
+  if on then measuring (fun () ->
+    attempts.(3).budget <- int_of_n budget; conv_next 3; start_attempt attempts.(3))
 
 (* All timer/counter failures here escape: an observer fault cannot supply acceptance.
    The checker exception arm clears the scope without measuring or writing (and hence
@@ -818,11 +817,11 @@ let with_oracle ?(is_shadow=false) ?(verdict=false) a limit f fuel cut_error =
     oracle_active := false; shadow_active := false;
     Printexc.raise_with_backtrace e bt
 
-let run_oracle ~shadow:is_shadow f fuel cut_error =
+let run_oracle ~key ~shadow:is_shadow f fuel cut_error =
   if not on then f ()
   else begin
     (* Outside every attempt: the machine attempt has closed, the oracle has not opened. *)
-    ensure_key ();
+    conv_key := key;
     if is_shadow then begin
       let limit = match shadow_cut with Some n -> n | None -> attempts.(1).cpu_s in
       with_oracle ~is_shadow:true shadow limit f fuel cut_error
@@ -890,16 +889,24 @@ let conv_end ~refused ~fuel heads =
           heads w)
   end
 
-let conv_ok () = if on then observe (fun () -> conv_end ~refused:false ~fuel:false no_heads)
+let finish_conversion f =
+  match measuring f with
+  | () -> ()
+  | exception e ->
+    let bt = Printexc.get_raw_backtrace () in
+    conv_abort ();
+    Printexc.raise_with_backtrace e bt
+
+let conv_ok () = if on then finish_conversion (fun () -> conv_end ~refused:false ~fuel:false no_heads)
 
 let conv_refused_fuel t u =
-  if on then observe (fun () ->
+  if on then finish_conversion (fun () ->
     conv_end ~refused:true ~fuel:true (fun w ->
         head_obj w "lhs_head" t; head_obj w "rhs_head" u;
         f_null w "lhs_whnf_head"; f_null w "rhs_whnf_head"))
 
 let conv_refused t u t' u' =
-  if on then observe (fun () ->
+  if on then finish_conversion (fun () ->
     conv_end ~refused:true ~fuel:false (fun w ->
         head_obj w "lhs_head" t; head_obj w "rhs_head" u;
         head_obj w "lhs_whnf_head" t'; head_obj w "rhs_whnf_head" u'))
@@ -925,11 +932,11 @@ let machine_answer answer why steps =
   end
 
 let machine_ok yes budget left =
-  if on then observe (fun () ->
+  if on then measuring (fun () ->
     machine_answer (if yes then 0 else 1) "" (int_of_n budget - int_of_n left))
 
 let machine_fail why steps =
-  if on then observe (fun () ->
+  if on then measuring (fun () ->
     machine_answer 2 why (match steps with Some n -> int_of_n n | None -> -1))
 
 let machine_stuck kn = if on then observe (fun () -> stuck_add (cur_acc ()) 0 kn)

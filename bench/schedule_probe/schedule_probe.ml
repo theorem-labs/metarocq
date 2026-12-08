@@ -237,6 +237,29 @@ let identity_cases pb =
        [], prop, prop];
     Bet2428_probe.decl_end true)
 
+(* Negative captures use the actual extracted hooks. Each one-shot noncritical sample
+   failure must escape with its identity/backtrace and leave the next conversion usable. *)
+let sampling_cases pb =
+  let name = (Kernames.MPfile [coq_string "Bet2428ScheduleProbe"], coq_string "sampling") in
+  Bet2428_probe.phase "checking" (fun () ->
+    Bet2428_probe.decl_start name [];
+    List.iter (fun (label, site, context, lhs, rhs) ->
+      let failure = Failure ("capture sample: " ^ label) in
+      Bet2428_probe.capture_fail_sample site failure;
+      (match convert cf implementation empty_ext real_oracle pb context lhs rhs with
+       | _ -> failwith (label ^ ": noncritical sample failure was swallowed")
+       | exception e when e == failure ->
+         if Printexc.raw_backtrace_length (Printexc.get_raw_backtrace ()) = 0 then
+           failwith (label ^ ": sample failure lost its backtrace"));
+      (match convert cf implementation empty_ext real_oracle pb context lhs rhs with
+       | Checked_c _ -> ()
+       | _ -> failwith (label ^ ": conversion did not recover after sample failure"));
+      Printf.printf "%s propagated cleaned\n%!" label)
+      ["begin", Bet2428_probe.Conversion_start, [], false_ty, false_ty;
+       "machine", Bet2428_probe.Machine_end, shared_context, rel0, app id rel0;
+       "final", Bet2428_probe.Conversion_end, [], false_ty, false_ty];
+    Bet2428_probe.decl_end true)
+
 let () =
   Printexc.record_backtrace true;
   match Array.to_list Sys.argv with
@@ -244,6 +267,7 @@ let () =
     let pb = match pb_name with "Conv" -> Conv | "Cumul" -> Cumul | _ -> invalid_arg "expected Conv or Cumul" in
     if row = "F5" then fuel_cases pb_name
     else if row = "identity" then identity_cases pb
+    else if row = "sampling-ok" || row = "sampling-fail" then sampling_cases pb
     else (match gc_case row with
       | Some (note, before, inputs) ->
         Printf.printf "%s %s: %s\n%!" row pb_name note;
