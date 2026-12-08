@@ -206,6 +206,20 @@ p1_compile() {
   [ "$failed" = 0 ] || return 33
 }
 
+# P1's historical replay needs real commit/tree/blob objects, not the build's source archive.
+# Keep these checks inside main so ordinary download/restore failures retain their receipts.
+p1_checkpoint() (
+  if [ -z "${GT_CHECKPOINT-}" ] || [ -z "${GT_CHECKPOINT_SHA256-}" ] || [ -z "${GT_CHECKPOINT_COMMIT-}" ] \
+    || [ -z "${GT_CHECKPOINT_HELPER-}" ] || [ -z "${GT_CHECKPOINT_HELPER_SHA256-}" ]; then
+    echo "P1 requires the staged grading-tools checkpoint and helper with their hashes"; return 2
+  fi
+  python3 /scratch/gcs.py get "$GT_CHECKPOINT_HELPER" /scratch/gt_checkpoint.py || return 10
+  echo "$GT_CHECKPOINT_HELPER_SHA256  /scratch/gt_checkpoint.py" | sha256sum -c - || return 11
+  python3 /scratch/gcs.py get "$GT_CHECKPOINT" /scratch/in/gt-checkpoint.tar || return 10
+  python3 /scratch/gt_checkpoint.py restore --archive /scratch/in/gt-checkpoint.tar \
+    --sha256 "$GT_CHECKPOINT_SHA256" --commit "$GT_CHECKPOINT_COMMIT" --out "$BET2428_GT_E68F" || return 38
+)
+
 main() {
   phase start
   echo "pod=$HOSTNAME node=${NODE_NAME:-unknown} host=$HOST checker=$CHECKER commit=$COMMIT patch=$PATCH image_digest=$IMAGE_DIGEST jobs=$JOBS"
@@ -216,6 +230,16 @@ main() {
 
   phase inputs
   if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then
+    mkdir -p "$OUT/gt-checkpoint" || return 38
+    printf 'GT_CHECKPOINT=%s\nGT_CHECKPOINT_SHA256=%s\nGT_CHECKPOINT_COMMIT=%s\nGT_CHECKPOINT_HELPER=%s\nGT_CHECKPOINT_HELPER_SHA256=%s\n' \
+      "${GT_CHECKPOINT-}" "${GT_CHECKPOINT_SHA256-}" "${GT_CHECKPOINT_COMMIT-}" \
+      "${GT_CHECKPOINT_HELPER-}" "${GT_CHECKPOINT_HELPER_SHA256-}" > "$OUT/gt-checkpoint/inputs.txt"
+    export BET2428_GT_E68F=/scratch/grading-tools
+    p1_checkpoint > "$OUT/gt-checkpoint/restore.log" 2>&1
+    checkpoint_rc=$?
+    echo "$checkpoint_rc" > "$OUT/gt-checkpoint/restore.exit"
+    cat "$OUT/gt-checkpoint/restore.log"
+    [ "$checkpoint_rc" = 0 ] || return "$checkpoint_rc"
     { command -v uv && uv --version; } > "$OUT/python-tooling.log" 2>&1
     tooling_rc=$?
     echo "$tooling_rc" > "$OUT/python-tooling.exit"
@@ -262,6 +286,12 @@ main() {
     echo "$fixtures_rc" > "$OUT/private-fixtures.exit"
     cat "$OUT/private-fixtures.log"
     [ "$fixtures_rc" = 0 ] || return 38
+    PYTHONPATH="$SRC/metarocq/bench" python3 -c 'import bet1402; print(bet1402.load("records").__file__)' \
+      > "$OUT/gt-checkpoint/load.log" 2>&1
+    checkpoint_rc=$?
+    echo "$checkpoint_rc" > "$OUT/gt-checkpoint/load.exit"
+    cat "$OUT/gt-checkpoint/load.log"
+    [ "$checkpoint_rc" = 0 ] || return 38
   fi
 
   phase env
@@ -374,7 +404,6 @@ main() {
     BET2428_BASE_ARCHIVE="/scratch/in/$BASE_ARCHIVE_NAME" \
     BET2428_BASE_PATCH="/scratch/in/$BASE_PATCH_NAME" \
     BET2428_BASE_CLEAN="$OUT/baseline-clean" \
-    BET2428_CANDIDATE_EXTRACTED_SRC="$OUT/baseline-clean" \
     BET2428_FORMAT5_CAPTURE="$OUT/schedule-probe" \
     BET2428_FORMAT5_GC_CAPTURE="$OUT/schedule-probe-gc" \
     p1_run python-checks uv run --with pytest --no-project pytest -p no:cacheprovider \
@@ -479,7 +508,7 @@ work() {
     for f in "$OUT"/schedule-probe/* "$OUT"/schedule-probe-gc/* "$OUT"/p1-checks/* \
       "$OUT"/baseline-clean/* "$OUT"/extraction-clean/* "$OUT"/extraction-clean.tar.gz \
       "$OUT"/extraction-inputs.txt "$OUT"/baseline-recovery.* "$OUT"/extraction-comparison.* \
-      "$OUT"/python-tooling.* "$OUT"/private-fixtures.*; do
+      "$OUT"/python-tooling.* "$OUT"/private-fixtures.* "$OUT"/gt-checkpoint/*; do
       [ -f "$f" ] && printf '%s\n' "${f#"$OUT"/}"
     done
     return 0

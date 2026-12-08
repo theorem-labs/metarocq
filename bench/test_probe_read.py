@@ -1540,6 +1540,47 @@ def test_format5_capture_rows():
             assert _bytes(folder / f"{stem}.stdout", empty=True) == b""
             with pytest.raises(pr.Refused, match="not a probe run"):
                 format5_read(stem)
+        for setting, limit in (("small", 0.0000001), ("precise", 2.1234567890123457)):
+            for mode in ("verdict", "shadow", "plain"):
+                stem = f"precision-{setting}-{mode}-{side}"
+                assert _exit(folder / f"{stem}.exit") == 0
+                assert _file(folder / f"{stem}.stdout") == f"F7 {side} Checked\n"
+                read = format5_read(stem)
+                header = read["probe"]
+                assert header["capture"] is (mode != "plain")
+                assert header["oracle_cut_s"] == limit
+                assert header["shadow_threshold_s"] == (limit if mode == "verdict" else 0 if mode == "shadow" else 1)
+                assert header["shadow_cut_s"] == (None if mode == "plain" else limit)
+                call = read["declarations"][0]["conversions"][0]
+                if mode != "plain":
+                    oracle = call["attempts"][2] if mode == "verdict" else call["shadow"]
+                    assert oracle["limit_s"] == limit
+                    assert oracle["stage"] == ("oracle" if mode == "verdict" else "shadow-oracle")
+                    machine = call["attempts"][1]
+                    if mode == "verdict":
+                        assert machine["answer"] == "CbnFail" and machine["why"] == "CbnWSteps"
+                        assert machine["budget"] == machine["steps"] == 0
+                        assert call["shadow"] is None
+                    else:
+                        assert machine["answer"] == "CbnYes" and machine["budget"] == 2_000_000_000
+                        assert call["stage"] == "short-machine"
+                    if setting == "precise":
+                        assert oracle["conversion_units"] > 0
+                    # Synthetic malformed derivatives of real output: even a sub-microsecond
+                    # control mismatch is refused, rather than rounded into agreement.
+                    path = ("attempts", 2, "limit_s") if mode == "verdict" else ("shadow", "limit_s")
+                    with pytest.raises(pr.Refused, match="limit"):
+                        pr.read_native_capture(_format5_mutate(
+                            _file(folder / f"{stem}.stderr"), "convert", _put(*path, value=limit + 1e-8)))
+                else:
+                    with pytest.raises(pr.Refused, match="non-capture header"):
+                        pr.read_native_capture(_format5_mutate(
+                            _file(folder / f"{stem}.stderr"), "probe", _put("oracle_cut_s", value=0)))
+        stem = f"precision-zero-plain-{side}"
+        assert _exit(folder / f"{stem}.exit") != 0
+        assert _bytes(folder / f"{stem}.stdout", empty=True) == b""
+        with pytest.raises(pr.Refused, match="not a probe run"):
+            format5_read(stem)
         expected = [tuple(map(int, line.split())) for line in _file(folder / f"identity-{side}.stdout").splitlines()]
         identity = format5_read(f"identity-{side}")
         calls = identity["declarations"][0]["conversions"]

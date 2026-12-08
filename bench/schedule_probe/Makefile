@@ -16,6 +16,9 @@ CAPTURE_SOURCES = schedule_probe.ml Makefile ../../safechecker-plugin/probe_patc
   ../../safechecker-plugin/src/bet2428_probe.mli
 CAPTURE_ENV = env -u BET2428_ORACLE_CUT -u BET2428_CAPTURE_SHORT_STEPS \
   -u BET2428_CAPTURE_SHADOW_THRESHOLD -u BET2428_CAPTURE_SHADOW_CUT BET2428_CAPTURE=1
+PRODUCTION_ENV = env -u BET2428_PROBE_ALL -u BET2428_CAPTURE -u BET2428_ORACLE_CUT \
+  -u BET2428_CAPTURE_SHORT_STEPS -u BET2428_CAPTURE_SHADOW_THRESHOLD \
+  -u BET2428_CAPTURE_SHADOW_CUT BET2428_PROBE=1
 # The sha256 of every raw output of `capture` that exists, written to raw-sha256.txt: after the
 # tiny SafeCheck alone when it fails, and after the S rows otherwise.
 CAPTURE_RAW_SHA256 = sha256sum "$(CAPTURE_DIR)"/*.stdout "$(CAPTURE_DIR)"/*.stderr "$(CAPTURE_DIR)"/*.exit \
@@ -42,7 +45,7 @@ capture: schedule_probe.exe
 	@printf '%s\n' 'From MetaRocq.SafeCheckerPlugin Require Import Loader.' \
 	  'Definition bet2428_schedule_tiny := (fun x : nat => x) 0.' \
 	  'MetaRocq SafeCheck bet2428_schedule_tiny.' > "$(CAPTURE_DIR)/tiny.v"
-	@cmd="$(CAPTURE_ENV) env -u BET2428_PROBE_ALL rocq compile -native-compiler no tiny.v"; \
+	@cmd="$(PRODUCTION_ENV) rocq compile -native-compiler no tiny.v"; \
 	  printf '%s\n' "$$cmd" > "$(CAPTURE_DIR)/commands.txt"; \
 	  cd "$(CAPTURE_DIR)" && $$cmd > tiny.stdout 2> tiny.stderr; \
 	  rc=$$?; echo $$rc > "$(CAPTURE_DIR)/tiny.exit"; \
@@ -100,6 +103,27 @@ capture: schedule_probe.exe
 	  printf '%s\n' "$$cmd" >> "$(CAPTURE_DIR)/commands.txt"; \
 	  $$cmd > "$$stem.stdout" 2> "$$stem.stderr"; \
 	  rc=$$?; echo $$rc > "$$stem.exit"; test $$rc = 0 || failed=1; \
+	done; \
+	for setting in small precise; do for pb in Conv Cumul; do \
+	  case $$setting in small) value=0.0000001;; precise) value=2.1234567890123457;; esac; \
+	  for mode in verdict shadow plain; do \
+	    stem="$(CAPTURE_DIR)/precision-$$setting-$$mode-$$pb"; \
+	    case $$mode in \
+	      verdict) cmd="$(CAPTURE_ENV) BET2428_CAPTURE_SHORT_STEPS=0 BET2428_ORACLE_CUT=$$value BET2428_CAPTURE_SHADOW_THRESHOLD=$$value BET2428_CAPTURE_SHADOW_CUT=$$value ./schedule_probe.exe F7 $$pb";; \
+	      shadow) cmd="$(CAPTURE_ENV) BET2428_ORACLE_CUT=$$value BET2428_CAPTURE_SHADOW_THRESHOLD=0 BET2428_CAPTURE_SHADOW_CUT=$$value ./schedule_probe.exe F7 $$pb";; \
+	      plain) cmd="$(PRODUCTION_ENV) BET2428_PROBE_ALL=1 BET2428_ORACLE_CUT=$$value ./schedule_probe.exe F7 $$pb";; \
+	    esac; \
+	    printf '%s\n' "$$cmd" >> "$(CAPTURE_DIR)/commands.txt"; \
+	    $$cmd > "$$stem.stdout" 2> "$$stem.stderr"; \
+	    rc=$$?; echo $$rc > "$$stem.exit"; test $$rc = 0 || failed=1; \
+	  done; \
+	done; done; \
+	for pb in Conv Cumul; do \
+	  stem="$(CAPTURE_DIR)/precision-zero-plain-$$pb"; \
+	  cmd="$(PRODUCTION_ENV) BET2428_ORACLE_CUT=0 ./schedule_probe.exe F7 $$pb"; \
+	  printf '%s\n' "$$cmd" >> "$(CAPTURE_DIR)/commands.txt"; \
+	  $$cmd > "$$stem.stdout" 2> "$$stem.stderr"; \
+	  rc=$$?; echo $$rc > "$$stem.exit"; test $$rc != 0 && test ! -s "$$stem.stdout" || failed=1; \
 	done; \
 	for row in sampling-ok sampling-fail; do for pb in Conv Cumul; do \
 	  controls=""; if [ $$row = sampling-fail ]; then controls="BET2428_CAPTURE_SHORT_STEPS=0"; fi; \

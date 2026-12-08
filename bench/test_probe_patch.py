@@ -663,6 +663,43 @@ def test_format5_native_f7(side):
             assert not any(line.startswith("BET2428-PROBE ") for line in stderr.splitlines())
 
 
+@pytest.mark.parametrize("side", ("Conv", "Cumul"))
+def test_format5_native_limit_precision(side):
+    folder = _format5_capture()
+    for setting, limit in (("small", 0.0000001), ("precise", 2.1234567890123457)):
+        for mode in ("verdict", "shadow", "plain"):
+            stem = f"precision-{setting}-{mode}-{side}"
+            assert (folder / f"{stem}.exit").read_text() == "0\n"
+            assert (folder / f"{stem}.stdout").read_text() == f"F7 {side} Checked\n"
+            events = _native_events(folder, stem)
+            header = events[0]
+            assert header["capture"] is (mode != "plain")
+            assert header["oracle_cut_s"] == limit
+            assert header["shadow_threshold_s"] == (limit if mode == "verdict" else 0 if mode == "shadow" else 1)
+            assert header["shadow_cut_s"] == (None if mode == "plain" else limit)
+            call = next(e for e in events if e["ev"] == "convert")
+            if mode != "plain":
+                oracle = call["attempts"][2] if mode == "verdict" else call["shadow"]
+                assert oracle["limit_s"] == limit
+                assert oracle["stage"] == ("oracle" if mode == "verdict" else "shadow-oracle")
+                machine = call["attempts"][1]
+                if mode == "verdict":
+                    assert machine["answer"] == "CbnFail" and machine["why"] == "CbnWSteps"
+                    assert machine["budget"] == machine["steps"] == 0
+                    assert call["shadow"] is None
+                else:
+                    assert machine["answer"] == "CbnYes" and machine["budget"] == 2_000_000_000
+                    assert call["stage"] == "short-machine"
+                if setting == "precise":
+                    assert oracle["conversion_units"] > 0
+    stem = f"precision-zero-plain-{side}"
+    assert int((folder / f"{stem}.exit").read_text()) != 0
+    assert (folder / f"{stem}.stdout").read_text() == ""
+    stderr = (folder / f"{stem}.stderr").read_text()
+    assert "BET2428_ORACLE_CUT" in stderr
+    assert not any(line.startswith("BET2428-PROBE ") for line in stderr.splitlines())
+
+
 def test_format5_native_artifact_inventory():
     folder = _format5_capture()
     listed = set()
@@ -679,6 +716,10 @@ def test_format5_native_artifact_inventory():
                 required.update(f"{row}-{side}.off.{part}" for part in ("stdout", "stderr", "exit"))
         for setting in ("unset", "empty", "zero", "positive", "negative", "nan", "infinite", "malformed"):
             required.update(f"F7-{setting}-{side}.{part}" for part in ("stdout", "stderr", "exit"))
+        for setting in ("small", "precise"):
+            for mode in ("verdict", "shadow", "plain"):
+                required.update(f"precision-{setting}-{mode}-{side}.{part}" for part in ("stdout", "stderr", "exit"))
+        required.update(f"precision-zero-plain-{side}.{part}" for part in ("stdout", "stderr", "exit"))
         required.update(f"identity-{side}.{part}" for part in ("stdout", "stderr", "exit"))
         for row in ("sampling-ok", "sampling-fail"):
             required.update(f"{row}-{side}.{part}" for part in ("stdout", "stderr", "exit"))

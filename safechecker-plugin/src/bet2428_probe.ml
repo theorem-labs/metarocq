@@ -115,6 +115,9 @@ let list w items f =
 let f_str w k v = key w k; add_json_string w.b v
 let f_int w k v = key w k; Buffer.add_string w.b (string_of_int v)
 let f_secs w k v = key w k; Printf.bprintf w.b "%.6f" v
+(* Controls must round-trip, including positive sub-microsecond limits. Measured durations
+   keep their historical six-decimal representation. *)
+let f_limit w k v = key w k; Printf.bprintf w.b "%.17g" v
 let f_words w k v = key w k; Printf.bprintf w.b "%.0f" v
 let f_bool w k v = key w k; Buffer.add_string w.b (if v then "true" else "false")
 let f_null w k = key w k; Buffer.add_string w.b "null"
@@ -527,7 +530,7 @@ let save_fuel a =
   a.timer_checks <- !timer_checks; a.cut <- !oracle_cut_flag
 
 let oracle_fields w a ~active =
-  f_secs w "limit_s" a.limit;
+  f_limit w "limit_s" a.limit;
   f_int w "conversion_depth" (if active then !conversion_depth else a.conversion_depth);
   f_int w "reduction_depth" (if active then !reduction_depth else a.reduction_depth);
   f_int w "conversion_units" (if active then !conversion_units else a.conversion_units);
@@ -962,8 +965,8 @@ let () =
         (match short_steps with
          | None -> f_null w "short_steps"
          | Some n -> f_int w "short_steps" n);
-        f_secs w "oracle_cut_s" oracle_cut;
-        f_secs w "shadow_threshold_s" shadow_threshold;
-        (match shadow_cut with None -> f_null w "shadow_cut_s" | Some n -> f_secs w "shadow_cut_s" n);
+        f_limit w "oracle_cut_s" oracle_cut;
+        f_limit w "shadow_threshold_s" shadow_threshold;
+        (match shadow_cut with None -> f_null w "shadow_cut_s" | Some n -> f_limit w "shadow_cut_s" n);
         f_int w "timer_interval" 4096; f_int w "idx_base" 0;
         f_int w "key_meaningful" 1000; f_int w "key_total" 100000))

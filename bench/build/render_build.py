@@ -35,8 +35,9 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable, Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 HERE = Path(__file__).resolve().parent
 BENCH = HERE.parent
@@ -45,6 +46,7 @@ if __name__ == "__main__":  # run as a script: ledger.py and podreport.py are in
 
 import bet1402  # noqa: E402
 import extraction_compare  # noqa: E402
+import gt_checkpoint  # noqa: E402
 import h1  # noqa: E402
 import host_ops  # noqa: E402
 import k3_inventory  # noqa: E402
@@ -98,6 +100,7 @@ _COMMIT = re.compile(r"[0-9a-f]{40}")
 _SESSION = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 #: ``metarocq.tar.gz.sha256`` of a build: ``sha256sum metarocq.tar.gz`` run in its directory (build.sh, phase pack).
 _TARBALL_SHA_FILE = re.compile(r"([0-9a-f]{64})  metarocq\.tar\.gz\n")
+GT_CHECKPOINT_NAME = f"grading-tools-{bet1402.COMMIT}-checkpoint.tar"
 
 
 class Refused(Exception):
@@ -127,6 +130,41 @@ def historical_patch(repo: Path) -> tuple[str, bytes]:
         raise Refused(f"historical probe table: sha256 {actual}, expected {extraction_compare.PATCH_SHA256}")
     return host_ops.helper_object(actual, extraction_compare.PATCH_NAME), done.stdout
 
+
+def checkpoint_paths(source: Path | None = None) -> tuple[str, ...]:
+    """Loader import directories plus runtime resources owned by pinned wheel force-include metadata."""
+    source = bet1402.checkout() if source is None else source
+    projects = tuple(str(PurePosixPath(path).parent / "pyproject.toml")
+                     for path in bet1402.SOURCE_DIRS if path.endswith("/src"))
+    paths = list(bet1402.SOURCE_DIRS)
+    declarations = gt_checkpoint.read_files(source, bet1402.COMMIT, projects) if projects else {}
+    for project, data in declarations.items():
+        try:
+            table = tomllib.loads(data.decode("utf-8"))
+        except (UnicodeError, tomllib.TOMLDecodeError) as error:
+            raise Refused(f"checkpoint metadata {project}: {error}") from error
+        for key in ("tool", "hatch", "build", "targets", "wheel", "force-include"):
+            if not isinstance(table, dict):
+                raise Refused(f"checkpoint metadata {project}: wheel force-include is not a table")
+            table = table.get(key, {})
+        if not isinstance(table, dict):
+            raise Refused(f"checkpoint metadata {project}: wheel force-include is not a table")
+        for resource in table:
+            relative = PurePosixPath(resource)
+            if relative.is_absolute() or ".." in relative.parts:
+                raise Refused(f"checkpoint metadata {project}: resource {resource!r} leaves the package")
+            paths.append(str(PurePosixPath(project).parent / relative))
+    return tuple(dict.fromkeys(paths))
+
+
+def checkpoint_input() -> tuple[str, bytes]:
+    """The pinned commit's trees, import sources and declared runtime resources, without source configuration."""
+    try:
+        source = bet1402.checkout()
+        data = gt_checkpoint.create(source, bet1402.COMMIT, checkpoint_paths(source))
+    except OSError as error:
+        raise Refused(f"grading-tools checkpoint: {error}") from error
+    return host_ops.helper_object(hashlib.sha256(data).hexdigest(), GT_CHECKPOINT_NAME), data
 
 
 def _script(name: str) -> str:
@@ -295,12 +333,15 @@ def build_manifest(
     suspend: bool,
     added_tests: tuple[str, ...] = (),
     schedule_capture: bool = False,
+    gt_checkpoint_sha256: str | None = None,
 ) -> dict:
     """The build Job of ``commit`` (H1-F.yaml's shape), before its intent stamp."""
     if added_tests and not with_test_suite:
         raise Refused("added tests are built only by a build with the test-suite")
     if schedule_capture and planted is not None:
         raise Refused("schedule capture takes no planted mode")
+    if schedule_capture and (gt_checkpoint_sha256 is None or not re.fullmatch(r"[0-9a-f]{64}", gt_checkpoint_sha256)):
+        raise Refused("schedule capture requires the staged grading-tools checkpoint SHA-256")
     env = [
         *_build_env(commit, with_test_suite=with_test_suite, schedule_capture=schedule_capture,
                     source_sha256=source_sha256, added_tests=added_tests),
@@ -308,6 +349,12 @@ def build_manifest(
         *host_ops.helper_env("publication.py", "PUBLICATION"),
         *(host_ops.helper_env("k3_inventory.py", "K3_INVENTORY") if with_test_suite else []),
         *(host_ops.helper_env("extraction_compare.py", "EXTRACTION_COMPARE") if schedule_capture else []),
+        *(host_ops.helper_env("gt_checkpoint.py", "GT_CHECKPOINT_HELPER") if schedule_capture else []),
+        *([
+            _value("GT_CHECKPOINT", host_ops.gs(host_ops.helper_object(gt_checkpoint_sha256, GT_CHECKPOINT_NAME))),
+            _value("GT_CHECKPOINT_SHA256", gt_checkpoint_sha256),
+            _value("GT_CHECKPOINT_COMMIT", bet1402.COMMIT),
+        ] if schedule_capture else []),
     ]
     return _job(
         BUILD,
@@ -563,14 +610,20 @@ def main(
                 objects.append(host_ops.helper_input("publication.py"))
             if kind == BUILD and args.with_test_suite:
                 objects.append(host_ops.helper_input("k3_inventory.py"))
+            checkpoint_sha256 = None
             if kind == BUILD and args.schedule_capture:
                 objects.append(host_ops.helper_input("extraction_compare.py"))
                 objects.append(historical_patch(repo))
+                objects.append(host_ops.helper_input("gt_checkpoint.py"))
+                checkpoint = checkpoint_input()
+                objects.append(checkpoint)
+                checkpoint_sha256 = hashlib.sha256(checkpoint[1]).hexdigest()
             if kind == WORKBENCH:
                 objects.append(host_ops.helper_input("workbench_sync.py"))
             if kind == BUILD:
                 manifest = build_manifest(args.commit, added_tests=tuple(args.added_test),
-                                          schedule_capture=args.schedule_capture, **common)
+                                          schedule_capture=args.schedule_capture,
+                                          gt_checkpoint_sha256=checkpoint_sha256, **common)
                 destination = host_ops.build_output(args.commit, args.with_test_suite,
                                                     schedule_capture=args.schedule_capture)
                 line = f"outputs {host_ops.gs(destination)}/"
@@ -596,7 +649,7 @@ def main(
         if args.stage:
             host_ops.stage(bucket or ledger.GcloudBucket(), objects, say)
         host_ops.write_out(args.out, data)
-    except (Refused, host_ops.Refused, publication.Refused, private_fixtures.Refused,
+    except (Refused, host_ops.Refused, publication.Refused, private_fixtures.Refused, gt_checkpoint.Refused,
             ledger.Refused, bet1402.Refused, h1.Refused) as refusal:
         say(f"refused: {refusal}")
         return 1

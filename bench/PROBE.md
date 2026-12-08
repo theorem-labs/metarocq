@@ -36,9 +36,17 @@ observation off. All effective controls appear in the `probe` header.
 Explicit empty, negative (including a leading minus on zero), nonfinite, malformed or
 out-of-range values fail at startup. Explicit capture controls without `BET2428_CAPTURE=1`
 fail even when observation is off. Unset and explicitly empty are not equivalent. F7 covers
-unset, empty, zero, 2.5, -1, `nan`, `infinity` and `oops`. The native Makefile clears inherited
-controls before each command. Benchmarks must reject capture controls and capture-mode input;
-no capture observation is performance evidence.
+unset, empty, zero, 2.5, -1, `nan`, `infinity` and `oops`. Supplemental precision rows use
+`0.0000001` and `2.1234567890123457` as real positive limits, with and without capture.
+The native Makefile clears inherited controls before each command. Benchmarks must reject
+capture controls and capture-mode input; no capture observation is performance evidence.
+
+Configured `oracle_cut_s`, `shadow_threshold_s`, `shadow_cut_s` and oracle `limit_s` use
+17 significant digits, so finite binary64 controls round-trip without rounding a positive
+limit to zero. Measured durations retain their six decimal places; formats 2–4 are unchanged.
+Configured header/attempt limits must agree exactly. A default shadow's limit is the
+machine's underlying CPU duration, so comparison with its six-decimal `cpu_s` allows the
+reader's existing measured-number rounding tolerance.
 
 ## Framing, clocks and faults
 
@@ -101,7 +109,7 @@ Each completed attempt object has exactly these fields:
 | `seconds` | number | This attempt's nonnegative wall seconds |
 | `cpu_s`, `minor_words`, `major_words` | number, int, int, or null | This machine or oracle attempt's CPU seconds and `Gc.quick_stat` deltas; null for the syntactic attempt, which every conversion makes and which keeps one wall-clock read at each edge |
 | `steps` | int or null | Actual known machine steps; null otherwise |
-| `limit_s` | number or null | Oracle CPU limit; null for non-oracles |
+| `limit_s` | number or null | Oracle CPU limit in seconds, round-trip precision; null for non-oracles |
 | `conversion_depth`, `reduction_depth` | int or null | Maximum supplied fuel depth, root numbered one; null for non-oracles |
 | `conversion_units`, `reduction_units` | int or null | Fuel requests while the attempt is open, including a request that trips the timer; null for non-oracles |
 | `timer_checks` | int or null | Entry plus each multiple of 4096 combined requests; null for non-oracles |
@@ -236,9 +244,13 @@ BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture CAPTURE
 BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-gc GC_CAPTURE_DIR=/scratch/out/schedule-probe-gc
 ```
 
-`capture` first runs a tiny real `MetaRocq SafeCheck`, without PROBE_ALL. It then calls the
-actual packed extracted `convert` on the existing typed schedule inputs, at both Conv and
-Cumul. No scheduler or successful trace is copied into the harness.
+`capture` first runs a tiny real `MetaRocq SafeCheck` with `BET2428_PROBE=1`, but with
+`BET2428_PROBE_ALL`, `BET2428_CAPTURE`, `BET2428_ORACLE_CUT` and all three capture overrides
+unset. This tests the loaded plugin's production defaults: `capture:false`, production short
+budget, 1800-second verdict limit, one-second shadow threshold and no shadow-limit override.
+The existing tiny reader assertions enforce those defaults. The harness then calls the actual
+packed extracted `convert` on the existing typed schedule inputs, at both Conv and Cumul.
+No scheduler or successful trace is copied into the harness.
 
 | Row | Native case/control | Required observation |
 | --- | --- | --- |
@@ -262,6 +274,20 @@ six actual conversions in one declaration, with ALL disabled: unprinted syntacti
 repeated machine inputs and changed contexts/terms. Stdout records independently evaluated
 `idx key` pairs on all four actual inputs; printed conversion identities must match them.
 
+Supplemental `precision-<small|precise>-<verdict|shadow|plain>-<Conv|Cumul>` rows call the
+same real F7 input. `small` is `0.0000001`; `precise` is `2.1234567890123457`. Verdict rows
+force short budget zero to measure the configured verdict limit and retain all three header
+controls. Shadow rows force threshold zero to measure the configured shadow limit. Plain
+rows clear capture and its overrides and print all conversions; both positive limits must
+remain readable with `capture:false`. `precision-zero-plain-<problem>` must fail at startup.
+The format-5 reader node checks these real files and rejects synthetic malformed derivatives
+whose configured attempt limit differs from the header by even `1e-8`.
+F7 uses the F1 shared-context `rel0` versus `app id rel0` pair, not syntactically equal terms.
+With zero short budget the first weak-head tick fails with `CbnWSteps`, reaching the verdict
+oracle. With the production budget the machine accepts and threshold zero forces the shadow.
+Both precision modes assert the actual oracle stage and machine route; precise rows also
+require real consumed conversion fuel, rather than only checking configured header fields.
+
 `capture-gc` includes `gc-short`, `gc-oracle`, `gc-full` (short budget 1e6), and `gc-shadow`
 (production short budget, shadow threshold zero). They reuse S3/S4's typed product inputs and
 add only real idle waits and runtime GC collections. The GC-only error oracle never returns
@@ -281,6 +307,7 @@ Retain, unchanged, from the **same build and selected immutable attempt**:
   `<row>-<Conv|Cumul>.off.{stdout,stderr,exit}`; `F7-<setting>-<problem>.*` for all eight
   settings; `identity-<problem>.*`; `commands.txt`, `source-sha256.txt`, `raw-sha256.txt`.
   Also retain `sampling-{ok,fail}-<problem>.{stdout,stderr,exit}`: negative sampling captures.
+  Retain all `precision-*.{stdout,stderr,exit}` rows, including the uncaptured zero refusal.
 - `schedule-probe-gc/`: `<mode>-<problem>.{end,cap}.{stdout,stderr,exit}` for all four modes;
   `commands.txt`, `source-sha256.txt`, `raw-sha256.txt`.
 - Build provenance: exact commit/tree/image, resolved `complete.json`/attempt identity,
@@ -288,6 +315,28 @@ Retain, unchanged, from the **same build and selected immutable attempt**:
   hashes cover the harness, Makefile, patcher, production budget source, runtime pair,
   machine and type-checker modules, both fuel-site module/interface pairs and fuel module.
   Raw hashes cover all retained raw output, exit, command and source-hash files.
+- Historical replay dependency: the renderer validates `BET2428_GT_E68F` at
+  `e68f6769c57e3d58ca22c2075f5f78eb5aec2145`, then stages its authentic commit, all HEAD trees
+  and only committed import sources plus metadata-declared runtime resources, in a
+  SHA-256-addressed plain tar. The renderer's `checkpoint_paths(source)` retains the unchanged
+  `bet1402.SOURCE_DIRS`. For each `/src` package, it reads the pinned `pyproject.toml` and adds
+  the source keys of `[tool.hatch.build.targets.wheel.force-include]`, relative to that package.
+  No separate resource list or full-package traversal is used.
+  H1 verifies that checkpoint and `gt_checkpoint.py` before
+  restoring `/scratch/grading-tools`, exports that path as `BET2428_GT_E68F` and preflights
+  `bet1402.load("records")` before compilation. It neither clones from the network nor
+  receives source Git configuration, credentials or full history. Retain
+  `gt-checkpoint/inputs.txt`, `restore.{log,exit}` and `load.{log,exit}` with the same immutable
+  success attempt; ordinary failures retain all available receipts under `failed/<pod>/`.
+  Git's native pack/index operations restore an offline shallow sparse/promisor checkout:
+  only the selected import directories and declared resource files/directories materialize;
+  the generated promisor has no URL. Sparse patterns support both files and directories.
+  Tree and selected-blob checks reject missing required objects even when fsck permits
+  intentionally omitted blobs. The source config/auth/alternates are never copied.
+  Measure the declared resource blobs before construction, in addition to the import sources,
+  package metadata and HEAD commit/tree metadata. A sparse working-tree size does not bound
+  absent committed blobs. No full-package/full-history/whole-HEAD blob scan or fallback fetch
+  runs. Unknown or over-100-MiB generator inputs go to `builds-bet`.
 
 `commands.txt` records exactly the command values executed, including env clears/overrides.
 A failed tiny capture stops before the rows but retains its raw files, exits and hashes. A
@@ -344,6 +393,9 @@ Recovery reapplies the same historical table and requires the original bytes for
 It also requires the five original `.ml` pins owned by `extraction_compare.py::CANDIDATE_SHA256`.
 The output contains fourteen files, `inventory.json` and `recovery.json`.
 The report records original/recovered hashes, historical pins, candidate pins and the round-trip result.
+`test_recovery_round_trip` independently reapplies the pinned historical CLI to the recovered
+files and compares all fourteen selected files with the retained archive. It checks the five
+candidate pins and unchanged archive hash; it does not compare one recovery with another.
 An existing output directory is preserved, never overwritten.
 A refusal creates only a refusal report in a fresh output directory, with no accepted modules.
 
@@ -416,7 +468,6 @@ Use the local staged archive/table, the recovered baseline and the same build's 
 export BET2428_BASE_ARCHIVE="/scratch/in/$BASE_ARCHIVE_NAME"
 export BET2428_BASE_PATCH="/scratch/in/$BASE_PATCH_NAME"
 export BET2428_BASE_CLEAN=/scratch/out/baseline-clean
-export BET2428_CANDIDATE_EXTRACTED_SRC="$BET2428_BASE_CLEAN"
 export BET2428_FORMAT5_CAPTURE=/scratch/out/schedule-probe
 export BET2428_FORMAT5_GC_CAPTURE=/scratch/out/schedule-probe-gc
 uv run --with pytest --no-project pytest -p no:cacheprovider \
@@ -604,9 +655,9 @@ The two new nodes require `BET2428_FORMAT5_CAPTURE` and `BET2428_FORMAT5_GC_CAPT
 same real H1 build; missing artifacts fail with retrieval instructions, never skip. Historical
 fixtures need the final locked store through `BET2428_PRIVATE_FIXTURES`. Record-bound historical
 verdicts need `BET2428_GT_E68F`. The approved four-node H1 command above additionally needs
-`BET2428_BASE_ARCHIVE`, `BET2428_BASE_PATCH`, `BET2428_BASE_CLEAN` and
-`BET2428_CANDIDATE_EXTRACTED_SRC` as build.sh already supplies. It needs no
-`BET2428_EXTRACTED_SRC`, because it does not import `test_probe_patch.py`.
+`BET2428_BASE_ARCHIVE`, `BET2428_BASE_PATCH` and `BET2428_BASE_CLEAN` as build.sh already
+supplies. It needs neither `BET2428_CANDIDATE_EXTRACTED_SRC` nor `BET2428_EXTRACTED_SRC`,
+because it does not import `test_probe_patch.py`.
 
 Safe focused historical check for the parent (one process, no native execution):
 

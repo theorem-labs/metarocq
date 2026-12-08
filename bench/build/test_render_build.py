@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 import host_ops
+import gt_checkpoint
 import k3_inventory
 import ledger
 import render_build as rb
@@ -1052,6 +1053,152 @@ def test_schedule_capture_refuses_other_modes_before_archive_or_bucket(tmp_path,
     assert not path.exists()
 
 
+@pytest.fixture(scope="module")
+def checkpoint_input():
+    return rb.checkpoint_input()
+
+
+def test_checkpoint_restores_pinned_loader_without_source_configuration(tmp_path, checkpoint_input, monkeypatch):
+    name, data = checkpoint_input
+    sha = hashlib.sha256(data).hexdigest()
+    assert name == host_ops.helper_object(sha, rb.GT_CHECKPOINT_NAME)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+        assert set(archive.getnames()) == {"checkpoint.json", "objects.pack"}
+        metadata = json.load(archive.extractfile("checkpoint.json"))
+    assert metadata["commit"] == rb.bet1402.COMMIT
+    archive = tmp_path / "checkpoint.tar"
+    archive.write_bytes(data)
+    root = tmp_path / "restored"
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "not-a-repo"))
+    gt_checkpoint.restore(archive, sha, rb.bet1402.COMMIT, root)
+    config = (root / ".git/config").read_text()
+    assert "url =" not in config and "credential" not in config and "include" not in config
+    assert "promisor = true" in config and "sparsecheckout = true" in config.lower()
+    assert all((root / path).is_dir() for path in rb.bet1402.SOURCE_DIRS)
+    assert all((root / path).is_file() or (root / path).is_dir() for path in metadata["paths"])
+    for path in root.rglob("*"):
+        relative = path.relative_to(root)
+        if path.is_file() and relative.parts[0] != ".git":
+            assert any(relative.is_relative_to(selected) for selected in metadata["paths"]), relative
+    assert not (root / ".git/objects/info/alternates").exists()
+    environ = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    environ.update(PYTHONPATH=str(BENCH), BET2428_GT_E68F=str(root), PYTHONDONTWRITEBYTECODE="1")
+    done = subprocess.run([sys.executable, "-c", 'import bet1402; print(bet1402.load("records").__file__)'],
+                          env=environ, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.strip().startswith(str(root) + "/")
+
+
+def test_checkpoint_refuses_corrupt_input_before_creating_checkout(tmp_path, checkpoint_input):
+    _, data = checkpoint_input
+    archive = tmp_path / "checkpoint.tar"
+    archive.write_bytes(data + b"corrupt")
+    root = tmp_path / "restored"
+    with pytest.raises(gt_checkpoint.Refused, match="SHA-256"):
+        gt_checkpoint.restore(archive, hashlib.sha256(data).hexdigest(), rb.bet1402.COMMIT, root)
+    assert not root.exists()
+
+
+def test_checkpoint_refuses_missing_selected_blob(tmp_path, checkpoint_input):
+    _, data = checkpoint_input
+    sha = hashlib.sha256(data).hexdigest()
+    archive = tmp_path / "checkpoint.tar"
+    archive.write_bytes(data)
+    root = tmp_path / "complete"
+    gt_checkpoint.restore(archive, sha, rb.bet1402.COMMIT, root)
+    # A genuine Git-generated promisor pack with the same commit/trees but no blobs:
+    # fsck's promisor exception must not excuse a missing loader input.
+    trees = gt_checkpoint._git("-C", str(root), "rev-list", "--objects", "--no-walk", "--no-object-names",
+                               "--filter=blob:none", rb.bet1402.COMMIT)
+    pack = gt_checkpoint._git("-C", str(root), "pack-objects", "--stdout", "--window=0", data=trees)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as source:
+        metadata = source.extractfile("checkpoint.json").read()
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as target:
+        for name, contents in (("checkpoint.json", metadata), ("objects.pack", pack)):
+            info = tarfile.TarInfo(name)
+            info.size = len(contents)
+            target.addfile(info, io.BytesIO(contents))
+    incomplete = buffer.getvalue()
+    archive.write_bytes(incomplete)
+    with pytest.raises(gt_checkpoint.Refused, match="absent required object"):
+        gt_checkpoint.restore(archive, hashlib.sha256(incomplete).hexdigest(), rb.bet1402.COMMIT,
+                              tmp_path / "incomplete")
+
+
+@pytest.mark.parametrize("extra", [None, "config", "../escape", "objects/info/alternates"])
+def test_checkpoint_refuses_head_only_or_foreign_members(tmp_path, extra):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name in ["HEAD", "shallow"] + ([] if extra is None else [extra]):
+            contents = (rb.bet1402.COMMIT + "\n").encode()
+            member = tarfile.TarInfo(name)
+            member.size = len(contents)
+            archive.addfile(member, io.BytesIO(contents))
+    data = buffer.getvalue()
+    path = tmp_path / "checkpoint.tar"
+    path.write_bytes(data)
+    root = tmp_path / "restored"
+    with pytest.raises(gt_checkpoint.Refused):
+        gt_checkpoint.restore(path, hashlib.sha256(data).hexdigest(), rb.bet1402.COMMIT, root)
+    assert not root.exists()
+
+
+def test_schedule_capture_refuses_checkpoint_staging(tmp_path, checkpoint_input, monkeypatch, bucket):
+    name, _ = checkpoint_input
+    monkeypatch.setattr(rb, "checkpoint_input", lambda: checkpoint_input)
+    bucket.fail["create"][name] = "checkpoint staging refused"
+    code, lines, job, path = render(tmp_path, "--commit", F, "--schedule-capture", "--reports", "pre-drivers",
+                                    "--stage", bucket=bucket)
+    assert code == 1 and "checkpoint staging refused" in lines[-1]
+    assert job is None and not path.exists()
+
+
+def test_schedule_capture_refuses_missing_checkpoint_source_before_staging(tmp_path, monkeypatch, bucket):
+    def absent():
+        raise rb.bet1402.Refused("pinned grading-tools checkout is absent")
+    monkeypatch.setattr(rb, "checkpoint_input", absent)
+    code, lines, job, path = render(tmp_path, "--commit", F, "--schedule-capture", "--reports", "pre-drivers",
+                                    "--stage", bucket=bucket)
+    assert code == 1 and "pinned grading-tools checkout is absent" in lines[-1]
+    assert job is None and not path.exists() and bucket.calls == []
+
+
+@pytest.mark.parametrize("failure,expected", [("missing", 2), ("helper-download", 10), ("helper-hash", 11),
+                                             ("checkpoint-download", 10), ("restore", 38)])
+def test_checkpoint_preflight_fails_before_compilation_with_receipts(tmp_path, failure, expected):
+    text = script("build.sh")
+    restore = _block(text, "p1_checkpoint() (\n", "\nmain() {")
+    # Run the real main preflight only, never the remainder of the build or reports wrapper.
+    preflight = _block(text, '  if [ "${SCHEDULE_CAPTURE-}" = 1 ]; then\n    mkdir -p "$OUT/gt-checkpoint"',
+                       '    { command -v uv && uv --version; }')
+    out = tmp_path / "out"
+    out.mkdir()
+    program = (
+        "set -uo pipefail\n"
+        'python3() { if [ "$1" = /scratch/gcs.py ]; then '
+        '  if [ "$FAILURE" = helper-download ] && [ "$3" = helper ]; then return 7; fi; '
+        '  if [ "$FAILURE" = checkpoint-download ] && [ "$3" = checkpoint ]; then return 7; fi; '
+        '  return 0; fi; [ "$FAILURE" != restore ]; }\n'
+        'sha256sum() { cat > /dev/null; [ "$FAILURE" != helper-hash ]; }\n'
+        f"{restore}\nmain() {{\n{preflight}  fi\n"
+        'echo compiled > "$OUT/compiled"\n}\n'
+        f"OUT={shlex.quote(str(out))} FAILURE={shlex.quote(failure)} SCHEDULE_CAPTURE=1\n"
+        "GT_CHECKPOINT=checkpoint GT_CHECKPOINT_SHA256=sha GT_CHECKPOINT_COMMIT=commit "
+        "GT_CHECKPOINT_HELPER=helper GT_CHECKPOINT_HELPER_SHA256=helper-sha\n"
+        + ("unset GT_CHECKPOINT\n" if failure == "missing" else "")
+        + 'main; rc=$?; echo "$rc" > "$OUT/main.exit"\n'
+    )
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30,
+                          stdin=subprocess.DEVNULL, env={"PATH": os.environ["PATH"]})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (out / "main.exit").read_text() == f"{expected}\n"
+    assert (out / "gt-checkpoint/restore.exit").read_text() == f"{expected}\n"
+    assert (out / "gt-checkpoint/inputs.txt").is_file()
+    assert (out / "gt-checkpoint/restore.log").is_file()
+    assert not (out / "compiled").exists()
+
+
 
 
 @pytest.mark.parametrize("value", ["", "0", "2"])
@@ -1083,6 +1230,9 @@ def test_capture_is_published_in_the_attempt_or_retained_without_success(tmp_pat
         'echo 0 > "$OUT/p1-checks/eta_f1.vo.exit"; '
         'echo partial > "$OUT/p1-checks/python-checks.log"; echo 0 > "$OUT/p1-checks/python-checks.exit"; '
         'echo partial > "$OUT/python-tooling.log"; echo partial > "$OUT/private-fixtures.lock"; '
+        'mkdir -p "$OUT/gt-checkpoint"; echo pins > "$OUT/gt-checkpoint/inputs.txt"; '
+        'echo restored > "$OUT/gt-checkpoint/restore.log"; echo 0 > "$OUT/gt-checkpoint/restore.exit"; '
+        'echo records > "$OUT/gt-checkpoint/load.log"; echo 0 > "$OUT/gt-checkpoint/load.exit"; '
         'echo partial > "$OUT/extraction-clean/pCUICFuelEta.ml"; '
         'echo partial > "$OUT/extraction-clean/inventory.json"; '
         'echo partial > "$OUT/baseline-clean/recovery.json"; '
@@ -1108,6 +1258,7 @@ def test_capture_is_published_in_the_attempt_or_retained_without_success(tmp_pat
             "p1-checks/python-checks.log", "p1-checks/python-checks.exit", "python-tooling.log", "private-fixtures.lock",
             "extraction-clean.tar.gz", "extraction-clean/inventory.json", "baseline-clean/recovery.json",
             "baseline-clean/inventory.json", "extraction-comparison.json", "extracted-src.tar.gz", "build.json"]
+        expected += ["gt-checkpoint/" + name for name in ("inputs.txt", "restore.log", "restore.exit", "load.log", "load.exit")]
         assert all(published[name] == f"{out}/{name}" for name in expected)
         assert publications[0][-1] == f"build.json={out}/build.json"
     else:
@@ -1120,6 +1271,7 @@ def test_capture_is_published_in_the_attempt_or_retained_without_success(tmp_pat
             "schedule-probe-gc/gc-shadow-Conv.cap.stderr", "p1-checks/eta_f1.vo.exit",
             "p1-checks/python-checks.log", "p1-checks/python-checks.exit", "python-tooling.log", "private-fixtures.lock",
             "extraction-clean.tar.gz", "extraction-clean/inventory.json", "baseline-clean/recovery.json",
-            "baseline-clean/inventory.json", "extraction-comparison.json", "extracted-src.tar.gz"]} <= retained
+            "baseline-clean/inventory.json", "extraction-comparison.json", "extracted-src.tar.gz",
+            *("gt-checkpoint/" + name for name in ("inputs.txt", "restore.log", "restore.exit", "load.log", "load.exit"))]} <= retained
     else:
         assert puts == []

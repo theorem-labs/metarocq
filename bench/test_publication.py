@@ -335,7 +335,8 @@ def minimal_checkout(tmp_path, renderer):
     (target / "build").mkdir(parents=True)
     for name in ("bet1402.py", "h1.py", "ledger.py", "podreport.py", "host_ops.py", "publication.py",
                  "check_run.py", "private_fixtures.py", "private_fixtures.lock", "workbench.py", "workbench_sync.py",
-                 "node_types.py", "k3_inventory.py", "extraction_compare.py", "diagnostic_fuel.v", "diagnostic_stack.v", renderer):
+                 "node_types.py", "k3_inventory.py", "extraction_compare.py", "gt_checkpoint.py", "diagnostic_fuel.v",
+                 "diagnostic_stack.v", renderer):
         shutil.copyfile(source / name, target / name)
     for name in ("build.sh", "guard.sh", "workbench.sh", "reports.sh", "test_build_end.sh"):
         shutil.copyfile(source / "build" / name, target / "build" / name)

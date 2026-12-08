@@ -215,6 +215,112 @@ It sets `SCHEDULE_CAPTURE=1` and selects `<commit>[-test-suite]-schedule-capture
 Ordinary builds and historical outputs retain their existing layout and required artifact set.
 Do not add `--with-test-suite` to obtain P1's eight targets. That option still requests the full k3 build.
 
+Only this mode provisions the historical replay loader's Git checkout. On the host,
+`bet1402.checkout()` verifies the source at `e68f6769c57e3d58ca22c2075f5f78eb5aec2145`.
+`bet1402.SOURCE_DIRS` remains the import-path owner. The renderer's `checkpoint_paths(source)`
+retains those paths and reads each `/src` package's `pyproject.toml` at the pinned commit.
+It adds source keys from `[tool.hatch.build.targets.wheel.force-include]`, relative to that
+package's metadata file. Wheel metadata owns the extra runtime resources; there is no
+package-name special case or separately maintained resource list, and complete package
+roots are not traversed.
+`gt_checkpoint.read_files(source, commit, paths)` reads only those committed metadata blobs,
+offline through the same isolated Git object reader used for construction.
+`gt_checkpoint.create(source, commit, paths)` selects the authentic commit, all HEAD tree
+metadata, the unchanged import directories and the explicitly declared resource files or
+directories. `rev-list --no-walk --filter=blob:none` selects trees without history or
+unrelated blob traversal. Selected subtrees and individual blobs must be present locally;
+missing objects refuse instead of fetching.
+Object reads use a fresh bare reader with a process-local alternate pointing at the source
+object database, not the source repository's remote/promisor configuration. The alternate
+is never archived. No network clone, whole-HEAD blob-size scan or full-history scan runs.
+Git's `pack-objects` writes a self-contained non-delta, compression-level-zero pack. A plain
+tar holds only `objects.pack` and `checkpoint.json` (format, pinned commit and selected paths).
+No source configuration, hooks, reflogs, alternates, remote URL or credentials enter it.
+`host_ops.stage` writes it create-only under
+`in/bet/bet2428/bench/<sha256>/grading-tools-e68f6769c57e3d58ca22c2075f5f78eb5aec2145-checkpoint.tar`.
+The helper uses the existing staging protocol too. `checkpoint_input()` returns the
+checkpoint's `(object_name, bytes)`; `build_manifest` requires its `gt_checkpoint_sha256`
+only for schedule capture.
+
+`GT_CHECKPOINT`, `GT_CHECKPOINT_SHA256`, `GT_CHECKPOINT_COMMIT`, `GT_CHECKPOINT_HELPER` and
+`GT_CHECKPOINT_HELPER_SHA256` bind the Job's inputs. Before any compilation, H1 verifies the
+helper's digest, downloads the checkpoint, and calls
+`gt_checkpoint.restore(archive, sha256, commit, out, *, say=print)`. It verifies the archive
+digest before parsing, accepts exactly those two regular members and initializes a fresh
+repository. Git generates the pack index and promisor marker; optional indexes are neither
+copied nor whitelisted. Fresh config enables a non-cone sparse checkout of precisely the
+selected paths and a promisor with no URL. HEAD points at the authentic commit, with a
+one-commit shallow boundary. Before materializing the sparse tree, restore checks every tree
+and selected blob, then runs Git's integrity checks. Missing selected blobs fail even though
+out-of-scope blobs are intentionally promised. The restored checkout has no network source.
+H1 exports `BET2428_GT_E68F=/scratch/grading-tools` and preflights `bet1402.load("records")`
+before compiler setup. Missing or refused staging cannot produce a manifest; absent,
+corrupt or refused Job inputs fail before expensive compilation. Historical replay is not
+weakened or skipped.
+
+Before construction, discover the selected paths with `checkpoint_paths()` and measure the
+additional resource blobs at the pinned commit. Source-directory working-tree sizes do not
+bound missing committed blobs; neither full package-root disk usage nor a sparse checkout's
+total size is a valid substitute. Do not construct a full-package or full-HEAD blob inventory,
+repeat the timed-out `ls-tree -r -l` query, or fetch absent inputs.
+The input is the import sources, declared resources, small package metadata files and HEAD
+commit/tree metadata. Unknown or over-100-MiB generator inputs require a `builds-bet` Job,
+not this issue pod. Pod-eligible helpers run under `prlimit --as=2147483648`. The checkpoint
+tar and its Git pack do not compress or delta-encode their contents.
+
+This lists the metadata-derived paths without constructing a checkpoint:
+
+```sh
+PYTHONPATH=bench:bench/build \
+prlimit --as=2147483648 python3 -c 'import render_build; print(*render_build.checkpoint_paths(), sep="\n")'
+```
+
+Once the selected input is known to fit that rule, set `BET2428_GT_E68F` to the existing pinned
+host checkout and keep `TMPDIR` under scratch. This named test constructs and restores the
+real checkpoint and imports `records` in a fresh Python process. It runs no Rocq, OCaml or
+process-control code:
+
+```sh
+uv run --with pytest --no-project pytest -p no:cacheprovider \
+  bench/build/test_render_build.py::test_checkpoint_restores_pinned_loader_without_source_configuration
+```
+
+This standalone creation command uses the renderer's path derivation and never maintains a
+second list. Set `CHECKPOINT` to a new output path:
+
+```sh
+PYTHONPATH=bench:bench/build CHECKPOINT="$CHECKPOINT" \
+prlimit --as=2147483648 python3 - <<'PY'
+import hashlib
+import os
+from pathlib import Path
+import render_build
+
+_, data = render_build.checkpoint_input()
+with Path(os.environ["CHECKPOINT"]).open("xb") as output:
+    output.write(data)
+print(hashlib.sha256(data).hexdigest())
+PY
+prlimit --as=2147483648 python3 bench/gt_checkpoint.py restore \
+  --archive "$CHECKPOINT" --sha256 "$SHA256" \
+  --commit e68f6769c57e3d58ca22c2075f5f78eb5aec2145 --out "$RESTORED"
+```
+
+Both destinations must be new paths. Use the printed checkpoint SHA-256 for restoration.
+In a fresh process, `BET2428_GT_E68F="$RESTORED" PYTHONPATH=bench python3 -c
+'import bet1402; print(bet1402.load("records").__file__)'` must import from the restored tree.
+Then prove historical replay uses that same tree, not the host checkout:
+
+```sh
+BET2428_GT_E68F="$RESTORED" BET2428_PRIVATE_FIXTURES="$HISTORICAL_STORE" \
+prlimit --as=2147483648 uv run --with pytest --no-project pytest -p no:cacheprovider \
+  bench/test_probe_read.py::test_historical_exact_reads
+```
+
+Neither smoke check executes Rocq, OCaml or process-control code. The corruption,
+missing-selected-blob, config-isolation and stage-refusal renderer tests cover failures;
+successful staging has no forwarding/copy assertions.
+
 Before compilation, the Job checks `uv` availability and version. It downloads the fixture store pinned by
 the renderer checkout's final `private_fixtures.lock`. The source checkout must contain that exact lock file.
 The existing `private_fixtures.py fetch --tarball` validates and extracts the local download without `gcloud`.
@@ -224,6 +330,9 @@ P1's build performs these steps:
 
 1. Download and verify the pinned historical archive and patch table. Recover fourteen clean files with
    `extraction_compare.py recover`, using only that historical table. Require exact reverse/reapply equality.
+   Its named regression test independently reapplies the historical CLI and compares all
+   fourteen selected files with the retained archive, retaining the five candidate pins and
+   exact input hashes. It needs no candidate-extraction environment variable or self-comparison.
 2. Export `BET2428_CLEAN_SNAPSHOT=/scratch/out/extraction-clean` before configuration and compilation.
    `clean_extraction.sh` passes it to `probe_patch.py --snapshot-clean`, after renaming and duplicate removal.
 3. Compile `utils common template-rocq pcuic safechecker template-pcuic safechecker-plugin quotation`.
@@ -245,8 +354,13 @@ BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-gc GC_C
    Missing tooling, nodes or fixtures fail the build. The log and exit are `p1-checks/python-checks.{log,exit}`.
 
 
-The harness calls the actual extracted checker. S1–S7 retain their original 1e6 capture budget.
-F1–F7 and the four GC-only modes are specified in `PROBE.md`, “Native captures and exact retained artifacts”.
+The harness first tests the loaded plugin's production defaults: tiny runs with observation
+on, ALL and every capture/oracle override unset, and must report `capture:false`.
+It then calls the actual extracted checker. S1–S7 retain their original 1e6 capture budget.
+F1–F7, supplemental positive-limit precision rows and the four GC-only modes are specified in
+`PROBE.md`, “Native captures and exact retained artifacts”. Configured limits round-trip at
+17 significant digits; measured durations keep six decimals. Precision rows cover verdict,
+shadow and uncaptured positive limits without replacing the original cases.
 GC-only idle waits and runtime collections are not benchmark measurements.
 Missing captures fail tests. No successful traces are manufactured.
 
@@ -298,6 +412,9 @@ One immutable success attempt contains the existing installation and post-patch 
 - `p1-checks/commands.tsv`, `required-<target>.{log,exit}`, `test-suite-makefile.{log,exit}`,
   `eta_fuel.vo.{log,exit}`, `eta_f1.vo.{log,exit}` and `python-checks.{log,exit}`.
 - All `schedule-probe/` and `schedule-probe-gc/` files, including each target's `capture.{log,exit}`.
+- `gt-checkpoint/inputs.txt`, `restore.{log,exit}` and `load.{log,exit}`: the pinned dependency
+  commit, checkpoint/helper input URIs and digests, actual restore/integrity/checkout output
+  and the pre-compilation `bet1402.load("records")` result.
 
 All artifacts upload before that attempt's `build.json` and final `complete.json`.
 Resolve one complete attempt and retrieve its extraction, recovery, comparison and capture artifacts together.
@@ -307,6 +424,7 @@ Do not fill missing evidence from another attempt or claim equality before retri
 | --- | --- |
 | Helper absent or corrupt | 2, before compilation. No clean or capture evidence exists yet |
 | `uv` absent or unusable | 38, deterministic before compilation. Early tooling output/exit and available build logs |
+| Replay checkpoint missing, download/hash/restore/load refused | 2 / 10 / 11 / 38 as applicable, before compilation. Available `gt-checkpoint/` input pins, restore output/exit and loader output/exit; checkpoint digest refusal is 38 |
 | Private store download, hash or extraction fails | 10 / 11 / 38 respectively. Available input pins, exact lock, fetch output/exit and recovery evidence |
 | Historical download fails | 10, retryable. Available build logs and resolved input pins |
 | An input digest is wrong | 11, deterministic. Available logs and resolved pins, no accepted recovery |
@@ -321,7 +439,8 @@ Do not fill missing evidence from another attempt or claim equality before retri
 | A failure-retention upload fails | 4, retryable. Other available files are still attempted. No success reference is created by retention |
 | Abrupt pod loss, TERM or beat-loop death | No artifact-finalizer guarantee. Existing report behavior is unchanged |
 
-Ordinary failures and publication failures use the same retention path, including both capture directories.
+Ordinary failures and publication failures use the same retention path, including both capture directories
+and all available `gt-checkpoint/` receipts.
 Missing artifacts are not synthesized. Failure reports never establish clean equality.
 The generic publisher's `REQUIRED` set is unchanged, so historical completed builds remain readable.
 

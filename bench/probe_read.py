@@ -1087,7 +1087,10 @@ def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
             elif event["idx"] is not None:
                 if event["idx"] in completed_indices or event["idx"] <= last_index:
                     raise Refused(f"probe line {number}: gc reopens completed idx {event['idx']}")
-            for a in event["attempts"]:
+            attempts = event["attempts"]
+            if ev == "gc" and event["active_attempt"] is not None:
+                attempts = attempts + [event["active_attempt"]]
+            for a in attempts:
                 if a["stage"] == "short-machine" and header["short_steps"] is not None:
                     if a["budget"] != header["short_steps"]:
                         raise Refused(f"probe line {number}: budget differs from capture override")
@@ -1096,12 +1099,14 @@ def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
             shadow = event["shadow"]
             if shadow is not None:
                 machine = event["attempts"][1]
-                limit = header["shadow_cut_s"] if header["shadow_cut_s"] is not None else machine["cpu_s"]
-                if shadow["limit_s"] != limit or machine["cpu_s"] + 1e-6 < header["shadow_threshold_s"]:
+                configured = header["shadow_cut_s"]
+                matches = (shadow["limit_s"] == configured if configured is not None
+                           else _sums_to(shadow["limit_s"], [machine["cpu_s"]]))
+                if not matches or machine["cpu_s"] + 1e-6 < header["shadow_threshold_s"]:
                     raise Refused(f"probe line {number}: shadow limit or threshold differs from paired machine/header")
             elif ev == "convert" and len(event["attempts"]) == 2:
                 a = event["attempts"][1]
-                # The threshold and CPU are independently rounded to six decimals.
+                # Only the measured CPU is rounded to six decimals; the control round-trips.
                 if a["answer"] == "CbnYes" and a["cpu_s"] - header["shadow_threshold_s"] > 1e-6:
                     raise Refused(f"probe line {number}: missing shadow for eligible paired machine")
             if event["idx"] is not None:

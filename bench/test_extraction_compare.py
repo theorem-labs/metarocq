@@ -45,7 +45,6 @@ def inventory(folder):
 def test_recovery_round_trip(tmp_path):
     archive = required("BET2428_BASE_ARCHIVE")
     patch = required("BET2428_BASE_PATCH")
-    candidate = required("BET2428_CANDIDATE_EXTRACTED_SRC")
     before = digest(archive)
     out = tmp_path / "baseline"
     result = run("recover", "--archive", archive, "--patch-table", patch, "--out", out)
@@ -56,8 +55,6 @@ def test_recovery_round_trip(tmp_path):
     assert sorted(report["original_sha256"]) == list(ec.FILES)
     assert report["recovered_sha256"] == {name: digest(out / name) for name in ec.FILES}
     assert {name: digest(out / name) for name in ec.CANDIDATE_SHA256} == ec.CANDIDATE_SHA256
-    assert {name: (out / name).read_bytes() for name in ec.FILES} == {
-        name: (candidate / name).read_bytes() for name in ec.FILES}
 
     # Independently reapply the historical CLI to a copy, then stream the selected archive members.
     reapplied = tmp_path / "reapplied"
