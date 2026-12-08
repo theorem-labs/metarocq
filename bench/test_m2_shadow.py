@@ -143,6 +143,32 @@ def test_decision_rows(row, tmp_path, capsys):
                 changed[0]["identity"] = None
             with pytest.raises(m2.Refused, match=cause):
                 m2.decide(changed)
+        # Synthetic semantic defects use the same reader-owned boundary as wire calls.
+        opened = format5_read("gc-shadow-Conv.cap", gc=True)["declarations"][0]["last_gc"]
+        for key, seed, validate in (("calls", runs[0]["calls"][0], pr.validate_conversion),
+                                    ("open_calls", opened, pr.validate_open_call)):
+            malformed = [None, [], {}, {**seed, "decl": []}, {**seed, "pos": 1 << 62},
+                         {**seed, "attempts": [None]}, {**seed, "shadow": []},
+                         {**seed, "observer_fault": "false"}]
+            malformed += [{**seed, "outside_epoch": value} for value in (None, True, -1, 0.5, [], {})]
+            for call in malformed:
+                with pytest.raises(pr.Refused) as refusal:
+                    validate(call)
+                changed = copy.deepcopy(runs)
+                changed[0].update(calls=[], open_calls=[])
+                changed[0][key] = [call]
+                with pytest.raises(m2.Refused) as selected:
+                    m2.decide(changed)
+                context = "conversion" if key == "calls" else "open conversion"
+                assert str(selected.value) == f"{OBJECTS[0]}: {context}: {refusal.value}"
+            for epoch in (0, 1 << 80):
+                validate({**seed, "outside_epoch": epoch})
+        for field, value in (("conv_s", -1), ("conv_stage", []), ("active_attempt", []),
+                             ("conv_lhs_head", {"kind": "tInd", "name": "synthetic", "index": 1 << 62})):
+            changed = copy.deepcopy(runs)
+            changed[0].update(calls=[], open_calls=[{**opened, field: value}])
+            with pytest.raises(m2.Refused, match="open conversion"):
+                m2.decide(changed)
     elif row == "A7":
         for cpu, outcome, reason in ((2499, "not measured", "insufficient coverage"),
                                      (2500, "candidate", "eligible"), (2501, "candidate", "eligible")):

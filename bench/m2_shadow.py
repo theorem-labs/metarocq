@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import itertools
 import json
+import math
 import re
 import sys
 from collections import Counter, defaultdict
@@ -62,11 +63,8 @@ def _require(condition, cause):
         raise Refused(cause)
 
 
-def _number(value, what):
-    try:
-        pr._secs(value)
-    except pr._Bad as error:
-        raise Refused(f"{what}: {error}") from None
+def _number(value):
+    """Keep a reader-validated decimal measurement exact for selection arithmetic."""
     return Fraction(str(value))
 
 
@@ -76,9 +74,11 @@ def _sum(values):
 
 def _float(value, what):
     try:
-        return pr._finite(float(value), what)
-    except (OverflowError, pr.Refused):
+        result = float(value)
+    except OverflowError:
         raise Refused(f"{what}: outside the finite numeric range") from None
+    _require(math.isfinite(result), f"{what}: outside the finite numeric range")
+    return result
 
 
 def _call_identity(call):
@@ -106,36 +106,17 @@ def _validated_run(run):
         _require(not run["calls"] and not run["open_calls"], f"{name}: incomplete run cannot supply scored calls")
     seen = set()
     for call in run["calls"]:
-        _require(isinstance(call, Mapping), f"{name}: conversion is not an object")
-        _require(not call.get("observer_fault", False), f"{name}: observer_fault")
-        attempts = call.get("attempts")
-        _require(isinstance(attempts, list), f"{name}: attempts is not a list")
-        _require(all(isinstance(a, Mapping) for a in attempts), f"{name}: attempt is not an object")
-        if call.get("shadow") is not None:
-            _require(len(attempts) >= 2 and attempts[1].get("stage") == "short-machine",
-                     f"{name}: missing paired machine")
         try:
-            pr._str(call["decl"], null=True)
-            pr._int(call["pos"], null=True)
-            if "observer_fault" in call:
-                pr._bool(call["observer_fault"], "observer_fault")
-            for key in ("s", "syntactic_s", "machine_s", "oracle_s"):
-                pr._secs(call[key], null=key in ("machine_s", "oracle_s"))
-            pr._bool(call["fuel"], "fuel")
-            pr._conversion5(call)
-        except (pr._Bad, KeyError, TypeError, IndexError) as error:
+            pr.validate_conversion(call)
+        except pr.Refused as error:
             raise Refused(f"{name}: conversion: {error}") from None
         identity = (call["decl"], call["pos"], call.get("outside_epoch"), call["idx"])
         _require(identity not in seen, f"{name}: repeated idx {identity}")
         seen.add(identity)
     for call in run["open_calls"]:
-        _require(isinstance(call, Mapping), f"{name}: open conversion is not an object")
-        _require(not call.get("observer_fault", False), f"{name}: observer_fault")
         try:
-            pr._str(call["decl"], null=True)
-            pr._int(call["pos"], null=True)
-            pr._gc_conversion5(call)
-        except (pr._Bad, KeyError, TypeError, IndexError, ValueError) as error:
+            pr.validate_open_call(call)
+        except pr.Refused as error:
             raise Refused(f"{name}: open conversion: {error}") from None
         identity = (call["decl"], call["pos"], call.get("outside_epoch"), call["idx"])
         _require(identity not in seen, f"{name}: repeated idx {identity}")
@@ -163,10 +144,10 @@ def _summarize(run, reserved_rerun_used):
                 allocations[a["stage"]][word] += a[word]
             allocations[a["stage"]]["attempts"] += 1
             if a["stage"] == "shadow-oracle":
-                shadow_cpu += _number(a["cpu_s"], "shadow CPU")
-                shadow_wall += _number(a["seconds"], "shadow wall")
+                shadow_cpu += _number(a["cpu_s"])
+                shadow_wall += _number(a["seconds"])
             else:
-                normal_cpu += _number(a["cpu_s"], "normal CPU")
+                normal_cpu += _number(a["cpu_s"])
             if a["stage"] in pr.MACHINE_STAGES:
                 reasons[(a["stage"], a["answer"], a["why"])] += 1
         if shadow is not None and not opened:
@@ -192,7 +173,7 @@ def _summarize(run, reserved_rerun_used):
                         "declarations": [{"decl": d, "pos": p, "outside_epoch": e, "observations": n}
                                          for (d, p, e), n in sorted(declarations.items(), key=lambda item: str(item[0]))]})
     # Pairs are eligible only after both actual attempts closed, never from a GC live sample.
-    cpu = _sum(_number(m["cpu_s"], "paired machine CPU") for m, _ in pairs)
+    cpu = _sum(_number(m["cpu_s"]) for m, _ in pairs)
     measured = run["status"] in ("finished", "time cap", "memory kill")
     report = {"object": run["object"], "identity": run["identity"], "status": run["status"],
               "censored": run["status"] in ("time cap", "memory kill"),
@@ -217,7 +198,7 @@ def _summarize(run, reserved_rerun_used):
 
 
 def _depths(pairs, dimension):
-    weighted = sorted((a[f"{dimension}_depth"], _number(m["cpu_s"], "machine CPU"))
+    weighted = sorted((a[f"{dimension}_depth"], _number(m["cpu_s"]))
                       for m, a in pairs if a["answer"] == "accepted")
     total = _sum(weight for _, weight in weighted)
     if total == 0:
@@ -259,7 +240,7 @@ def decide(runs, *, reserved_rerun_used=False):
             reductions.update(_depths(pairs, "reduction"))
     all_m1 = [entry for report in sources for entry in report["M1"]]
     scoring_pairs = {
-        name: [(_number(m["cpu_s"], "machine CPU"), m["steps"], _number(o["cpu_s"], "shadow CPU"),
+        name: [(_number(m["cpu_s"]), m["steps"], _number(o["cpu_s"]),
                 o["answer"] == "accepted", o["conversion_depth"], o["reduction_depth"]) for m, o in pairs]
         for name, (_, pairs, _) in by_object.items() if name in NOMINATORS
     }

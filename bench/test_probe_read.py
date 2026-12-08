@@ -1646,6 +1646,35 @@ def test_format5_capture_rows():
         ("convert", _put("observer_fault", value=True), "observer_fault"),
         ("convert", _put("seq", value=50), "lost"),
     ]
+    # Every schema owner keeps its numeric policy after removal of the recursive walk.
+    beyond_int = 1 << 62
+    malformed += [
+        (event, _put(*path, value=beyond_int), "integer range")
+        for event, path in [
+            ("probe", ("pid",)), ("probe", ("seq",)), ("probe", ("short_steps",)),
+            ("decl-start", ("pos",)), ("decl-end", ("pos",)),
+            *(("decl-end", (word,)) for word in ("minor_collections", "major_collections",
+                                                "heap_words", "top_heap_words")),
+            *(("decl-end", ("conv", count)) for count in ("n", "refused", "refused_fuel")),
+            ("decl-end", ("conv", "decided", "syntactic", "n")),
+            *(("decl-end", ("conv", "machine", count)) for count in (
+                "runs", "steps_sum", "steps_max", "steps_unknown")),
+            ("decl-end", ("conv", "machine", "answers", "CbnYes")),
+            ("decl-end", ("conv", "machine", "why", "CbnWSteps")),
+            ("convert", ("pos",)), ("convert", ("key",)),
+            ("convert", ("attempts", 1, "budget")), ("convert", ("attempts", 1, "steps")),
+            *(("convert", ("shadow", count)) for count in (
+                "conversion_depth", "reduction_depth", "conversion_units", "reduction_units", "timer_checks")),
+        ]
+    ]
+    malformed += [
+        ("decl-end", _put("stuck", value=[{"name": "synthetic", "by": "machine", "n": beyond_int}]),
+         "integer range"),
+        ("convert", _put("lhs_head", value={"kind": "tInd", "name": "synthetic", "index": beyond_int}),
+         "integer range"),
+        ("convert", _put("lhs_head", value={"kind": "tConstruct", "name": "synthetic",
+                                          "index": 0, "ctor": beyond_int}), "integer range"),
+    ]
     for event, change, reason in malformed:
         with pytest.raises(pr.Refused, match=reason):
             pr.read_native_capture(_format5_mutate(real, event, change))
@@ -1664,3 +1693,45 @@ def test_format5_capture_rows():
     lines.insert(number, pr.PREFIX + json.dumps(duplicate))
     with pytest.raises(pr.Refused, match="idx"):
         pr.read_native_capture("\n".join(lines))
+    gc_real = _file(gc_folder / "gc-shadow-Conv.cap.stderr")
+    for field in ("pos", "decl_steps", "conv_steps", "minor_collections", "major_collections",
+                  "heap_words", "top_heap_words", "vm_rss_kb", "vm_hwm_kb", "vm_stk_kb"):
+        with pytest.raises(pr.Refused, match="integer range"):
+            pr.read_native_capture(_format5_mutate(gc_real, "gc", _put(field, value=beyond_int)))
+    for text, event in ((real, "decl-end"), (gc_real, "gc")):
+        for word in ("minor_words", "major_words"):
+            # Printed Gc floating word totals are not bounded OCaml integer counters.
+            pr.read_native_capture(_format5_mutate(text, event, _put(word, value=beyond_int)))
+            with pytest.raises(pr.Refused, match="finite"):
+                pr.read_native_capture(_format5_mutate(text, event, _put(word, value=10 ** 400)))
+    for word in ("minor_words", "major_words"):
+        pr.read_native_capture(_format5_mutate(real, "convert", _put("attempts", 1, word, value=beyond_int)))
+
+    # Synthetic framing-only replays of one actual call exercise scope lifetimes.
+    # They are not native captures or evidence of new checker executions.
+    events = [json.loads(line[len(pr.PREFIX):]) for line in real.splitlines() if line.startswith(pr.PREFIX)]
+    header = next(e for e in events if e["ev"] == "probe")
+    started = next(e for e in events if e["ev"] == "phase" and e["edge"] == "start")
+    ended = next(e for e in events if e["ev"] == "phase" and e["edge"] == "end")
+    decl_start = next(e for e in events if e["ev"] == "decl-start")
+    decl_end = next(e for e in events if e["ev"] == "decl-end")
+    call = next(e for e in events if e["ev"] == "convert")
+    outside_call = {**call, "decl": None, "pos": None}
+    outside_end = {**ended, "outside": {"stuck": decl_end["stuck"], "conv": decl_end["conv"]}}
+
+    def replay(*rows):
+        return pr.read_native_capture("\n".join(
+            pr.PREFIX + json.dumps({**event, "seq": seq}) for seq, event in enumerate(rows)))
+
+    flushed = replay(header, started, outside_call, outside_end, started, outside_call, outside_end)
+    assert [c["outside_epoch"] for c in flushed["outside_conversions"]] == [0, 1]
+    # Ending a declaration restores the old outside state unless a flush replaced it.
+    with pytest.raises(pr.Refused, match="repeated or out-of-order idx"):
+        replay(header, started, outside_call, decl_start, call, decl_end, outside_call)
+    # A flush while a declaration is open must not reset that declaration's state.
+    with pytest.raises(pr.Refused, match="repeated or out-of-order idx"):
+        replay(header, started, outside_call, decl_start, call, outside_end, call)
+    flushed = replay(header, started, outside_call, decl_start, call, outside_end,
+                     decl_end, started, outside_call, outside_end)
+    assert len(flushed["declarations"][0]["conversions"]) == 1
+    assert [c["outside_epoch"] for c in flushed["outside_conversions"]] == [0, 1]

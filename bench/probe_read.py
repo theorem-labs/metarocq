@@ -41,6 +41,7 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import bet1402
@@ -173,7 +174,7 @@ def _keys(doc: object, keys: Sequence[str], what: str) -> dict:
     return doc
 
 
-def _head(value: object, *, null: bool) -> None:
+def _head(value: object, fmt: int, *, null: bool) -> None:
     if value is None and null:
         return
     if not isinstance(value, dict) or "kind" not in value:
@@ -185,10 +186,10 @@ def _head(value: object, *, null: bool) -> None:
     if extra:
         _str(value["name"])
     for key in extra[1:]:
-        _int(value[key])
+        (_int5 if fmt == 5 else _int)(value[key])
 
 
-def _stuck(value: object, *, null: bool = False) -> None:
+def _stuck(value: object, fmt: int, *, null: bool = False) -> None:
     if value is None and null:
         return
     if not isinstance(value, list):
@@ -197,34 +198,35 @@ def _stuck(value: object, *, null: bool = False) -> None:
         _keys(entry, ("name", "by", "n"), "a stuck entry")
         _str(entry["name"])
         _str(entry["by"], among=STUCK_BY)
-        _int(entry["n"], positive=True)
+        (_int5 if fmt == 5 else _int)(entry["n"], positive=True)
 
 
 def _conv(value: object, fmt: int, *, null: bool = False) -> None:
     if value is None and null:
         return
     stages = STAGES_BY_FORMAT[fmt]
+    integer = _int5 if fmt == 5 else _int
     seconds = _secs if fmt in (3, 5) else _num
     conv = _keys(value, ("n", "decided", "refused", "refused_fuel", "stage_s", "machine", "longest"), "conv")
     for key in ("n", "refused", "refused_fuel"):
-        _int(conv[key])
+        integer(conv[key])
     for stage, entry in _keys(conv["decided"], stages, "conv.decided").items():
         _keys(entry, ("n", "s"), f"conv.decided.{stage}")
-        _int(entry["n"])
+        integer(entry["n"])
         seconds(entry["s"])
     for entry in _keys(conv["stage_s"], stages, "conv.stage_s").values():
         seconds(entry)
     machine = _keys(conv["machine"], ("runs", "answers", "why", "steps_sum", "steps_max", "steps_unknown"), "conv.machine")
     for key in ("runs", "steps_sum", "steps_unknown"):
-        _int(machine[key])
-    _int(machine["steps_max"], null=True)
+        integer(machine[key])
+    integer(machine["steps_max"], null=True)
     for entry in _keys(machine["answers"], ANSWERS, "conv.machine.answers").values():
-        _int(entry)
+        integer(entry)
     if not isinstance(machine["why"], dict):
         raise _Bad("conv.machine.why is not an object")
     for reason, count in machine["why"].items():
         _str(reason, among=WHYS)
-        _int(count, positive=True)
+        integer(count, positive=True)
     if conv["longest"] is None:
         if conv["n"] != 0:
             raise _Bad("conv.longest is null with n above 0")
@@ -261,13 +263,23 @@ def _counts(conv: dict) -> None:
         raise _Bad("conv.machine.steps_max is above its steps_sum")
 
 
-def _proc(doc: dict) -> None:
+def _proc(doc: dict, fmt: int) -> None:
     _str(doc["proc_error"], null=True)
     for key in ("vm_rss_kb", "vm_hwm_kb", "vm_stk_kb"):
         if doc["proc_error"] is None:
-            _int(doc[key])
+            (_int5 if fmt == 5 else _int)(doc[key])
         elif doc[key] is not None:
             raise _Bad(f"{key} is not null beside proc_error")
+
+
+def _words(doc: dict, fmt: int) -> None:
+    """Gc floating word counters are finite integers; other format-5 GC counts are OCaml ints."""
+    for word in _WORDS:
+        if fmt == 5 and word in ("minor_words", "major_words"):
+            _int(doc[word])
+            _num(doc[word])
+        else:
+            (_int5 if fmt == 5 else _int)(doc[word])
 
 
 def _attempt(entry: object, number: int, *, active: bool = False) -> dict:
@@ -485,8 +497,8 @@ def _bool(value: object, what: str) -> None:
         raise _Bad(f"{what} is not a bool")
 
 
-def _int5(value: object, *, null: bool = False) -> None:
-    _int(value, null=null)
+def _int5(value: object, *, null: bool = False, positive: bool = False) -> None:
+    _int(value, null=null, positive=positive)
     if value is not None and value > (1 << 62) - 1:
         raise _Bad("whole number exceeds the H1 OCaml integer range")
 
@@ -610,55 +622,117 @@ def _shadow5(doc: dict, *, live: bool = False) -> None:
         _attempt5(shadow, stage="shadow-oracle", active=live and shadow["answer"] is None)
 
 
-def _conversion5(doc: dict) -> None:
-    _identity5(doc)
-    attempts = _normal5(doc["attempts"])
-    _shadow5(doc)
-    # Reuse the historical path/total/head checks, projecting only the new cut answer.
-    # The actual answer remains cut in the result; no timing or shadow joins the normal sum.
-    legacy = {**doc, "attempts": [{k: a[k] for k in ATTEMPT_KEYS} for a in attempts]}
-    for a in legacy["attempts"]:
-        if a["answer"] == "cut":
-            a.update(answer="fuel", why="bet2428-oracle-cpu-cut")
-    _conversion(legacy)
+def _call5(doc: object) -> None:
+    """Identity fields common to normalized completed and open calls, not stream framing."""
+    if not isinstance(doc, Mapping):
+        raise _Bad("conversion is not an object")
+    _str(doc["decl"], null=True)
+    _int5(doc["pos"], null=True)
+    if (doc["decl"] is None) != (doc["pos"] is None):
+        raise _Bad("decl and pos are not both null or both set")
+    if "observer_fault" in doc:
+        _bool(doc["observer_fault"], "observer_fault")
+        if doc["observer_fault"]:
+            raise _Bad("observer_fault invalidates diagnostic evidence")
+    if "outside_epoch" in doc:
+        # This namespace is generated by the Python fold, not an OCaml counter.
+        _int(doc["outside_epoch"])
 
 
-def _gc_conversion5(doc: dict) -> None:
-    attempts, active = doc["attempts"], doc["active_attempt"]
-    running = doc["conv_stage"] is not None
-    _identity5(doc, running=running)
-    if not isinstance(attempts, list):
-        raise _Bad("attempts is not a list")
-    if not running:
-        if attempts or active is not None or doc["shadow"] is not None or doc["conv_steps"] is not None:
-            raise _Bad("attempts or shadow present without a conversion")
-        if doc["decl_conv"] is not None and doc["decl_steps"] != doc["decl_conv"]["machine"]["steps_sum"]:
-            raise _Bad("decl_steps differs from completed machine steps without active work")
-        return
-    stage = doc["conv_stage"]
-    number = STAGES_BY_FORMAT[5].index(stage)
-    if len(attempts) != number + (active is None):
-        raise _Bad("completed and active attempts do not match conv_stage")
-    if attempts:
-        _normal5(attempts)
-    live_steps = 0
-    if active is not None:
-        _attempt5(active, stage=stage, active=True)
-        if attempts and attempts[-1]["answer"] not in (*GO_ON.get(attempts[-1]["stage"], ()), "cut"):
-            raise _Bad("active attempt follows a deciding answer")
-        if stage in MACHINE_STAGES:
-            live_steps = active["steps"] or 0
-    elif doc["conv_stage_s"] != 0:
-        raise _Bad("closed attempt has nonzero conv_stage_s")
-    _shadow5(doc, live=True)
-    seconds = [a["seconds"] for a in attempts] + [doc["conv_stage_s"]]
-    if not _sums_to(doc["conv_s"], seconds):
-        raise _Bad("conv_s is not the normal attempt sum excluding shadow")
-    completed = sum(a["steps"] or 0 for a in attempts if a["stage"] in MACHINE_STAGES)
-    if doc["conv_steps"] != completed + live_steps:
-        raise _Bad("conv_steps double counts or omits machine steps")
-    if doc["decl_conv"] is not None and doc["decl_steps"] != doc["decl_conv"]["machine"]["steps_sum"] + live_steps:
-        raise _Bad("decl_steps double counts or omits machine steps")
+def validate_conversion(doc: object) -> None:
+    """Validate a normalized format-5 completed call, or raise :class:`Refused` with its cause.
+
+    Wire framing and normalized metadata (such as ``line``) are not call fields.
+    The wire reader and the semantic selector share all call checks here.
+    """
+    try:
+        _call5(doc)
+        _str(doc["stage"], among=STAGES_BY_FORMAT[5])
+        _str(doc["result"], among=("ok", "refused"))
+        _bool(doc["fuel"], "fuel")
+        for key in ("s", "syntactic_s", "machine_s", "oracle_s"):
+            _secs(doc[key], null=key in ("machine_s", "oracle_s"))
+        for side in _HEADS:
+            _head(doc[side], 5, null=True)
+        _identity5(doc)
+        attempts = _normal5(doc["attempts"])
+        _shadow5(doc)
+        # Project only the new cut answer for the historical path/total/head checks.
+        # Actual answers and measurements stay unchanged; shadows never join normal sums.
+        legacy = {**doc, "attempts": [{k: a[k] for k in ATTEMPT_KEYS} for a in attempts]}
+        for a in legacy["attempts"]:
+            if a["answer"] == "cut":
+                a.update(answer="fuel", why="bet2428-oracle-cpu-cut")
+        _conversion(legacy)
+    except (_Bad, KeyError, TypeError, IndexError, ValueError) as error:
+        raise Refused(str(error)) from None
+
+
+def validate_open_call(doc: object) -> None:
+    """Validate a normalized format-5 GC call snapshot, or raise :class:`Refused` with its cause.
+
+    A snapshot without a running conversion is valid; only the selector decides
+    which last snapshots represent still-open work.
+    """
+    try:
+        _call5(doc)
+        _str(doc["phase"], null=True, among=PHASES)
+        _secs(doc["decl_s"], null=True)
+        _conv(doc["decl_conv"], 5, null=True)
+        _int5(doc["decl_steps"], null=True)
+        _stuck(doc["decl_stuck"], 5, null=True)
+        open_decl = doc["decl"] is not None
+        for field in ("pos", "decl_s", "decl_conv", "decl_steps", "decl_stuck"):
+            if (doc[field] is not None) != open_decl:
+                raise _Bad(f"{field} is not set exactly while a declaration is open")
+        _str(doc["conv_stage"], null=True, among=STAGES_BY_FORMAT[5])
+        for field in ("conv_s", "conv_stage_s"):
+            _secs(doc[field], null=True)
+        _int5(doc["conv_steps"], null=True)
+        for side in ("conv_lhs_head", "conv_rhs_head"):
+            _head(doc[side], 5, null=True)
+        running = doc["conv_stage"] is not None
+        for field in ("conv_s", "conv_stage_s", "conv_lhs_head", "conv_rhs_head"):
+            if (doc[field] is not None) != running:
+                raise _Bad(f"{field} is not set exactly while a conversion runs")
+        _words(doc, 5)
+        _proc(doc, 5)
+        attempts, active = doc["attempts"], doc["active_attempt"]
+        _identity5(doc, running=running)
+        if not isinstance(attempts, list):
+            raise _Bad("attempts is not a list")
+        if not running:
+            if attempts or active is not None or doc["shadow"] is not None or doc["conv_steps"] is not None:
+                raise _Bad("attempts or shadow present without a conversion")
+            if doc["decl_conv"] is not None and doc["decl_steps"] != doc["decl_conv"]["machine"]["steps_sum"]:
+                raise _Bad("decl_steps differs from completed machine steps without active work")
+            return
+        stage = doc["conv_stage"]
+        number = STAGES_BY_FORMAT[5].index(stage)
+        if len(attempts) != number + (active is None):
+            raise _Bad("completed and active attempts do not match conv_stage")
+        if attempts:
+            _normal5(attempts)
+        live_steps = 0
+        if active is not None:
+            _attempt5(active, stage=stage, active=True)
+            if attempts and attempts[-1]["answer"] not in (*GO_ON.get(attempts[-1]["stage"], ()), "cut"):
+                raise _Bad("active attempt follows a deciding answer")
+            if stage in MACHINE_STAGES:
+                live_steps = active["steps"] or 0
+        elif doc["conv_stage_s"] != 0:
+            raise _Bad("closed attempt has nonzero conv_stage_s")
+        _shadow5(doc, live=True)
+        seconds = [a["seconds"] for a in attempts] + [doc["conv_stage_s"]]
+        if not _sums_to(doc["conv_s"], seconds):
+            raise _Bad("conv_s is not the normal attempt sum excluding shadow")
+        completed = sum(a["steps"] or 0 for a in attempts if a["stage"] in MACHINE_STAGES)
+        if doc["conv_steps"] != completed + live_steps:
+            raise _Bad("conv_steps double counts or omits machine steps")
+        if doc["decl_conv"] is not None and doc["decl_steps"] != doc["decl_conv"]["machine"]["steps_sum"] + live_steps:
+            raise _Bad("decl_steps double counts or omits machine steps")
+    except (_Bad, KeyError, TypeError, IndexError, ValueError) as error:
+        raise Refused(str(error)) from None
 
 
 def _aggregate5(conv: dict, calls: list, *, all_calls: bool, line: int) -> None:
@@ -751,23 +825,6 @@ def _decode_line(text: str) -> dict:
     return doc
 
 
-def _ranges5(value: object, field: str = "") -> None:
-    """All count fields are OCaml ints; Gc.quick_stat word deltas are printed floats without a decimal point."""
-    if isinstance(value, dict):
-        for key, child in value.items():
-            _ranges5(child, key)
-    elif isinstance(value, list):
-        for child in value:
-            _ranges5(child, field)
-    elif type(value) is int:
-        if field in ("minor_words", "major_words", "t", "cpu", "s", "seconds", "wall_s", "cpu_s", "fresh_s",
-                     "limit_s", "oracle_cut_s", "shadow_threshold_s", "shadow_cut_s", "syntactic_s", "machine_s",
-                     "oracle_s", "decl_s", "conv_s", "conv_stage_s", *STAGES_BY_FORMAT[5]):
-            _num(value)
-        else:
-            _int5(value)
-
-
 def _parse_event(doc: dict, fmt: int, counter_max: int | None = None) -> dict:
     """Check every event field against the tables for ``fmt`` in ``bench/PROBE.md``."""
     ev = doc["ev"]
@@ -776,26 +833,30 @@ def _parse_event(doc: dict, fmt: int, counter_max: int | None = None) -> dict:
     if key not in events:
         raise _Bad(f"the event {ev!r} (edge {doc.get('edge')!r}) is not one PROBE.md describes")
     _keys(doc, events[key], f"a {ev} line")
-    _int(doc["seq"])
-    _num(doc["t"])
+    integer = _int5 if fmt == 5 else _int
+    clock = _secs if fmt == 5 else _num
+    integer(doc["seq"])
+    clock(doc["t"])
     stages = STAGES_BY_FORMAT[fmt]
     seconds = _secs if fmt in (3, 5) else _num
     if fmt == 5:
         _bool(doc["observer_fault"], "observer_fault")
         if doc["observer_fault"]:
             raise _Bad("observer_fault invalidates diagnostic evidence")
-        _secs(doc["t"])
-        _int5(doc["seq"])
-        if "cpu" in doc:
-            _secs(doc["cpu"])
-        for word in _WORDS:
-            if word in doc:
-                _num(doc[word])
+        if ev in ("convert", "gc"):
+            try:
+                if ev == "convert":
+                    validate_conversion(doc)
+                else:
+                    validate_open_call(doc)
+            except Refused as error:
+                raise _Bad(str(error)) from None
+            return doc
     if ev == "probe":
-        _int(doc["format"])
+        integer(doc["format"])
         if doc["format"] != fmt:
             raise _Bad(f"format {doc['format']} in a run of format {fmt}")
-        _int(doc["pid"])
+        integer(doc["pid"])
         _str(doc["ocaml"])
         if fmt == 4:
             _preforce_header(doc)
@@ -803,21 +864,21 @@ def _parse_event(doc: dict, fmt: int, counter_max: int | None = None) -> dict:
             _header5(doc)
     elif ev == "phase":
         _str(doc["phase"], among=PHASES)
-        _num(doc["cpu"])
+        clock(doc["cpu"])
         if key == "phase-end":
             seconds(doc["wall_s"])
             seconds(doc["cpu_s"])
             _str(doc["exn"], null=True)
             outside = _keys(doc["outside"], ("stuck", "conv"), "outside")
-            _stuck(outside["stuck"])
+            _stuck(outside["stuck"], fmt)
             _conv(outside["conv"], fmt)
     elif ev == "decl-start":
         _str(doc["name"])
-        _int(doc["pos"])
-        _num(doc["cpu"])
+        integer(doc["pos"])
+        clock(doc["cpu"])
     elif ev == "decl-end":
         _str(doc["name"])
-        _int(doc["pos"])
+        integer(doc["pos"])
         _str(doc["result"], among=("ok", "error"))
         if doc["result"] == "ok":
             if doc["failed_at"] is not None:
@@ -827,10 +888,9 @@ def _parse_event(doc: dict, fmt: int, counter_max: int | None = None) -> dict:
         seconds(doc["wall_s"])
         seconds(doc["cpu_s"])
         seconds(doc["fresh_s"], null=True)
-        for word in _WORDS:
-            _int(doc[word])
-        _proc(doc)
-        _stuck(doc["stuck"])
+        _words(doc, fmt)
+        _proc(doc, fmt)
+        _stuck(doc["stuck"], fmt)
         _conv(doc["conv"], fmt)
     elif ev == "fuel":
         _str(doc["sample"])
@@ -855,11 +915,9 @@ def _parse_event(doc: dict, fmt: int, counter_max: int | None = None) -> dict:
                 raise _Bad("machine_why is set for an answer other than CbnFail")
             _int(doc["steps"], null=True)
         for side in _HEADS:
-            _head(doc[side], null=True)
+            _head(doc[side], fmt, null=True)
         if fmt == 3:
             _conversion(doc)
-        elif fmt == 5:
-            _conversion5(doc)
         elif (doc["result"] == "refused") != (doc["lhs_head"] is not None and doc["rhs_head"] is not None):
             raise _Bad("lhs_head and rhs_head are not set exactly for a refusal")
     else:  # gc
@@ -869,7 +927,7 @@ def _parse_event(doc: dict, fmt: int, counter_max: int | None = None) -> dict:
         seconds(doc["decl_s"], null=True)
         _conv(doc["decl_conv"], fmt, null=True)
         _int(doc["decl_steps"], null=True)
-        _stuck(doc["decl_stuck"], null=True)
+        _stuck(doc["decl_stuck"], fmt, null=True)
         open_decl = doc["decl"] is not None
         for field in ("pos", "decl_s", "decl_conv", "decl_steps", "decl_stuck"):
             if (doc[field] is not None) != open_decl:
@@ -879,22 +937,17 @@ def _parse_event(doc: dict, fmt: int, counter_max: int | None = None) -> dict:
             seconds(doc[field], null=True)
         _int(doc["conv_steps"], null=True)
         for side in ("conv_lhs_head", "conv_rhs_head"):
-            _head(doc[side], null=True)
+            _head(doc[side], fmt, null=True)
         running = doc["conv_stage"] is not None
         for field in ("conv_s", "conv_stage_s", "conv_lhs_head", "conv_rhs_head"):
             if (doc[field] is not None) != running:
                 raise _Bad(f"{field} is not set exactly while a conversion runs")
-        for word in _WORDS:
-            _int(doc[word])
-        _proc(doc)
+        _words(doc, fmt)
+        _proc(doc, fmt)
         if fmt == 3:
             _gc_conversion(doc)
-        elif fmt == 5:
-            _gc_conversion5(doc)
     if fmt == 4 and key in _PREFORCE_EVENTS:
         _envelope(doc, key, counter_max)
-    if fmt == 5:
-        _ranges5(doc)
     return doc
 
 
@@ -985,6 +1038,15 @@ def _declaration(start: dict, line: int) -> dict:
             "timing_basis": "no usable timing observation", "timing_line": None, "timing_t": None}
 
 
+@dataclass
+class _Scope5:
+    """Conversion identities and snapshots in one declaration or outside flush epoch."""
+
+    completed_indices: set[int] = field(default_factory=set)
+    snapshots: dict[int, dict] = field(default_factory=dict)
+    last_index: int = -1
+
+
 class _Fold(NamedTuple):
     """The fold of a run's probe lines (the module docstring). ``open_decl`` is the declaration that has a start line
     and no end line (it is also in ``declarations``), or None."""
@@ -1046,11 +1108,9 @@ def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
     if fmt == 5:
         extra = {"format": 5, "probe": {k: v for k, v in events[0][1].items() if k not in _COMMON},
                  "outside_conversions": [], "outside_gc": None, "fuel_samples": []}
-    completed_indices = set()
-    last_index = -1
-    snapshots = {}
+        outside_scope = _Scope5()
+        current_scope = outside_scope
     seen_declarations = set()
-    outside_indices, outside_snapshots, outside_last_index = set(), {}, -1
     outside_epoch = 0
     seen_start = False
     previous_seq = -1
@@ -1080,12 +1140,12 @@ def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
         if fmt == 5 and ev in ("convert", "gc"):
             header = extra["probe"]
             if ev == "convert":
-                if event["idx"] in completed_indices or event["idx"] <= last_index:
+                if event["idx"] in current_scope.completed_indices or event["idx"] <= current_scope.last_index:
                     raise Refused(f"probe line {number}: repeated or out-of-order idx {event['idx']}")
-                completed_indices.add(event["idx"])
-                last_index = event["idx"]
+                current_scope.completed_indices.add(event["idx"])
+                current_scope.last_index = event["idx"]
             elif event["idx"] is not None:
-                if event["idx"] in completed_indices or event["idx"] <= last_index:
+                if event["idx"] in current_scope.completed_indices or event["idx"] <= current_scope.last_index:
                     raise Refused(f"probe line {number}: gc reopens completed idx {event['idx']}")
             attempts = event["attempts"]
             if ev == "gc" and event["active_attempt"] is not None:
@@ -1110,13 +1170,13 @@ def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
                 if a["answer"] == "CbnYes" and a["cpu_s"] - header["shadow_threshold_s"] > 1e-6:
                     raise Refused(f"probe line {number}: missing shadow for eligible paired machine")
             if event["idx"] is not None:
-                previous = snapshots.get(event["idx"])
+                previous = current_scope.snapshots.get(event["idx"])
                 if previous is not None:
                     if previous["key"] is not None and event["key"] != previous["key"]:
                         raise Refused(f"probe line {number}: key changes for idx {event['idx']}")
                     if event["attempts"][:len(previous["attempts"])] != previous["attempts"]:
                         raise Refused(f"probe line {number}: completed attempts change for idx {event['idx']}")
-                snapshots[event["idx"]] = event
+                current_scope.snapshots[event["idx"]] = event
         if ev == "probe":
             if number != first_number:
                 raise Refused(f"probe line {number}: a second probe line (the first at line {first_number})")
@@ -1131,8 +1191,8 @@ def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
                 if identity in seen_declarations:
                     raise Refused(f"probe line {number}: repeated declaration identity {identity}")
                 seen_declarations.add(identity)
-                outside_indices, outside_snapshots, outside_last_index = completed_indices, snapshots, last_index
-                completed_indices, snapshots, last_index = set(), {}, -1
+                declaration_scope = _Scope5()
+                current_scope = declaration_scope
             declarations.append(open_decl)
             seen_start = True
         elif ev == "decl-end":
@@ -1149,7 +1209,7 @@ def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
             )
             open_decl = None
             if fmt == 5:
-                completed_indices, snapshots, last_index = outside_indices, outside_snapshots, outside_last_index
+                current_scope = outside_scope
         elif ev == "convert":
             if not seen_start and fmt not in (4, 5):
                 raise Refused(f"probe line {number}: a conversion line before any declaration's start line")
@@ -1197,9 +1257,9 @@ def _fold(probe_lines: list[tuple[int, str]]) -> _Fold:
                     _aggregate5(event["outside"]["conv"], flushed, all_calls=extra["probe"]["all"], line=number)
                     phases[-1]["outside_epoch"] = outside_epoch
                     outside_epoch += 1
-                    outside_indices, outside_snapshots, outside_last_index = set(), {}, -1
+                    outside_scope = _Scope5()
                     if open_decl is None:
-                        completed_indices, snapshots, last_index = set(), {}, -1
+                        current_scope = outside_scope
     if open_decl is not None and open_decl["last_gc"] is not None:
         gc = open_decl["last_gc"]
         open_decl.update(words={w: gc[w] for w in _WORDS}, proc={p: gc[p] for p in _PROC}, stuck=gc["decl_stuck"],
