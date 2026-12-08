@@ -1651,7 +1651,8 @@ def test_format5_capture_rows():
     malformed += [
         (event, _put(*path, value=beyond_int), "integer range")
         for event, path in [
-            ("probe", ("pid",)), ("probe", ("seq",)), ("probe", ("short_steps",)),
+            # The probe line's own seq is its identity, refused as no probe line at seq 0 (row below).
+            ("probe", ("pid",)), ("probe", ("short_steps",)), ("decl-start", ("seq",)),
             ("decl-start", ("pos",)), ("decl-end", ("pos",)),
             *(("decl-end", (word,)) for word in ("minor_collections", "major_collections",
                                                 "heap_words", "top_heap_words")),
@@ -1667,6 +1668,7 @@ def test_format5_capture_rows():
                 "conversion_depth", "reduction_depth", "conversion_units", "reduction_units", "timer_checks")),
         ]
     ]
+    malformed.append(("probe", _put("seq", value=beyond_int), "probe line of format .* at seq 0"))
     malformed += [
         ("decl-end", _put("stuck", value=[{"name": "synthetic", "by": "machine", "n": beyond_int}]),
          "integer range"),
