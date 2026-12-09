@@ -1318,5 +1318,6 @@ Print Assumptions PCUICSafeReduceEtaBridge.reduce_args_E_with_sound.
 Print Assumptions PCUICSafeConversionEta.isconv_fuel_sound.
 Print Assumptions PCUICSafeConversionEta.isconv_term_fuel_sound.
 Print Assumptions SafeTemplateCheckerEtaConv.eta_oracle_conv_bounded_sound.
+Print Assumptions PCUICTypeCheckerEta.convert_eqb_sound.
 Print Assumptions PCUICTypeCheckerEta.convert.
 Print Assumptions SafeTemplateCheckerEtaConv.eta_conv_oracle.
