@@ -825,12 +825,13 @@ Safeguards. The work's first step is `ulimit -c 0`, so no process it starts (pre
 request's compilers) writes a core file; the limit a child reads is printed, is `base/log.txt`'s first line and is in
 each request's log, and a limit other than 0 ends the work before prepare (exit 15) or refuses the request. Before its
 sync and again after its command (also after a refusal or a failure), each request records in its log one line
-`disk before: <JSON>` or `disk after: <JSON>`: `du -sbx` of the Job's emptyDir `/scratch` and of the writable working
+`disk before: <JSON>` or `disk after: <JSON>`: `du -sb` of the Job's emptyDir `/scratch` and of the writable working
 directories `$HOME`, `$TMPDIR` (`/tmp` when unset) and the opam root (`opam var root`), a root that another counts
-(the same real directory, or below it on its file system) counted once, there, each root's bytes and the total. A
-total above `WB_DISK_LIMIT`, 34,359,738,368 bytes (32 GiB; the limit itself is allowed), or a total that is unknown (a
-root absent, empty or not a directory, a `du` that fails or prints another shape) refuses the request: its sync and
-command do not run, and `exit.json` gives 1. Once `log.txt`, `outputs.tar.gz` and `exit.json` are all uploaded, the
+(the same real directory, or below it on any file system, as `du` without `-x` goes into each) counted once, there,
+each root's bytes and the total. A total above `WB_DISK_LIMIT`, 34,359,738,368 bytes (32 GiB; the limit itself is
+allowed), or a total that is unknown (a root absent, empty, not a directory or holding `/proc` or `/sys`, as `/`
+does, a `du` that fails or prints another shape) refuses the request: its sync and command do not run, and
+`exit.json` gives 1. Once `log.txt`, `outputs.tar.gz` and `exit.json` are all uploaded, the
 request's own local files (`/scratch/wb/<n>/`, `<n>.tar.gz`, `<n>.log`, `<n>.outputs.tar.gz`, `<n>.exit.json`) are
 removed, nothing else: the tree, `/scratch/pristine`, `state.json` and other requests' files stay, and a failed upload
 keeps them all (exit 4). Neither safeguard says what made an earlier workbench's disk grow.

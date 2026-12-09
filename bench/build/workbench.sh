@@ -46,14 +46,14 @@
 #    file, else nothing. A file is written only where its bytes differ (an unchanged file keeps its mtime, so make
 #    rebuilds only what changed), each written or removed path is printed, and /scratch/wb/state.json keeps the
 #    request's paths for the next one.
-# 6. the disk guard (the helper's disk): `du -sbx` of the Job's emptyDir (WB_SCRATCH, /scratch) and of each writable
+# 6. the disk guard (the helper's disk): `du -sb` of the Job's emptyDir (WB_SCRATCH, /scratch) and of each writable
 #    working directory, HOME, TMPDIR (/tmp when unset) and the opam root (`opam var root`); a root that another
-#    counts (the same real directory, or one below it on that one's file system) is counted there, once. -x keeps du
-#    on each root's file system, so a HOME of / reads neither /proc nor the emptyDir. One line `disk <when>: <JSON>`
-#    in the request's log gives each root's bytes, the total and the limit, or the error. A total above
-#    WB_DISK_LIMIT (34,359,738,368 bytes, 32 GiB) refuses the request, a total at it does not; a root absent, empty or
-#    not a directory, or a du that fails, prints a message or prints another shape, leaves the total unknown, which
-#    refuses it too.
+#    counts (the same real directory, or one below it on any file system: du without -x goes into each) is counted
+#    there, once. One line `disk <when>: <JSON>` in the request's log gives each root's bytes, the total and the
+#    limit, or the error. A total above WB_DISK_LIMIT (34,359,738,368 bytes, 32 GiB) refuses the request, a total at
+#    it does not; a root absent, empty, not a directory, or holding /proc or /sys (a HOME of /, whose du would read
+#    them), or a du that fails, prints a message or prints another shape, leaves the total unknown, which refuses it
+#    too.
 #
 # Objects. Read, below WB_IN/<intent>/: <n>.tar.gz and stop (bench/workbench.py writes them). Written, below
 # WB_OUT/<intent>/: base/log.txt, base/exit.json, <n>/log.txt, <n>/outputs.tar.gz, <n>/exit.json.

@@ -34,6 +34,8 @@ COMMIT = re.compile(r"[0-9a-f]{40}")
 DU_SECONDS = 600
 #: The disk guard's exits: the total known and at most the limit, above it, unknown.
 DISK_OK, DISK_ABOVE, DISK_UNKNOWN = 0, 3, 2
+#: What the disk guard's du must not read: a root that holds one of these (``/`` holds both) leaves the total unknown.
+PSEUDO = ("/proc", "/sys")
 
 
 class Refused(Exception):
@@ -360,7 +362,8 @@ def _bytes(text):
 
 
 def _directory(name, given):
-    """The real path and device of the root ``name``, the directory ``given``; Refused for anything else."""
+    """The real path of the root ``name``, the directory ``given``; Refused for anything else, and for a directory
+    that holds /proc or /sys."""
     if not given:
         raise Refused(f"{name} names no directory")
     path = os.path.realpath(given)
@@ -370,26 +373,22 @@ def _directory(name, given):
         raise Refused(f"{name} {given}: {error.strerror or error}") from None
     if not stat.S_ISDIR(st.st_mode):
         raise Refused(f"{name} {given} is not a directory")
-    return path, st.st_dev
+    held = [pseudo for pseudo in PSEUDO if _counts(path, pseudo)]
+    if held:
+        raise Refused(f"{name} {given} holds {' and '.join(held)}: du of it would read them")
+    return path
 
 
 def _counts(outer, inner):
-    """Whether ``du -sbx`` of ``outer`` counts ``inner`` (each a real path and its device): ``inner`` is ``outer`` or
-    below it, and each directory on the way down is on ``outer``'s file system (-x does not go into another)."""
-    (top, device), (path, _) = outer, inner
-    if path != top and not path.startswith(top.rstrip("/") + "/"):
-        return False
-    while path != top:
-        if os.stat(path).st_dev != device:
-            return False
-        path = os.path.dirname(path)
-    return True
+    """Whether ``du -sb`` of ``outer`` counts ``inner`` (each a real path): ``inner`` is ``outer`` or below it, on any
+    file system (du without -x goes into each)."""
+    return inner == outer or inner.startswith(outer.rstrip("/") + "/")
 
 
 def _du(path):
-    """The bytes ``du -sbx`` gives ``path`` (apparent sizes, one file system); Refused for an exit other than 0, any
-    message, or an output other than its one line of the bytes, a tab and the path."""
-    argv = ["du", "-sbx", "--", path]
+    """The bytes ``du -sb`` gives ``path`` (apparent sizes, every file system below it); Refused for an exit other than
+    0, any message, or an output other than its one line of the bytes, a tab and the path."""
+    argv = ["du", "-sb", "--", path]
     what = " ".join(argv)
     try:
         done = subprocess.run(argv, capture_output=True, timeout=DU_SECONDS, stdin=subprocess.DEVNULL)
@@ -405,20 +404,20 @@ def _du(path):
 
 
 def disk(args):
-    """The disk guard: ``du -sbx`` of each root no other root counts (a root that another counts, the same directory
-    or one below it on its file system, names that one instead), and their total against ``--limit``."""
+    """The disk guard: ``du -sb`` of each root no other root counts (a root that another counts, the same directory
+    or one below it, names that one instead), and their total against ``--limit``."""
     roots, total, error = [], None, None
     try:
-        found = [(name, *_directory(name, given)) for name, given in args.root]
+        found = [(name, _directory(name, given)) for name, given in args.root]
         measured, within = [], {}
         for i in sorted(range(len(found)), key=lambda i: len(found[i][1])):
-            by = next((j for j in measured if _counts(found[j][1:], found[i][1:])), None)
+            by = next((j for j in measured if _counts(found[j][1], found[i][1])), None)
             if by is None:
                 measured.append(i)
             else:
                 within[i] = found[by][0]
         roots = [{"name": name, "path": path, **({"within": within[i]} if i in within else {})}
-                 for i, (name, path, _) in enumerate(found)]
+                 for i, (name, path) in enumerate(found)]
         for root in roots:
             if "within" not in root:
                 root["bytes"] = _du(root["path"])

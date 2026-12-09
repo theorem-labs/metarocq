@@ -10,8 +10,9 @@ seconds gives wait a fake clock. A wait test that reads the log again gives wait
 test sleeps. workbench.sh's ``request`` and ``loop`` run in bash with a local folder as the bucket
 (a stand-in for gcs.py with its command line and exit codes) and stand-ins for ``timeout``, ``sleep``, ``date`` and
 ``opam var root``: no test reaches gs:// or a cluster, makes a process group or sends a signal. The disk guard measures
-only small folders each test makes (its emptyDir, HOME, TMPDIR and opam root); a fake ``du`` prints the shapes it
-refuses. The core-file test reads ``ulimit`` in a child that exits normally: no test aborts a process.
+small folders each test makes (its emptyDir, HOME, TMPDIR and opam root) and ``/usr/bin``, a directory of the image; a
+fake ``du`` prints the shapes it refuses and stands in where a root of ``/`` is refused, so no test reads ``/``. The
+core-file test reads ``ulimit`` in a child that exits normally: no test aborts a process.
 """
 
 from __future__ import annotations
@@ -513,6 +514,42 @@ def test_disk_counts_a_root_inside_another_or_the_same_once(helper, roots, tmp_p
     assert doc["total"] == apparent(scratch)
 
 
+def test_disk_counts_a_root_on_another_file_system_within_the_root_above_it(roots, monkeypatch, capsys):
+    """du without -x goes into each file system below its root, so a root below another is counted there even on
+    another device (a mount point: here an ``os.stat`` that gives the inner root and below it another st_dev)."""
+    scratch, inner = os.path.realpath(roots["scratch"]), os.path.realpath(roots["scratch"] / "src")
+    real_stat = os.stat
+
+    def other_device(path, *args, **kwargs):
+        st = real_stat(path, *args, **kwargs)
+        if not isinstance(path, str) or not (path + "/").startswith(inner + "/"):
+            return st
+        fields = list(st)
+        fields[stat.ST_DEV] += 1
+        return os.stat_result(fields)
+
+    argv = ["disk", "--when", "before", "--limit", str(LIMIT), "--root", f"scratch={scratch}",
+            "--root", f"opam-root={inner}"]
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", other_device)
+        assert os.stat(inner).st_dev != os.stat(scratch).st_dev
+        code = workbench_sync.main(argv)
+    records, cores, rest = read_log(capsys.readouterr().out)
+    assert (code, list(records), cores, rest) == (0, ["before"], [], [])
+    assert records["before"]["roots"] == [{"name": "scratch", "path": scratch, "bytes": apparent(scratch)},
+                                          {"name": "opam-root", "path": inner, "within": "scratch"}]
+    assert (records["before"]["total"], records["before"]["error"]) == (apparent(scratch), None)
+
+
+def test_disk_gives_a_non_empty_image_directory_its_bytes(helper):
+    """The real du of ``/usr/bin``, a directory of the image that any user reads (``/etc`` holds directories only root
+    reads): under gVisor's overlay root a file's st_dev is not its directory's, so ``du -sbx`` gave it 0 bytes."""
+    assert os.listdir("/usr/bin")
+    code, doc = measure(helper, [("IMAGE", "/usr/bin")], limit=LIMIT)
+    assert (code, doc["error"]) == (0, None)
+    assert doc["roots"][0]["bytes"] > 0 and doc["total"] == doc["roots"][0]["bytes"]
+
+
 @pytest.mark.parametrize("offset, code", [(1, 0), (0, 0), (-1, 3)], ids=["below", "at", "above"])
 def test_disk_refuses_only_a_total_above_its_limit(helper, roots, offset, code):
     total = sum(apparent(path) for path in roots.values())
@@ -520,7 +557,16 @@ def test_disk_refuses_only_a_total_above_its_limit(helper, roots, offset, code):
     assert (found, doc["total"], doc["limit"], doc["error"]) == (code, total, total + offset, None)
 
 
-#: A fake du's /bin/sh body (its path is $3, after -sbx and --) for each output the disk guard does not read as bytes.
+def fake_du(tmp_path: Path, body: str) -> dict:
+    """An environment whose PATH finds first a du of the /bin/sh ``body`` (its path is $3, after -sb and --)."""
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "du").write_text(f"#!/bin/sh\n{body}\n")
+    (fake / "du").chmod(0o755)
+    return {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"}
+
+
+#: A fake du's /bin/sh body for each output the disk guard does not read as bytes.
 FAKE_DU = {
     "du fails": "echo \"du: cannot read directory '$3/x': Permission denied\" >&2; exit 1",
     "du prints another shape": "printf '12 %s\\n' \"$3\"",
@@ -532,16 +578,25 @@ FAKE_DU = {
 def test_disk_leaves_a_total_it_cannot_measure_unknown(helper, roots, tmp_path, case):
     given, env = dict(roots), None
     if case in FAKE_DU:
-        fake = tmp_path / "bin"
-        fake.mkdir()
-        (fake / "du").write_text(f"#!/bin/sh\n{FAKE_DU[case]}\n")
-        (fake / "du").chmod(0o755)
-        env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"}
+        env = fake_du(tmp_path, FAKE_DU[case])
     else:
         given["HOME"] = {"absent": tmp_path / "no-home", "empty": "", "a file": roots["HOME"] / ".profile"}[case]
     code, doc = measure(helper, given.items(), limit=LIMIT, env=env)
     assert (code, doc["total"]) == (2, None)
-    assert ("du -sbx --" if case in FAKE_DU else "HOME") in doc["error"]
+    assert ("du -sb --" if case in FAKE_DU else "HOME") in doc["error"]
+
+
+@pytest.mark.parametrize("link", [False, True], ids=["/", "a link to /"])
+def test_disk_leaves_the_total_of_a_root_of_slash_unknown(helper, roots, tmp_path, link):
+    """du of / would read /proc and /sys: a root whose real path is / is refused before any du. A du that gives any
+    path 12 bytes stands in, so this test never reads / whatever the guard does."""
+    home = tmp_path / "slash" if link else Path("/")
+    if link:
+        home.symlink_to("/")
+    env = fake_du(tmp_path, "printf '12\\t%s\\n' \"$3\"")
+    code, doc = measure(helper, {**roots, "HOME": home}.items(), limit=LIMIT, env=env)
+    assert (code, doc["total"], doc["roots"]) == (2, None, [])
+    assert doc["error"] == f"HOME {home} holds /proc and /sys: du of it would read them"
 
 
 def test_request_records_the_disk_before_its_sync_and_after_its_cmd(bench):
