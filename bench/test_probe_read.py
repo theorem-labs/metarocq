@@ -2998,6 +2998,15 @@ def test_native_guarded_capture_manifest_and_fixture_inputs():
     harness = (root / "bench/schedule_probe/schedule_probe.ml").read_text()
     assert "capture_bounded_entry" in harness and "native_r9_result" in harness
     fixtures = (root / "bench/schedule_probe/FixtureExport.v").read_text()
+    # utils re-exports bytestring's String Notation and BinNat's N notation.
+    # Importing eta_cbn_portfolio alone does not import either notation here.
+    assert "From MetaRocq.Utils Require Import utils." in fixtures
+    assert re.search(
+        r"Definition native_cfu_full_result pb :=\s*"
+        r"SafeTemplateCheckerEtaConv\.eta_oracle_conv native_impl native_schedule_X nil pb\s*"
+        r"native_cfu_t eta_cbn_portfolio\.cfu_ht eta_cbn_portfolio\.cfu_u eta_cbn_portfolio\.cfu_hu\.",
+        fixtures,
+    )
     for name in ("schedule_heta_l", "schedule_heta_r", "r8_ht", "r8_hu", "r9_ht", "r9_hu", "r9_X"):
         assert name in fixtures
     for removed in ("real_full_oracle_accepts_eta", "real_bounded_oracle_accepts_eta",

@@ -1,5 +1,7 @@
 (* BET-2428 P2 native fixtures. Compile only in the authorized H1 build/workbench.
    Import the plugin's extraction representations before adding fixture-only roots. *)
+(* Match eta_cbn_portfolio's bytestring and numeric notation imports. *)
+From MetaRocq.Utils Require Import utils.
 From MetaRocq.SafeCheckerPlugin Require Import Extraction.
 From MetaRocq.TestSuite Require Import eta_cbn_portfolio.
 
@@ -146,7 +148,7 @@ Definition native_rfu_K := eta_cbn_portfolio.rfu_K.
    as cfu_full_default/rfu_full_default; they are not extracted proof statements. *)
 Definition native_cfu_full_result pb :=
   SafeTemplateCheckerEtaConv.eta_oracle_conv native_impl native_schedule_X nil pb
-    native_cfu_t eta_cbn_portfolio.cfu_ht native_cfu_t eta_cbn_portfolio.cfu_ht.
+    native_cfu_t eta_cbn_portfolio.cfu_ht eta_cbn_portfolio.cfu_u eta_cbn_portfolio.cfu_hu.
 Definition native_rfu_full_result pb :=
   SafeTemplateCheckerEtaConv.eta_oracle_conv native_impl native_schedule_X nil pb
     native_rfu_t eta_cbn_portfolio.rfu_ht native_false eta_cbn_portfolio.schedule_hfalse.
