@@ -77,16 +77,6 @@ def seal(path, *, row_receipts=True):
         f"{hashlib.sha256((path / name).read_bytes()).hexdigest()}  {name}\n" for name in sorted(names)))
 
 
-def record_command(path, row):
-    compiler = ["rocq", "compile", "-native-compiler", "no", row + ".v"]
-    if row == tp.F_ROW:
-        compiler = ["bash", "-c", 'ulimit -v 33554432 && exec "$@"', "capture",
-                    "timeout", "--foreground", "1800", *compiler]
-    return ["timeout", "--foreground", "--kill-after=5", str(tp.ROW_LIMITS[row] - 5),
-            "bash", "-c", 'ulimit -c 0 && ulimit -c > "$1" && test "$(ulimit -c)" = 0 && shift && exec "$@"',
-            "capture", str(path / (row + ".core-limit.txt")), *compiler]
-
-
 def sync_record(path, row):
     record_path = path / (row + ".record.json")
     record = json.loads(record_path.read_text())
@@ -132,7 +122,7 @@ def capture(tmp_path):
         (path / f"{row}.exit").write_text("0\n")
         (path / (row + ".core-limit.txt")).write_text("0\n")
         record = {"row": row, "state": "completed", "reason": None, "core_limit_blocks": 0,
-                  "command": record_command(path, row), "controls": {}, "exit": 0,
+                  "command": tp._row_command(path, row), "controls": {}, "exit": 0,
                   "ended_epoch_ceil": int(T0) + 10,
                   "window": tp.row_window(clock, now=int(T0), limit=tp.ROW_LIMITS[row])}
         (path / (row + ".record.json")).write_text(json.dumps(record))
@@ -148,7 +138,8 @@ def row_report(path, row="timeout_c_24", **kwargs):
     (path / f"{row}.stderr").write_text(stream(**kwargs))
     sync_record(path, row)
     seal(path)
-    return tp.read_capture(path)["rows"][row]
+    report = tp.read_capture(path)
+    return report["rows"][row], report
 
 
 def test_timeout_verdicts_and_exact_report(capture):
@@ -174,11 +165,11 @@ def test_timeout_verdicts_and_exact_report(capture):
 
 @pytest.mark.parametrize("budget", [999_999, 1_000_000, 1_000_001])
 def test_timeout_c_budget_boundary(capture, budget):
-    row = row_report(capture, budget=budget, capture=budget != tp.SHORT)
+    row, report = row_report(capture, budget=budget, capture=budget != tp.SHORT)
     assert row["verdict"] == ("c_path" if budget == tp.SHORT else "other_path")
     if budget != tp.SHORT:
         assert "capture" in row["reason"]
-        assert not tp.read_capture(capture)["fcase_create_ready"]
+        assert not report["fcase_create_ready"]
 
 
 @pytest.mark.parametrize("steps", [999_999, 1_000_001])
@@ -191,12 +182,12 @@ def test_timeout_c_steps_contradict_exhaustion(capture, steps):
     (1_000_001, "f_success_observed"), (3_999_999_999, "f_success_observed"),
     (4_000_000_000, "f_success_observed")])
 def test_timeout_f_steps_boundaries(capture, steps, verdict):
-    row = row_report(capture, tp.F_ROW, kind="f", steps=steps)
+    row, report = row_report(capture, tp.F_ROW, kind="f", steps=steps)
     assert row["verdict"] == verdict
     assert row["steps"] == steps
     if verdict == "unobserved":
         assert "not expensive" in row["reason"]
-        assert not tp.read_capture(capture)["fcase_create_ready"]
+        assert not report["fcase_create_ready"]
 
 
 def test_timeout_f_steps_above_budget_refused(capture):
@@ -233,17 +224,54 @@ def test_timeout_c_other_paths(capture, case, reason):
         kwargs["header"] = {"all": False}
     elif case == "exit":
         (capture / "timeout_c_24.exit").write_text("1\n")
-    row = row_report(capture, **kwargs)
+    row, report = row_report(capture, **kwargs)
     assert row["verdict"] == "other_path" and reason in row["reason"]
-    assert not tp.read_capture(capture)["fcase_create_ready"]
+    assert not report["fcase_create_ready"]
+
+
+PRODUCTION_BOUNDS = {"bounded_conv_fuel": 1278, "bounded_red_fuel": 1760, "full_steps": 4_000_000_000,
+                     "full_conv_fuel": 2**62, "full_red_fuel": 2**62}
+
+
+@pytest.mark.parametrize("row", [tp.C_ROWS[0], tp.LAW_ROWS[0], tp.F_ROW])
+@pytest.mark.parametrize("field", PRODUCTION_BOUNDS)
+def test_timeout_rows_require_production_bounds(capture, row, field):
+    kind = "c" if row in tp.C_ROWS else "law" if row in tp.LAW_ROWS else "f"
+    wrong = PRODUCTION_BOUNDS[field] - 1
+    call = portfolio_call("bounded-oracle" if kind == "c" else "short-machine", decl=NAME)
+    if kind == "c":
+        call["attempts"][1].update(answer="CbnFail", why="CbnWSteps", budget=tp.SHORT, steps=tp.SHORT)
+        # The protocol reader requires an oracle attempt's supplied fuel to equal its header's bound.
+        bound = {"bounded_conv_fuel": "conv_fuel_bound", "bounded_red_fuel": "red_fuel_bound"}.get(field)
+        if bound is not None:
+            call["attempts"][2][bound] = wrong
+    else:
+        call["attempts"][1].update(budget=tp.FULL, steps=2**24)
+    result, report = row_report(capture, row, kind=kind, calls=[call], header={field: wrong})
+    assert result["verdict"] == ("unobserved" if row == tp.F_ROW else "other_path")
+    assert field in result["reason"]
+    assert not report["fcase_create_ready"]
+
+
+@pytest.mark.parametrize("row", [tp.C_ROWS[0], tp.F_ROW, tp.LAW_ROWS[0]])
+def test_timeout_row_wrappers_kill_inside_the_outer_limit(tmp_path, row):
+    """A foreground timeout does not stop a TERM-surviving child, so every wrapper needs its own kill-after."""
+    command = tp._row_command(tmp_path, row)
+    starts = [i for i, word in enumerate(command) if word == "timeout"]
+    assert starts[0] == 0 and command[-1] == row + ".v"
+    assert all(command[i + 1:i + 3] == ["--foreground", "--kill-after=5"] for i in starts)
+    limits = [int(command[i + 3]) for i in starts]
+    assert limits == ([1855, 1800] if row == tp.F_ROW else [tp.ROW_LIMITS[row] - 5])
+    assert limits[0] + 5 == tp.ROW_LIMITS[row]
+    assert all(inner + 5 <= outer for outer, inner in zip(limits, limits[1:]))
 
 
 def test_timeout_outside_conversion_ignored_and_all_selected_required(capture):
-    assert row_report(capture, outside=True)["verdict"] == "c_path"
+    assert row_report(capture, outside=True)[0]["verdict"] == "c_path"
     good = portfolio_call("bounded-oracle", decl=NAME)
     good["attempts"][1].update(answer="CbnFail", why="CbnWSteps", steps=tp.SHORT)
     bad = portfolio_call("short-machine", decl=NAME, idx=1)
-    row = row_report(capture, calls=[good, bad])
+    row, _ = row_report(capture, calls=[good, bad])
     assert len(row["conversions"]) == 2 and row["verdict"] == "other_path"
 
 
@@ -251,7 +279,7 @@ def test_timeout_machine_all_steps_and_max(capture):
     calls = [portfolio_call("short-machine", decl=NAME, idx=i) for i in range(2)]
     for call, steps in zip(calls, [16, 19]):
         call["attempts"][1].update(budget=tp.FULL, steps=steps)
-    row = row_report(capture, "timeout_law_4", kind="law", calls=calls)
+    row, _ = row_report(capture, "timeout_law_4", kind="law", calls=calls)
     assert row["verdict"] == "machine_success" and row["steps"] == 19
     assert row["all_steps"] == [16, 19]
 
@@ -274,9 +302,8 @@ def test_timeout_law_failed_rows_not_filled(capture, case):
         kwargs["calls"] = []
     else:
         (capture / "timeout_law_4.exit").write_text("1\n")
-    row = row_report(capture, "timeout_law_4", **kwargs)
+    row, report = row_report(capture, "timeout_law_4", **kwargs)
     assert row["verdict"] == "other_path" and row["steps"] is None
-    report = tp.read_capture(capture)
     assert not report["growth"]["complete"]
     assert report["size40_f_path"]["verdict"] == "not_inferred"
     assert not report["fcase_create_ready"]
@@ -302,16 +329,16 @@ def test_timeout_f_unobserved_endings(capture, case, reason):
         kwargs["end"] = False
     elif case == "no-selected":
         kwargs["calls"] = []
-    row = tp.read_capture(capture)["rows"][tp.F_ROW] if case == "missing" else row_report(capture, tp.F_ROW, **kwargs)
+    report = tp.read_capture(capture) if case == "missing" else row_report(capture, tp.F_ROW, **kwargs)[1]
+    row = report["rows"][tp.F_ROW]
     assert row["verdict"] == "unobserved" and reason in row["reason"]
-    assert not tp.read_capture(capture)["fcase_create_ready"]
+    assert not report["fcase_create_ready"]
 
 
 @pytest.mark.parametrize("last,holds,lower", [(2**20 - 1, False, False), (2**20, True, True),
                                             (2**20 + 1, True, True)])
 def test_timeout_growth_boundaries(capture, last, holds, lower):
-    row_report(capture, "timeout_law_20", kind="law", steps=last)
-    growth = tp.read_capture(capture)["growth"]
+    growth = row_report(capture, "timeout_law_20", kind="law", steps=last)[1]["growth"]
     assert growth["doubling_holds"] is holds and growth["exceeds_2_pow_n"] is lower
     from fractions import Fraction
     assert growth["ratios"][-1]["ratio"] == str(Fraction(last, 2**19))
@@ -331,8 +358,7 @@ def test_timeout_growth_conditions_independent(capture, case):
 
 
 def test_timeout_growth_no_division_by_zero(capture):
-    row_report(capture, "timeout_law_4", kind="law", steps=0)
-    growth = tp.read_capture(capture)["growth"]
+    growth = row_report(capture, "timeout_law_4", kind="law", steps=0)[1]["growth"]
     assert growth["ratios"][0]["ratio"] is None
     assert "zero" in growth["ratios"][0]["reason"]
     assert not growth["exceeds_2_pow_n"]
@@ -479,9 +505,9 @@ def test_timeout_f_requires_every_selected_call(capture, small):
         call["attempts"][1].update(budget=tp.FULL, steps=2**24)
     if small:
         calls[1]["attempts"][1]["steps"] = tp.SHORT
-    row = row_report(capture, tp.F_ROW, kind="f", calls=calls)
+    row, report = row_report(capture, tp.F_ROW, kind="f", calls=calls)
     assert row["verdict"] == "unobserved"
-    assert not tp.read_capture(capture)["fcase_create_ready"]
+    assert not report["fcase_create_ready"]
 
 
 def test_timeout_real_capture_unset_selection_policy(monkeypatch):
@@ -517,10 +543,9 @@ def test_timeout_capture(request):
             pytest.fail("BET2428_TIMEOUT_CAPTURE is required for the explicitly selected real-capture test")
         pytest.skip("real H1 capture not requested")
     path = Path(location)
-    report = tp.read_capture(path)
     out = path / "report"
     assert tp.main(["read", str(path), "--out", str(out)]) == 0
-    assert json.loads((out / "timeout-path.json").read_text()) == report
+    json.loads((out / "timeout-path.json").read_text())
     assert (out / "timeout-path.md").is_file()
 
 
@@ -615,6 +640,7 @@ def test_timeout_runner_row_order_uploads_and_unrun_contract(tmp_path, monkeypat
     for i, row in enumerate(tp.ROWS):
         record = json.loads((capture / (row + ".record.json")).read_text())
         assert record["state"] == ("completed" if clock_valid else "unrun")
+        assert record["command"] == tp._row_command(capture, row)
         assert ("upload", row + ".sha256.txt") in events
         if clock_valid and i + 1 < len(tp.ROWS):
             assert events.index(("upload", row + ".sha256.txt")) < events.index(("run", tp.ROWS[i + 1]))

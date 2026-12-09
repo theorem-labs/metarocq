@@ -1595,6 +1595,9 @@ def test_p2_publishes_full_capture_artifacts_or_retains_failure(tmp_path, main_r
         path = out / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("retained evidence\n")
+    timeout_evidence = out / "schedule-probe-timeout/timeout_c_24.stderr"
+    timeout_evidence.parent.mkdir()
+    timeout_evidence.write_text("optional evidence\n")
     program = (
         "set -uo pipefail\nphase() { :; }\n"
         'python3() { echo "$*" >> "$OUT/calls"; [ "$2" = resolve ] && return 1; return 0; }\n'
@@ -1624,6 +1627,36 @@ def test_p2_publishes_full_capture_artifacts_or_retains_failure(tmp_path, main_r
         assert publications == []
         retained = {call[3] for call in calls if call[1] == "put"}
         assert {f"gs://b/p2/failed/pod/{name}" for name in artifacts} <= retained
+
+
+def test_p2_core_hash_failure_retains_failure_and_publishes_nothing(tmp_path):
+    """A core artifact that cannot be hashed ends the attempt as a failed publication does: retained, unpublished."""
+    work = _block(script("build.sh"), "work() {\n", "\nreports_begin\n")
+    out, src = tmp_path / "out", tmp_path / "src"
+    (src / "metarocq/safechecker-plugin/src").mkdir(parents=True)
+    (out / "extraction-clean").mkdir(parents=True)
+    (out / "extraction-clean/inventory.json").write_text("retained evidence\n")
+    program = (
+        "set -uo pipefail\nphase() { :; }\n"
+        'python3() { echo "$*" >> "$OUT/calls"; [ "$2" = resolve ] && return 1; return 0; }\n'
+        'sha256sum() { echo "$1" >> "$OUT/hashed"; [ "$1" = "$OUT/extracted-src.tar.gz" ] && return 1; '
+        'printf "%064d  %s\\n" 0 "$1"; }\n'
+        'optional_timeout_capture() { echo "optional capture" >> "$OUT/calls"; }\n'
+        'main() { touch "$OUT/ok"; return 0; }\n'
+        f"{work}\n"
+        f"OUT={shlex.quote(str(out))} SRC={shlex.quote(str(src))} DEST=gs://b/p2 PATCH=none HOSTNAME=pod "
+        f"COMMIT={F} WITH_TEST_SUITE=0 P2_CAPTURE=1\nwork\n"
+    )
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30,
+                          stdin=subprocess.DEVNULL, env={"PATH": os.environ["PATH"]})
+    assert done.returncode == 38, done.stdout + done.stderr
+    assert (out / "hashed").read_text().splitlines()[-1] == f"{out}/extracted-src.tar.gz"
+    calls = [shlex.split(line) for line in (out / "calls").read_text().splitlines()]
+    assert [call for call in calls if call[1] == "publish"] == []
+    assert ["optional", "capture"] not in calls
+    retained = {call[3] for call in calls if call[1] == "put"}
+    assert {f"gs://b/p2/failed/pod/{name}" for name in ("build.log", "build.exit", "extracted-src.tar.gz",
+            "extraction-clean.tar.gz", "extraction-clean/inventory.json")} <= retained
 
 
 @pytest.mark.parametrize("value", ["", "0", "2"])
@@ -1699,5 +1732,3 @@ def test_p2_checkpoint_preflight_retains_receipts_before_compilation(tmp_path, f
     assert (out / "gt-checkpoint/inputs.txt").is_file()
     assert (out / "gt-checkpoint/restore.log").is_file()
     assert (out / "compiled").exists() == (expected == 0)
-
-

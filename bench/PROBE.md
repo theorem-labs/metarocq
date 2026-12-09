@@ -182,6 +182,11 @@ BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-gc GC_C
 BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-timeout TIMEOUT_CAPTURE_DIR=/scratch/out/schedule-probe-timeout
 ```
 
+For `capture-timeout`, build.sh's `optional_timeout_capture` exports `BET2428_TIMEOUT_UPLOAD_PREFIX`,
+`BET2428_TIMEOUT_READBACK_URI` and `BET2428_TIMEOUT_CORE_REFERENCE` and downloads `job-created.json`
+into the capture directory before that command; run bare, the command refuses without the upload prefix
+and leaves every row unrun without the readback.
+
 The P2 capture Makefile runs `P2-R1`, `P2-R2`, `P2-R3`, `P2-R4a`,
 `P2-R4b-direct`, `P2-R4b-nested`, `P2-R5`, `P2-R6`, `P2-R7-direct`,
 `P2-R7-nested` and `P2-R9` through the schedule. `P2-R8` and `B01`–`B14` call
@@ -257,12 +262,16 @@ Rows run in this order, through the installed plugin, from the absolute
 | Rows | Source / Rocq command limit | Whole-process limit | Effective controls |
 | --- | --- | --- | --- |
 | `timeout_c_24`, `timeout_c_40` | Exact C files, including `Timeout 30` | 90 s each | Probe and ALL on. Capture/short override unset |
-| `timeout_fbudget_24` | Only the final line changes to `Time MetaRocq SafeCheck schedule_timeout_pair.` with inner `timeout --foreground 1800` | 1860 s | Probe and ALL on. Capture on, short budget 4000000000 |
+| `timeout_fbudget_24` | Only the final line changes to `Time MetaRocq SafeCheck schedule_timeout_pair.` with inner `timeout --foreground --kill-after=5 1800` | 1860 s | Probe and ALL on. Capture on, short budget 4000000000 |
 | `timeout_law_4` through `timeout_law_20` | Only size and final command lines change, with `Timeout 600` | 660 s each | Same full-budget capture controls |
 
-Budgets include load time and a five-second hard-stop allowance. All wrappers
-use `timeout --foreground` with `--kill-after=5`. No sessions or process groups
-are created. Each compiler runs `rocq compile -native-compiler no <row>.v`.
+Budgets include load time and a five-second hard-stop allowance. Every wrapper,
+including size-24/F's inner 1800-second compiler limit, uses `timeout --foreground`
+with `--kill-after=5`: a foreground timeout does not signal its child's children,
+so each wrapper kills its own child five seconds after its TERM. The outer wrapper
+sends TERM at the whole-process limit minus five seconds; F's inner wrapper has
+killed its compiler by 1805 s, before the outer TERM at 1855 s. No sessions or
+process groups are created. Each compiler runs `rocq compile -native-compiler no <row>.v`.
 Module names use underscores, not hyphens. Nonzero executed C/law exits fail
 the optional target, but later rows are still considered and hashed. Every
 size-24/F exit is evidence, never a target failure by itself.
@@ -323,6 +332,9 @@ Select only syntactic-`different` conversions of the unique declaration
 Outside conversions are ignored. Zero selected conversions cannot succeed.
 Report exits, declaration endings, execution/deadline receipts and each
 ordered attempt's stage, answer, why, steps, budget and seconds.
+Every row's header must also carry the production bounds `bounded_conv_fuel=1278`,
+`bounded_red_fuel=1760`, `full_steps=4000000000` and `full_conv_fuel=full_red_fuel=2^62`.
+Any other value of these bounds makes a C or law row `other_path` and size-24/F `unobserved`.
 
 - `c_path`: every selected call is syntactic `different`, short-machine
   `CbnFail` / `CbnWSteps` at steps=budget=1000000, then bounded-oracle

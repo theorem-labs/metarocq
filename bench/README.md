@@ -188,6 +188,13 @@ P1's historical baseline or patch. `--p2-capture` cannot be combined with
 `--with-test-suite` remains the separate full k3 request, not a prerequisite for the
 eight targets.
 
+Rendering does not submit a Job. The parent uses only the renderer's printed
+`ledger.py create` command after the plan's authorization and budget gates.
+Native captures, compilers and process-control tests run only in H1 Jobs, never the
+shared issue pod. This section records the contract, not a completed verification.
+The sections below retain the shared tooling documentation and historical protocols;
+the explicitly historical P1 and format-2–5 sections are not P2 instructions.
+
 #### Timeout path capture and reader
 
 P2 runs optional `capture-timeout` last, after immutable core publication.
@@ -222,13 +229,6 @@ The machine-equivalence basis is the F `66799c56d6f73adcaef876c1328b96e2180c5837
 [PROBE.md](PROBE.md#timeout-path-captures-and-conditional-fcase-eligibility)
 owns the full row, provenance, resource, decision and publication contract.
 These instructions and synthetic tests establish no native capture or calibration.
-
-Rendering does not submit a Job. The parent uses only the renderer's printed
-`ledger.py create` command after the plan's authorization and budget gates.
-Native captures, compilers and process-control tests run only in H1 Jobs, never the
-shared issue pod. This section records the contract, not a completed verification.
-The sections below retain the shared tooling documentation and historical protocols;
-the explicitly historical P1 and format-2–5 sections are not P2 instructions.
 
 ## The pre-drivers ledger: `podreport.py`, `ledger.py`, `bet1402.py`
 

@@ -539,8 +539,6 @@ main() {
   phase built
 }
 
-# The pod's work, which reports_run runs in the background beside the beat loop: BET-1402's done check, main and
-# uploads.
 # Optional evidence runs only after core publication; it cannot change core success.
 optional_timeout_capture() {
   local capture="$OUT/schedule-probe-timeout" capture_rc check_rc f prefix
@@ -578,6 +576,8 @@ optional_timeout_capture() {
   return 0
 }
 
+# The pod's work, which reports_run runs in the background beside the beat loop: BET-1402's done check, main and
+# uploads.
 work() {
   # A final reference resolves one complete attempt; historical build.json still marks a direct-layout build.
   finished=$(python3 /scratch/publication.py resolve "$DEST" build.json "$COMMIT"); rc=$?
@@ -655,7 +655,11 @@ work() {
       while IFS= read -r f; do artifacts+=("$f=$OUT/$f"); done < <(p1_artifacts)
     fi
     if [ "${P2_CAPTURE-}" = 1 ]; then
-      for f in "${artifacts[@]}" "build.json=$OUT/build.json"; do sha256sum "${f#*=}" || return 38; done > "$OUT/core-sha256.txt"
+      for f in "${artifacts[@]}" "build.json=$OUT/build.json"; do
+        # A file of this pod's own output that does not hash is no transient fault: keep the evidence, then exit 38,
+        # which render_build.BUILD_DETERMINISTIC_EXITS fails at once (no new pod).
+        sha256sum "${f#*=}" || { retain_failure "$DEST/failed/$HOSTNAME" >&2; exit 38; }
+      done > "$OUT/core-sha256.txt"
       artifacts+=("core-sha256.txt=$OUT/core-sha256.txt")
     fi
     artifacts+=("build.json=$OUT/build.json")

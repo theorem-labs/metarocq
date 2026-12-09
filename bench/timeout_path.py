@@ -8,12 +8,19 @@ import json
 from fractions import Fraction
 from pathlib import Path
 import re
+import subprocess
 import sys
+import time
 
+import ledger
+import p2_measure as p2
 import probe_read as pr
 
 SHORT = 1_000_000
 FULL = 4_000_000_000
+# Every row's header carries the production bounds; only capture, ALL and short_steps differ by row.
+BOUNDS = {"bounded_conv_fuel": p2.CONV_FUEL, "bounded_red_fuel": p2.RED_FUEL, "full_steps": p2.FULL_BUDGET,
+          "full_conv_fuel": p2.FULL_FUEL, "full_red_fuel": p2.FULL_FUEL}
 C_HASHES = {24: "ee02c94abd23a5d2ea0f6ee31d94a27066a7ce027aa46d5cd3bc48cd0383647d",
             40: "cca91952a3ab991f6987b1555f6b04efb888796d8f7bb679435596a6a471a16e"}
 C_SOURCES = {24: "test-suite/eta_cbn_portfolio_timeout.v",
@@ -25,10 +32,15 @@ F_ROW = "timeout_fbudget_24"
 ROWS = (*C_ROWS, F_ROW, *LAW_ROWS)
 ROW_LIMITS = {r: 90 if r in C_ROWS else 1860 if r == F_ROW else 660 for r in ROWS}
 UPLOAD_MARGIN = 900
+P2_DEADLINE_SECONDS = 14400
 MEMORY_FILE = F_ROW + ".memory.json"
+SHARED_RAW = ("commands.txt", "source-sha256.txt", MEMORY_FILE)
+AUTHORITY_FILES = ("capture-context.json", "job-created.json")
+CONTROLS = ("BET2428_PROBE", "BET2428_PROBE_ALL", "BET2428_CAPTURE", "BET2428_CAPTURE_SHORT_STEPS")
 CAP_BYTES = 32 * 2**30
 LIMIT_BYTES = 64 * 2**30
 MAX_CURRENT = 28 * 2**30
+REQUIRED_MARGIN_BYTES = 4 * 2**30
 ROOT = Path(__file__).resolve().parents[1]
 EQUIVALENCE = {
     "diff": "git diff 66799c56d6f73adcaef876c1328b96e2180c5837 140fd799a6ed1ed194a6ce773451bdb1ef4d2e07 -- safechecker/theories/PCUICCallByNeedEta.v",
@@ -70,11 +82,11 @@ def _same(actual, expected):
     return json.dumps(actual, sort_keys=True, allow_nan=False) == json.dumps(expected, sort_keys=True, allow_nan=False)
 
 
-def _row_files(row, raw):
+def _row_files(row, core_limit):
     names = {row + suffix for suffix in (".v", ".stdout", ".stderr", ".exit", ".record.json")}
     if row == F_ROW:
         names.add(MEMORY_FILE)
-    if row + ".core-limit.txt" in raw:
+    if core_limit:
         names.add(row + ".core-limit.txt")
     return names
 
@@ -138,9 +150,17 @@ def prepare_sources(root, capture):
         data = generated_source(sources[24], row)
         path = capture / f"{row}.v"
         path.write_bytes(data)
-        _require(path.read_bytes() == generated_source(sources[24], row), f"{row}: generated source mismatch")
+        _require(path.read_bytes() == data, f"{row}: generated source mismatch")
     receipt.append(f"{_sha(root / MAKEFILE)}  {MAKEFILE}\n")
     (capture / "source-sha256.txt").write_text("".join(receipt))
+
+
+def _memory_fields(current):
+    """The fields a cgroup reading (None when unknown) determines, shared by the gate and its receipt reader."""
+    total = None if current is None else current + CAP_BYTES
+    return {"cap_bytes": CAP_BYTES, "max_current_bytes": MAX_CURRENT, "limit_bytes": LIMIT_BYTES,
+            "sum_bytes": total, "margin_bytes": None if total is None else LIMIT_BYTES - total,
+            "required_margin_bytes": REQUIRED_MARGIN_BYTES, "allowed": current is not None and current <= MAX_CURRENT}
 
 
 def memory_gate(path=Path("/sys/fs/cgroup/memory.current")):
@@ -154,24 +174,14 @@ def memory_gate(path=Path("/sys/fs/cgroup/memory.current")):
         current = int(text)
     except (OSError, ValueError) as cause:
         error = str(cause)
-    total = None if current is None else current + CAP_BYTES
-    allowed = current is not None and current <= MAX_CURRENT
-    return {"source": str(path), "memory_current_bytes": current, "read_error": error,
-            "cap_bytes": CAP_BYTES, "max_current_bytes": MAX_CURRENT, "limit_bytes": LIMIT_BYTES,
-            "sum_bytes": total, "margin_bytes": None if total is None else LIMIT_BYTES - total,
-            "required_margin_bytes": 4 * 2**30, "allowed": allowed,
-            "reason": "fits with at least 4 GiB margin" if allowed else "memory gate refused: " +
+    derived = _memory_fields(current)
+    return {"source": str(path), "memory_current_bytes": current, "read_error": error, **derived,
+            "reason": "fits with at least 4 GiB margin" if derived["allowed"] else "memory gate refused: " +
                       (error or "memory.current exceeds 28 GiB")}
 
 
 def _memory_receipt(path):
-    def unique(pairs):
-        doc = {}
-        for key, value in pairs:
-            _require(key not in doc, f"memory receipt: duplicate {key}")
-            doc[key] = value
-        return doc
-    doc = json.loads(path.read_text(), object_pairs_hook=unique)
+    doc = _read_json(path)
     expected_keys = {"source", "memory_current_bytes", "read_error", "cap_bytes", "max_current_bytes",
                      "limit_bytes", "sum_bytes", "margin_bytes", "required_margin_bytes", "allowed", "reason"}
     _require(isinstance(doc, dict) and set(doc) == expected_keys, "memory receipt: wrong fields")
@@ -181,19 +191,14 @@ def _memory_receipt(path):
     _require(isinstance(doc["reason"], str) and bool(doc["reason"]), "memory receipt: missing reason")
     _require((current is None and isinstance(doc["read_error"], str) and bool(doc["read_error"])) or
              (current is not None and doc["read_error"] is None), "memory receipt: inconsistent read_error")
-    expected = {"cap_bytes": CAP_BYTES, "max_current_bytes": MAX_CURRENT, "limit_bytes": LIMIT_BYTES,
-                "required_margin_bytes": 4 * 2**30,
-                "sum_bytes": None if current is None else current + CAP_BYTES,
-                "margin_bytes": None if current is None else LIMIT_BYTES - current - CAP_BYTES,
-                "allowed": current is not None and current <= MAX_CURRENT}
-    for key, value in expected.items():
+    for key, value in _memory_fields(current).items():
         _require(type(doc[key]) is type(value) and doc[key] == value, f"memory receipt: inconsistent {key}")
     return doc
 
 
 def _inventory(capture):
     raw = _manifest(capture / "raw-sha256.txt")
-    required = {"commands.txt", "source-sha256.txt", MEMORY_FILE}
+    required = set(SHARED_RAW)
     actual = _raw_names(capture)
     _require(set(raw) == actual, "raw-sha256.txt: missing or extra raw inventory entries")
     for name, digest in raw.items():
@@ -210,7 +215,7 @@ def _inventory(capture):
     _require(hashlib.sha256(base).hexdigest() == C_HASHES[24], "reader checkout: wrong pinned size-24 source")
     for name in actual - required:
         path = Path(name)
-        if name in ("job-created.json", "capture-context.json"):
+        if name in AUTHORITY_FILES:
             continue
         for suffix in (".record.json", ".sha256.txt", ".core-limit.txt"):
             if name.endswith(suffix):
@@ -218,7 +223,8 @@ def _inventory(capture):
                 if suffix == ".sha256.txt":
                     receipt = _manifest(capture / name)
                     row = name.removesuffix(suffix)
-                    _require(set(receipt) == _row_files(row, raw), f"{name}: row receipt has wrong inventory")
+                    _require(set(receipt) == _row_files(row, row + ".core-limit.txt" in raw),
+                             f"{name}: row receipt has wrong inventory")
                     _require(all(raw.get(ref) == digest for ref, digest in receipt.items()),
                              f"{name}: row receipt differs from raw hashes")
                 break
@@ -237,13 +243,12 @@ def _inventory(capture):
 
 def job_clock(path, *, job_name, intent, expected_deadline):
     """The immutable create readback gives an earlier, conservative deadline, not Job start."""
-    import ledger
     try:
         job = ledger.read_created(Path(path).read_bytes(), intent)
         _require(job["metadata"]["name"] == job_name, "created Job name mismatch")
         duration = job["spec"]["activeDeadlineSeconds"]
-        _require(type(expected_deadline) is int and expected_deadline == 14400,
-                 "expected P2 deadline is not 14400")
+        _require(type(expected_deadline) is int and expected_deadline == P2_DEADLINE_SECONDS,
+                 f"expected P2 deadline is not {P2_DEADLINE_SECONDS}")
         _require(type(duration) is int and duration == expected_deadline, "created Job deadline mismatch")
         created = job["metadata"]["creationTimestamp"]
         _require(isinstance(created, str) and created.endswith("Z"), "missing UTC creationTimestamp")
@@ -276,7 +281,6 @@ def _read_context(capture, raw):
     _require(isinstance(clock.get("job"), str) and bool(clock["job"]), "capture context: missing Job identity")
     _require(isinstance(clock.get("intent"), str) and re.fullmatch(r"[0-9a-f]{12}", clock["intent"]) is not None,
              "capture context: invalid intent")
-    import ledger
     readback_uris = {f"gs://{ledger.BUCKET}/{ledger.created_object(folder, clock['intent'])}" for folder in ledger.FOLDERS}
     _require(context["readback_uri"] in readback_uris, "capture context: readback URI differs from intent")
     core = context["core_reference"]
@@ -288,7 +292,7 @@ def _read_context(capture, raw):
     if "job-created.json" not in raw:
         return context, "missing hash-bound Job readback"
     checked = job_clock(capture / "job-created.json", job_name=clock["job"], intent=clock["intent"],
-                        expected_deadline=14400)
+                        expected_deadline=P2_DEADLINE_SECONDS)
     _require(_same(clock, checked), "capture context differs from authoritative Job readback")
     return context, None
 
@@ -317,14 +321,12 @@ def _write_json(path, doc):
 
 def _upload_file(path, prefix):
     """Reuse build.sh's create-only GCS client; bound each small evidence upload."""
-    import subprocess
     done = subprocess.run(["timeout", "--foreground", "--kill-after=5", "25", "python3",
                            "/scratch/gcs.py", "put", str(path), prefix.rstrip("/") + "/" + path.name])
     _require(done.returncode == 0, f"row evidence upload failed: {path.name} (exit {done.returncode})")
 
 
 def _execute_row(capture, row, env, command):
-    import subprocess
     try:
         with (capture / (row + ".stdout")).open("wb") as stdout, (capture / (row + ".stderr")).open("wb") as stderr:
             return subprocess.run(command, cwd=capture, env=env, stdout=stdout, stderr=stderr).returncode
@@ -334,12 +336,24 @@ def _execute_row(capture, row, env, command):
 
 
 def _raw_names(capture):
-    shared = {"commands.txt", "source-sha256.txt", MEMORY_FILE}
-    shared.update(p.name for p in capture.iterdir() if p.name in ("job-created.json", "capture-context.json"))
-    return shared | {p.name for p in capture.iterdir() if
-                     (p.suffix in (".v", ".stdout", ".stderr", ".exit") and
-                      p.name not in ("capture.exit", "python-checks.exit")) or
-                     p.name.endswith((".record.json", ".sha256.txt", ".core-limit.txt"))}
+    return set(SHARED_RAW) | {p.name for p in capture.iterdir() if
+                              p.name in AUTHORITY_FILES or
+                              (p.suffix in (".v", ".stdout", ".stderr", ".exit") and
+                               p.name not in ("capture.exit", "python-checks.exit")) or
+                              p.name.endswith((".record.json", ".sha256.txt", ".core-limit.txt"))}
+
+
+def _row_command(capture, row):
+    """The row's whole-process command. Foreground timeout never stops a child's children, so every wrapper kills
+    its child 5 s after TERM; F's inner 1800 s compiler limit ends, grace included, before the outer TERM at 1855 s."""
+    compiler = ["rocq", "compile", "-native-compiler", "no", row + ".v"]
+    if row == F_ROW:
+        compiler = ["bash", "-c", 'ulimit -v 33554432 && exec "$@"', "capture",
+                    "timeout", "--foreground", "--kill-after=5", "1800", *compiler]
+    compiler = ["bash", "-c",
+                'ulimit -c 0 && ulimit -c > "$1" && test "$(ulimit -c)" = 0 && shift && exec "$@"',
+                "capture", str(capture / (row + ".core-limit.txt")), *compiler]
+    return ["timeout", "--foreground", "--kill-after=5", str(ROW_LIMITS[row] - 5), *compiler]
 
 
 def _write_hashes(capture, names, output):
@@ -348,7 +362,6 @@ def _write_hashes(capture, names, output):
 
 def capture_timeout(root, capture, environ):
     """H1-only runner. Publish each row before considering the next; never alter core publication."""
-    import time
     capture = Path(capture)
     _require(environ.get("BET2428_PROBE") == "1" and environ.get("BET2428_PROBE_ALL") == "1",
              "capture-timeout requires BET2428_PROBE=1 BET2428_PROBE_ALL=1")
@@ -367,7 +380,7 @@ def capture_timeout(root, capture, environ):
                "upload_margin_seconds": UPLOAD_MARGIN, "row_order": list(ROWS)}
     _write_json(capture / "capture-context.json", context)
     failed, upload_failure = False, None
-    for name in ("source-sha256.txt", "capture-context.json", "job-created.json"):
+    for name in ("source-sha256.txt", *AUTHORITY_FILES):
         if (capture / name).is_file():
             try:
                 _upload_file(capture / name, prefix)
@@ -393,17 +406,9 @@ def capture_timeout(root, capture, environ):
         env.pop("BET2428_CAPTURE_SHORT_STEPS", None)
         if row not in C_ROWS:
             env.update(BET2428_CAPTURE="1", BET2428_CAPTURE_SHORT_STEPS=str(FULL))
-        controls = {name: env.get(name) for name in ("BET2428_PROBE", "BET2428_PROBE_ALL",
-                    "BET2428_CAPTURE", "BET2428_CAPTURE_SHORT_STEPS")}
-        compiler = ["rocq", "compile", "-native-compiler", "no", row + ".v"]
-        if row == F_ROW:
-            compiler = ["bash", "-c", 'ulimit -v 33554432 && exec "$@"', "capture",
-                        "timeout", "--foreground", "1800", *compiler]
+        controls = {name: env.get(name) for name in CONTROLS}
         core_file = capture / (row + ".core-limit.txt")
-        compiler = ["bash", "-c",
-                    'ulimit -c 0 && ulimit -c > "$1" && test "$(ulimit -c)" = 0 && shift && exec "$@"',
-                    "capture", str(core_file), *compiler]
-        command = ["timeout", "--foreground", "--kill-after=5", str(ROW_LIMITS[row] - 5), *compiler]
+        command = _row_command(capture, row)
         with (capture / "commands.txt").open("a") as commands:
             commands.write(json.dumps({"row": row, "cwd": str(capture), "command": command,
                                        "controls": controls, "state": state, "reason": reason}) + "\n")
@@ -422,11 +427,7 @@ def capture_timeout(root, capture, environ):
                   "ended_epoch_ceil": (time.time_ns() + 999_999_999) // 1_000_000_000}
         record["core_limit_blocks"] = 0 if state == "completed" and core_file.is_file() and core_file.read_text().strip() == "0" else None
         _write_json(capture / (row + ".record.json"), record)
-        names = {row + suffix for suffix in (".v", ".stdout", ".stderr", ".exit", ".record.json")}
-        if core_file.is_file():
-            names.add(core_file.name)
-        if row == F_ROW:
-            names.add(MEMORY_FILE)
+        names = _row_files(row, core_file.is_file())
         receipt = row + ".sha256.txt"
         _write_hashes(capture, names, receipt)
         try:
@@ -461,7 +462,7 @@ def _ending(exit_code, text, declaration, *, missing=False, gate=None):
 
 def _path_difference(header, calls, declaration, exit_code, *, machine):
     wanted = FULL if machine else SHORT
-    for key, value in (("capture", machine), ("short_steps", wanted), ("all", True)):
+    for key, value in (("capture", machine), ("short_steps", wanted), ("all", True), *BOUNDS.items()):
         if header.get(key) != value:
             return f"header {key}={header.get(key)!r}, expected {value!r}"
     if not calls:
@@ -513,7 +514,7 @@ def _read_journal(capture, row, raw, code, read, stdout, context):
     _require(type(journal["ended_epoch_ceil"]) is int and journal["ended_epoch_ceil"] >= window["checked_epoch_ceil"],
              f"{row}: recorded ending precedes its deadline check")
     controls = journal["controls"]
-    control_keys = {"BET2428_PROBE", "BET2428_PROBE_ALL", "BET2428_CAPTURE", "BET2428_CAPTURE_SHORT_STEPS"}
+    control_keys = set(CONTROLS)
     _require(isinstance(controls, dict) and set(controls) == control_keys and
              all(v is None or isinstance(v, str) for v in controls.values()), f"{row}: invalid recorded controls")
     if read is not None:
@@ -556,7 +557,7 @@ def _read_row(capture, row, raw, gate, context, provenance_unknown):
     stderr = (capture / (row + ".stderr")).read_text() if row + ".stderr" in raw else ""
     stdout = (capture / (row + ".stdout")).read_text() if row + ".stdout" in raw else ""
     read, declaration, selected = None, None, []
-    if "BET2428-PROBE" in stderr:
+    if pr.PREFIX.rstrip() in stderr:
         try:
             read = pr.read_native_capture(stderr)
         except pr.Refused as error:
@@ -630,6 +631,19 @@ def _growth(rows):
             "exceeds_2_pow_n": not missing and all(s >= 2**n for n, s in measured.items())}
 
 
+def _inference_refusal(growth, extrapolated):
+    """Why the size-40 extrapolation is not inferred, or None; the first failed condition in this order wins."""
+    if not growth["complete"]:
+        return "missing or failed measured sizes"
+    if not growth["doubling_holds"]:
+        return "measured doubling does not hold"
+    if not growth["exceeds_2_pow_n"]:
+        return "measured steps are below 2**n"
+    if extrapolated <= FULL:
+        return "extrapolated size-40 count does not exceed full budget"
+    return None
+
+
 def read_capture(path):
     """Check receipts and every present row, preserving missing/failed work as unknown."""
     capture = Path(path)
@@ -645,10 +659,7 @@ def read_capture(path):
     growth = _growth(rows)
     steps20 = growth["steps"].get("20")
     extrapolated = None if steps20 is None else 2**20 * steps20
-    reason = ("missing or failed measured sizes" if not growth["complete"] else
-              "measured doubling does not hold" if not growth["doubling_holds"] else
-              "measured steps are below 2**n" if not growth["exceeds_2_pow_n"] else
-              "extrapolated size-40 count does not exceed full budget" if extrapolated <= FULL else None)
+    reason = _inference_refusal(growth, extrapolated)
     inference = {"verdict": "inferred" if reason is None else "not_inferred", "reason": reason,
                  "kind": "empirical extrapolation, not a proved lower bound", "native_observed": False,
                  "assumption": ASSUMPTION, "approval": "dispatch://BET-2428/comment/331a11d6-b41b-4b23-bbde-74309d827b0b",
