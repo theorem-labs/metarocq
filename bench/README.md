@@ -195,6 +195,61 @@ shared issue pod. This section records the contract, not a completed verificatio
 The sections below retain the shared tooling documentation and historical protocols;
 the explicitly historical P1 and format-2–5 sections are not P2 instructions.
 
+#### Native real-oracle evidence before Timeout captures
+
+Plan v66's real-oracle answers on the eta, R8/R9 and B09/B10 pairs come from D's
+native captures, not from Rocq evaluation. `capture` retains:
+
+- `P2-R5`, through `convert` on the eta pair in `schedule_eta_Γ`, with an error-only
+  bounded field and the **real** full oracle at F's `default_fuel`: both machines'
+  `CbnNoRule`, bounded ordinary error, full-oracle acceptance and final `Checked`.
+- `P2-R5-bounded`, a direct real bounded-oracle call on that pair at 1278/1760.
+  The actual success, ordinary error or direct/nested fuel error is retained.
+- `P2-R8`, a direct real bounded-oracle call on `r8_t`/`r8_u` in `ignore_X` at 32/5:
+  inner exhaustion and returned success must occur in the **same invocation**.
+- `P2-R9`, through `convert` on `r9_t`/`r9_u` in `r9_X`, with the real bounded
+  oracle at 1278/1760: its ordinary error, inner-exhaustion counters (zero allowed),
+  ordered fall-through and final `Checked`.
+- B09/B10: a native Conv search over all reduction fuels 0..127 with conversion fuel
+  128, then each site's positive K−1/K/K+1/default-reduction-fuel captures and a real
+  full-oracle capture at **both** Conv and Cumul. Both use the native Conv search K;
+  an absent/nonpositive K is a failed witness, not a supplied default.
+
+Every command, its `.off` twin and mutant rerun uses the same guarded runner:
+600 seconds under `timeout --foreground --kill-after=5`, core dumps disabled, and a
+24 GiB address-space cap. Before each start, `memory.current` must be readable,
+a nonnegative decimal integer and at most 32 GiB. The manager Job's creationTimestamp
+plus activeDeadlineSeconds, minus the current time and the recorded 900-second
+upload margin, must leave at least 600 seconds. An unknown reading, bound or margin
+means **unrun**, with a retained reason.
+
+D packages its installed build before these rows. Before R5, the runner uploads
+that archive and the earlier captures with hashes; after each command, it uploads
+the output, record and receipt before considering the next start. Upload failure
+prevents subsequent starts. These rows precede optional `capture-timeout`.
+`build.sh` supplies the archive, immutable native prefix and manager create readback;
+bare harness commands bypass the guards and are not the capture procedure.
+Use `capture-guarded` with fresh capture/upload directories for mutant reruns.
+The fourteen-site inventory and per-site default-fuel replacement mutants remain
+required; a direct-entry event alone does not establish a physical-site boundary.
+
+Read downloaded, unchanged native evidence with:
+
+```sh
+PYTHONPATH=bench python3 -m schedule_probe.native_capture "$CAPTURE_DIR"
+```
+
+The strict reader checks raw/command receipts and classifies `witness`, `cut`,
+`unrun` and `wrong answer`. Exit 124/137 and address-cap allocation failures are
+cuts, never witnesses. `native-report.json` exposes every cut, unrun command and
+unexpected answer for reporting to the architect before preflight. Real bounded
+attempts over 1 second wall in `P2-R5-bounded` or `P2-R9` also require that report;
+1 second is not a changed acceptance rule. The P2 record must attribute the real
+answers and B09/B10's K/boundaries to these native captures.
+[PROBE.md](PROBE.md#guarded-native-oracle-rows-plan-v66) gives the exact commands,
+fuels, output inventories and receipt contract. Synthetic reader tests establish
+none of the real-oracle answers; those remain unverified until D's H1 Job runs.
+
 #### Timeout path capture and reader
 
 P2 runs optional `capture-timeout` last, after immutable core publication.

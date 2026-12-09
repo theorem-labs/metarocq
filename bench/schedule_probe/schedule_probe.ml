@@ -1,6 +1,6 @@
-(* Probe-only capture of the actual extracted convert. Terms and oracle fixtures follow
-   test-suite/eta_cbn_schedule.v's schedule_rows; no scheduling logic is copied here. The
-   gc-* modes (bench/PROBE.md, "GC capture") reuse S3's and S4's inputs. *)
+(* Probe-only capture of the extracted convert and real bounded/full entries.
+   FixtureExport retains eta_cbn_portfolio's individual typing witnesses before
+   extraction erases them. No checker, fuel semantics or probe event is copied. *)
 open Metarocq_template_plugin
 open Metarocq_safechecker_plugin
 open Datatypes
@@ -65,9 +65,9 @@ let direct = ConvNotEnoughFuel (coq_string "schedule-direct-site")
 let nested = LambdaNotConvertibleTypes ([], na, prop, rel0, [], na, prop, rel0,
     ConvNotEnoughFuel (coq_string "schedule-original-site"))
 
-let error_only error : conv_oracle = fun _ _ _ _ _ _ _ _ -> Some error
+let error_only error = FixtureExport.native_error_only_oracle error error
 let unreachable row = error_only (ConvNotEnoughFuel (coq_string (row ^ "-unreachable")))
-let real_oracle = SafeTemplateCheckerEtaConv.eta_conv_oracle cf
+let real_oracle = FixtureExport.native_real_oracle
 
 let case = function
   | "S1" -> empty_ext, unreachable "S1", [], false_ty, false_ty, `Ok
@@ -82,6 +82,25 @@ let case = function
   | "F1" | "F3" | "F7" -> empty_ext, real_oracle, shared_context, rel0, app id rel0, `Ok
   | "F2" -> empty_ext, error_only ordinary, shared_context, rel0, app id rel0, `Ok
   | "F4" -> slow_ext, real_oracle, [], prod_t, prod_u, `Ok
+  | "P2-R1" -> empty_ext, unreachable "P2-R1", [], false_ty, false_ty, `Ok
+  | "P2-R2" -> empty_ext, unreachable "P2-R2", shared_context, rel0, app id rel0, `Ok
+  | "P2-R3" -> slow_ext, FixtureExport.native_real_bounded_error_full direct, [], prod_t, prod_u, `Ok
+  | "P2-R4a" -> slow_ext, FixtureExport.native_bounded_error_real_full ordinary, [], prod_t, prod_u, `Ok
+  | "P2-R4b-direct" ->
+    slow_ext, FixtureExport.native_bounded_error_real_full FixtureExport.native_bounded_direct_error,
+    [], prod_t, prod_u, `Ok
+  | "P2-R4b-nested" ->
+    slow_ext, FixtureExport.native_bounded_error_real_full FixtureExport.native_bounded_nested_fuel,
+    [], prod_t, prod_u, `Ok
+  | "P2-R6" ->
+    empty_ext, FixtureExport.native_error_only_oracle ordinary FixtureExport.native_full_error,
+    [], false_ty, pp, `FinalOrdinary
+  | "P2-R7-direct" ->
+    empty_ext, FixtureExport.native_error_only_oracle FixtureExport.native_bounded_error FixtureExport.native_full_direct_error,
+    [], false_ty, pp, `Fuel "full-direct-site"
+  | "P2-R7-nested" ->
+    empty_ext, FixtureExport.native_error_only_oracle FixtureExport.native_bounded_error FixtureExport.native_full_nested_fuel,
+    [], false_ty, pp, `Fuel "full-nested-site"
   | name -> invalid_arg ("unknown schedule row: " ^ name)
 
 (* One declaration in one checking phase, with the real phase and declaration hooks. [before]
@@ -94,12 +113,18 @@ let check row pb ~before (env, oracle, context, lhs, rhs, expected) =
     ignore (Bet2428_probe.fresh_done ());
     Bet2428_probe.decl_step Bet2428_probe.Make_abstract_env_ext;
     Bet2428_probe.decl_step Bet2428_probe.Check_wf_decl;
-    let result = convert cf implementation env oracle pb context lhs rhs in
+    let result =
+      if row = "P2-R5" then FixtureExport.native_r5_result pb
+      else if row = "P2-R9" then FixtureExport.native_r9_result pb
+      else convert cf implementation env oracle pb context lhs rhs in
     let outcome = match result with
       | Checked_c _ when expected = `Ok -> "Checked"
       | Refused_c (NotCumulSmaller (false, original_env, original_context, t, u, t', u', e))
         when expected = `Ordinary && original_env == env && original_context = context &&
              t = lhs && u = rhs && t' = lhs && u' = rhs && e = ordinary -> "NotCumulSmaller"
+      | Refused_c (NotCumulSmaller (false, original_env, original_context, t, u, t', u', e))
+        when expected = `FinalOrdinary && original_env == env && original_context = context &&
+             t = lhs && u = rhs && t' = lhs && u' = rhs && e = FixtureExport.native_full_error -> "NotCumulSmaller"
       | Refused_c (NotEnoughFuel site) ->
         let site = Caml_bytestring.caml_string_of_bytestring site in
         if expected <> `Fuel site then failwith (row ^ ": unexpected fuel site " ^ site);
@@ -135,12 +160,15 @@ let rec idle_until t =
 let gc_case mode =
   let start = ref Float.nan in
   let mark () = start := Unix.gettimeofday () in
-  let gc_error_oracle ~major ~hold : conv_oracle = fun _ _ _ _ _ _ _ _ ->
+  let pause ~major ~hold () =
     Gc.full_major ();
     idle_until (!start +. gc_due);
     if major then Gc.full_major ();
     idle_until (!start +. gc_due +. hold);
     Some ordinary
+  in
+  let gc_error_oracle ~major ~hold =
+    { real_oracle with oracle_conv_bounded = (fun _ _ _ _ _ _ _ _ -> pause ~major ~hold ()) }
   in
   let slow oracle = slow_ext, oracle, [], prod_t, prod_u, `Ok in
   match mode with
@@ -149,72 +177,23 @@ let gc_case mode =
                           after the phase start, before the declaration" gc_due,
           (fun () -> mark (); Gc.full_major (); idle_until (!start +. gc_due)),
           slow real_oracle)
-  | "gc-oracle" ->
+  | "gc-bounded-oracle" ->
     Some (Printf.sprintf "GC-only, S4 inputs; the GC-only error oracle runs Gc.full_major, idles \
                           until %.1f s after the phase start, runs Gc.full_major, idles %.1f s more, then \
                           answers S4's ordinary error" gc_due gc_hold,
           mark, slow (gc_error_oracle ~major:true ~hold:gc_hold))
-  | "gc-shadow" ->
-    Some (Printf.sprintf "GC-only, S4 inputs at the production short budget; the shadow's error oracle \
-                          collects at %.1f s after phase start and idles %.1f s more" gc_due gc_hold,
-          mark, slow (gc_error_oracle ~major:true ~hold:gc_hold))
+  | "gc-full-oracle" ->
+    let oracle = { (error_only ordinary) with
+      oracle_conv = (fun _ _ _ _ _ _ -> pause ~major:true ~hold:gc_hold ()) } in
+    Some ("GC-only, eta pair, real machine attempts and delayed error-only full field",
+          mark, (FixtureExport.native_schedule_X, oracle, FixtureExport.native_eta_context,
+                 FixtureExport.native_rel0, FixtureExport.native_eta, `Ordinary))
   | "gc-full" ->
     Some (Printf.sprintf "GC-only, S4 inputs; the GC-only error oracle runs Gc.full_major, idles \
                           until %.1f s after the phase start, then answers S4's ordinary error" gc_due,
           mark, slow (gc_error_oracle ~major:false ~hold:0.0))
   | _ -> None
 
-(* F5 consumes the factories installed at the two real extracted default_fuel sites.
-   No local implementation of counting fuel, clock or probe event is substituted. *)
-let fuel_cases pb_name =
-  let open PCUICFuelEta in
-  let conversion = PCUICSafeConversionEta.bet2428_counting_fuel
-  and reduction = PCUICSafeReduceEta.bet2428_counting_fuel in
-  let rec consume n fuel =
-    if n > 0 then match fuel with
-      | FuelO -> failwith "unexpected counting-fuel cut"
-      | FuelS k -> if n > 1 then consume (n - 1) (k ())
-  in
-  let sample name f =
-    Bet2428_probe.capture_fuel name (fun () -> f (); None) conv_error_fuel ordinary
-  in
-  List.iter (fun (dimension, make) ->
-    List.iter (fun n ->
-      sample (Printf.sprintf "%s-%d" dimension n) (fun () -> consume n (make ())))
-      [7; 8; 9; 4095; 4096; 4097]) ["conversion", conversion; "reduction", reduction];
-  sample "siblings" (fun () -> match conversion () with
-    | FuelS k -> consume 1 (k ()); consume 1 (k ())
-    | FuelO -> failwith "root fuel cut");
-  sample "nested-reducer" (fun () ->
-    consume 8 (conversion ()); consume 7 (reduction ()); consume 9 (reduction ()));
-  (* A zero limit cuts at entry: the thunk, which would request fuel, never runs. *)
-  Bet2428_probe.capture_fuel ~limit:0.0 "entry-cut"
-    (fun () -> consume 5 (conversion ()); failwith "entry-cut thunk ran") conv_error_fuel ordinary;
-  (* Inactive factories must remain unbounded and must not mutate a closed attempt. *)
-  consume 4097 (conversion ()); consume 4097 (reduction ());
-  List.iter (fun (name, exn) ->
-    (match Bet2428_probe.capture_fuel name (fun () -> raise exn) conv_error_fuel ordinary with
-     | () -> failwith "oracle exception was swallowed"
-     | exception e when e == exn -> ());
-    sample ("after-" ^ name) (fun () -> consume 7 (conversion ())))
-    ["exception", Exit; "critical", Sys.Break];
-  (* Burn real CPU only after 4,095 requests. The next timer check is request 4,096.
-     Return success after FuelO, exactly the caught-fuel case for cut dominance. *)
-  Bet2428_probe.capture_fuel ~limit:0.1 "caught-cut" (fun () ->
-    let rec until_boundary n fuel = match fuel with
-      | FuelO -> failwith "cut before timer boundary"
-      | FuelS k ->
-        if n < 4095 then until_boundary (n + 1) (k ())
-        else begin
-          let start = Sys.time () in
-          while Sys.time () -. start < 0.2 do () done;
-          (match k (), k () with FuelO, FuelO -> () | _ -> failwith "cut was not sticky")
-        end
-    in
-    until_boundary 1 (conversion ());
-    None) conv_error_fuel ordinary;
-  consume 4097 (conversion ()); consume 4097 (reduction ());
-  Printf.printf "F5 %s Checked\n%!" pb_name
 
 (* Supplemental native identity capture: include unprinted syntactic conversions and
    repeated inputs in one declaration. Expected keys are computed independently of
@@ -291,17 +270,87 @@ let sampling_cases pb =
        "final", Bet2428_probe.Conversion_end, [], false_ty, false_ty];
     Bet2428_probe.decl_end true)
 
+let rec nat_of_int n = if n = 0 then O else S (nat_of_int (n - 1))
+let pb_name pb = if pb = Conv then "Conv" else "Cumul"
+let default_bound = 4611686018427387904L
+let nested_fuel = function ConvNotEnoughFuel _ -> false | e -> conv_error_fuel e <> None
+
+let direct_entry row pb sample conv_bound red_bound f =
+  let result =
+    if Bet2428_probe.on then
+      Bet2428_probe.capture_bounded_entry ~sample:(row ^ "/" ^ sample) ~pb:(pb_name pb)
+        ~conv_bound ~red_bound f conv_error_fuel nested_fuel
+    else f () in
+  let answer = match result with None -> "accepted" | Some e ->
+    if conv_error_fuel e = None then "error" else "fuel" in
+  Printf.printf "%s %s %s %s\n%!" row (pb_name pb) sample answer;
+  result
+
+let reduction_site row =
+  let rec find names sites = match names, sites with
+    | name :: names, site :: sites -> if name = row then site else find names sites
+    | _ -> invalid_arg ("unknown reduction entry: " ^ row) in
+  find ["B01"; "B02"; "B03"; "B04"; "B05"; "B06"; "B07";
+        "B08"; "B09"; "B10"; "B11"; "B12"; "B13"; "B14"]
+    FixtureExport.native_all_reduction_sites
+
+let entry_case row pb sample k =
+  if row = "P2-R5-bounded" then
+    ignore (direct_entry row pb "main" 1278L 1760L (fun () -> FixtureExport.native_eta_bounded_result pb))
+  else if row = "P2-R8" then
+    ignore (direct_entry row pb "main" 32L 5L (fun () -> FixtureExport.native_r8_result pb))
+  else begin
+    let site = reduction_site row in
+    let bounded sample n =
+      direct_entry row pb sample 128L (Int64.of_int n)
+        (fun () -> FixtureExport.native_entry_result_nat site pb (nat_of_int n)) in
+    let search () =
+      let rec loop n first =
+        if n = 128 then match first with
+          | Some k when k > 0 -> Printf.printf "%s %s K %d\n%!" row (pb_name pb) k; k
+          | _ -> failwith (row ^ ": no positive native K in 0..127")
+        else
+          let result = bounded ("search/" ^ string_of_int n) n in
+          let first = match first, result with None, None -> Some n | _ -> first in
+          loop (n + 1) first in
+      loop 0 None in
+    let at sample k = match sample with
+      | "K-1" -> ignore (bounded sample (k - 1))
+      | "K" -> ignore (bounded sample k)
+      | "K+1" -> ignore (bounded sample (k + 1))
+      | "default" -> ignore (direct_entry row pb sample 128L default_bound
+          (fun () -> FixtureExport.native_entry_default_result site pb))
+      | "full" -> ignore (direct_entry row pb sample default_bound default_bound
+          (fun () -> FixtureExport.native_entry_full_result site pb))
+      | _ -> invalid_arg "expected search, K-1, K, K+1, default or full" in
+    if sample = "search" then ignore (search ())
+    else if sample = "main" then begin
+      let k = search () in
+      List.iter (fun sample -> at sample k) ["K-1"; "K"; "K+1"; "default"; "full"]
+    end else if k > 0 && k < 128 then at sample k
+    else invalid_arg "boundary command requires native K in 1..127"
+  end
+
+let run row pb sample k =
+  if row = "P2-R5" || row = "P2-R9" then
+    (* The tuple supplies only the declaration harness; the typed wrapper is called in check. *)
+    check row pb ~before:ignore
+      (FixtureExport.native_schedule_X, real_oracle, [], false_ty, false_ty, `Ok)
+  else if row = "P2-R5-bounded" || row = "P2-R8" ||
+          (String.length row = 3 && row.[0] = 'B') then entry_case row pb sample k
+  else if row = "identity" then identity_cases pb
+  else if row = "sampling-ok" || row = "sampling-fail" then sampling_cases pb
+  else match gc_case row with
+    | Some (note, before, inputs) ->
+      Printf.printf "%s %s: %s\n%!" row (pb_name pb) note;
+      check row pb ~before inputs
+    | None -> check row pb ~before:ignore (case row)
+
 let () =
   Printexc.record_backtrace true;
+  let parse_pb = function "Conv" -> Conv | "Cumul" -> Cumul | _ -> invalid_arg "expected Conv or Cumul" in
   match Array.to_list Sys.argv with
-  | [_; row; pb_name] ->
-    let pb = match pb_name with "Conv" -> Conv | "Cumul" -> Cumul | _ -> invalid_arg "expected Conv or Cumul" in
-    if row = "F5" then fuel_cases pb_name
-    else if row = "identity" then identity_cases pb
-    else if row = "sampling-ok" || row = "sampling-fail" then sampling_cases pb
-    else (match gc_case row with
-      | Some (note, before, inputs) ->
-        Printf.printf "%s %s: %s\n%!" row pb_name note;
-        check row pb ~before inputs
-      | None -> check row pb ~before:ignore (case row))
-  | _ -> invalid_arg "usage: schedule_probe ROW (Conv|Cumul)"
+  | [_; row; pb] -> run row (parse_pb pb) "main" 0
+  | [_; row; pb; sample] -> run row (parse_pb pb) sample 0
+  | [_; row; pb; sample; k] -> run row (parse_pb pb) sample (int_of_string k)
+  | _ -> invalid_arg "usage: schedule_probe ROW (Conv|Cumul) [SAMPLE [K]]"

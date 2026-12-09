@@ -116,6 +116,26 @@ Definition native_r8_result pb :=
     native_r8_cfu native_r8_rfu nil pb
     native_r8_t eta_cbn_portfolio.r8_ht native_r8_u eta_cbn_portfolio.r8_hu.
 
+(* Keep well-typedness at the real calls, before extraction erases the proofs.
+   These are computational entries, not references to removed Rocq computations. *)
+Definition native_eta_bounded_result pb :=
+  SafeTemplateCheckerEtaConv.eta_oracle_conv_bounded native_impl native_schedule_X
+    PCUICTypeCheckerEta.bounded_oracle_conv_fuel PCUICTypeCheckerEta.bounded_oracle_red_fuel
+    native_eta_context pb native_rel0 eta_cbn_portfolio.schedule_heta_l
+    native_eta eta_cbn_portfolio.schedule_heta_r.
+Definition native_r5_result pb :=
+  PCUICTypeCheckerEta.convert native_impl native_schedule_X
+    (CO := eta_cbn_portfolio.bounded_error_real_full eta_cbn_portfolio.schedule_ordinary_error)
+    pb native_eta_context native_rel0 native_eta
+    eta_cbn_portfolio.schedule_heta_l eta_cbn_portfolio.schedule_heta_r.
+Definition native_r9_X := eta_cbn_portfolio.r9_X.
+Definition native_r9_t := eta_cbn_portfolio.r9_t.
+Definition native_r9_u := eta_cbn_portfolio.r9_u.
+Definition native_r9_result pb :=
+  PCUICTypeCheckerEta.convert native_impl native_r9_X
+    (CO := native_real_oracle) pb nil native_r9_t native_r9_u
+    eta_cbn_portfolio.r9_ht eta_cbn_portfolio.r9_hu.
+
 Definition native_cfu_t := eta_cbn_portfolio.cfu_t.
 Definition native_rfu_t := eta_cbn_portfolio.rfu_t.
 Definition native_cfu_result := eta_cbn_portfolio.cfu_result.
@@ -146,6 +166,10 @@ Definition native_entry_full_result s pb :=
     (eta_cbn_portfolio.entry_Γ f) pb
     (eta_cbn_portfolio.entry_t f) (eta_cbn_portfolio.entry_ht f)
     (eta_cbn_portfolio.entry_u f) (eta_cbn_portfolio.entry_hu f).
+Definition native_entry_result_nat s pb (n : nat) :=
+  eta_cbn_portfolio.entry_result s pb (PCUICFuelEta.fuel_of_N (N.of_nat n)).
+Definition native_entry_default_result s pb :=
+  eta_cbn_portfolio.entry_result s pb PCUICFuelEta.default_fuel.
 
 Definition native_cbn_why_name := eta_cbn_portfolio.cbn_why_name.
 Definition native_conversion_error_name := eta_cbn_portfolio.conversion_error_name.
@@ -173,11 +197,13 @@ Separate Extraction
   native_ignore_X native_r8_arg_l native_r8_arg_r native_r8_t native_r8_u
   native_r8_cfu native_r8_rfu native_r8_cfu_N native_r8_rfu_N
   native_r8_arg_result native_r8_result
+  native_eta_bounded_result native_r5_result native_r9_X native_r9_t native_r9_u native_r9_result
   native_cfu_t native_rfu_t native_cfu_result native_rfu_result native_cfu_K native_rfu_K
   native_cfu_full_result native_rfu_full_result
   native_all_reduction_sites native_reduction_fixture_at native_reduction_site_name
   native_entry_result native_entry_K native_entry_X native_entry_context native_entry_t native_entry_u
-  native_entry_full_result native_cbn_why_name native_conversion_error_name
+  native_entry_full_result native_entry_result_nat native_entry_default_result
+  native_cbn_why_name native_conversion_error_name
   native_beta_iota native_O native_budget_answers native_budget_K
   native_budget_shared_context native_budget_shared_t native_budget_shared_u
   native_budget_shared_answers native_budget_shared_K.

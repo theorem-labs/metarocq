@@ -32,9 +32,11 @@ CAPTURE_DIR ?= /scratch/out/schedule-probe
 override CAPTURE_DIR := $(abspath $(CAPTURE_DIR))
 ROWS = P2-R1 P2-R2 P2-R3 P2-R4a P2-R4b-direct P2-R4b-nested P2-R5 P2-R6 P2-R7-direct P2-R7-nested P2-R9
 # These rows call the real oracle_conv_bounded directly, not the convert schedule.
-BOUNDED_ENTRY_ROWS = P2-R8 B01 B02 B03 B04 B05 B06 B07 B08 B09 B10 B11 B12 B13 B14
+BOUNDED_ENTRY_ROWS = P2-R5-bounded P2-R8 B01 B02 B03 B04 B05 B06 B07 B08 B09 B10 B11 B12 B13 B14
+# Every command of these rows, including search/parity/mutant reruns, uses native_capture.py.
+GUARDED_ROWS = P2-R5 P2-R5-bounded P2-R8 P2-R9 B09 B10
 # The sources whose sha256 each capture records in source-sha256.txt.
-CAPTURE_SOURCES = schedule_probe.ml FixtureExport.v export_fixtures.sh Makefile \
+CAPTURE_SOURCES = schedule_probe.ml FixtureExport.v export_fixtures.sh Makefile native_capture.py ../timeout_path.py ../probe_read.py \
   ../../test-suite/eta_cbn_portfolio.v \
   $(foreach unit,$(FIXTURE_STEMS),$(addprefix $(FIXTURE_NATIVE_DIR)/$(unit).,ml mli)) \
   ../../safechecker-plugin/probe_patch.py \
@@ -86,7 +88,7 @@ capture_parity() { \
 }
 endef
 
-.PHONY: capture capture-gc capture-timeout fixture-export
+.PHONY: capture capture-guarded capture-gc capture-timeout fixture-export
 
 # Debug information belongs only to the capture harness's controlled exception origin.
 schedule_probe.exe: schedule_probe.ml Makefile ../../safechecker-plugin/src/metarocq_safechecker_plugin.cmxa fixture-export/export.ok $(FIXTURE_UNITS)
@@ -115,7 +117,7 @@ capture: schedule_probe.exe
 	  capture_command "$(CAPTURE_DIR)/tiny" "$(CAPTURE_DIR)"; \
 	  test $$rc = 0 || { $(CAPTURE_RAW_SHA256); exit 1; }
 	@commands="$(CAPTURE_DIR)/commands.txt"; $(CAPTURE_SHELL_HELPERS); \
-	failed=0; for row in $(ROWS) $(BOUNDED_ENTRY_ROWS); do for pb in Conv Cumul; do \
+	failed=0; for row in $(filter-out $(GUARDED_ROWS),$(ROWS) $(BOUNDED_ENTRY_ROWS)); do for pb in Conv Cumul; do \
 	  stem="$(CAPTURE_DIR)/$$row-$$pb"; \
 	  cmd="$(CAPTURE_ENV) BET2428_CAPTURE_SHORT_STEPS=1000000 ./schedule_probe.exe $$row $$pb"; \
 	  capture_command "$$stem"; test $$rc = 0 || failed=1; \
@@ -165,7 +167,16 @@ capture: schedule_probe.exe
 	  capture_command "$$stem"; test $$rc = 0 || failed=1; \
 	done; done; \
 	$(CAPTURE_RAW_SHA256); hashes=$$?; \
-	test $$failed = 0 && test $$hashes = 0
+	early_failed=$$failed; if [ $$hashes != 0 ]; then early_failed=1; fi; \
+	block=""; if [ $$early_failed != 0 ]; then block="earlier native capture failed"; fi; \
+	BET2428_NATIVE_BLOCK_REASON="$$block" PYTHONPATH="$(abspath ..)" python3 -c \
+	  'import os; from pathlib import Path; from schedule_probe.native_capture import capture_guarded; raise SystemExit(capture_guarded(Path("$(abspath ../..)"), Path("$(CAPTURE_DIR)"), os.environ))'; native_rc=$$?; \
+	test $$early_failed = 0 && test $$native_rc = 0
+
+# Mutant/parity reruns use the same guarded runner and a fresh immutable capture/upload directory.
+capture-guarded: schedule_probe.exe
+	@PYTHONPATH="$(abspath ..)" python3 -c \
+	  'import os; from pathlib import Path; from schedule_probe.native_capture import capture_guarded; raise SystemExit(capture_guarded(Path("$(abspath ../..)"), Path("$(CAPTURE_DIR)"), os.environ))'
 
 capture-gc: schedule_probe.exe
 	@test "$$BET2428_PROBE" = 1 && test "$$BET2428_PROBE_ALL" = 1

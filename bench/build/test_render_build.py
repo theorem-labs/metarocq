@@ -1542,6 +1542,7 @@ def test_p2_runs_exact_comparison_named_targets_both_captures_and_format6_checks
         'phase() { echo "$1" >> "$OUT/phases"; }\n'
         f'python3() {{ echo "$*" >> "$OUT/calls"; return {comparison_rc}; }}\n'
         'make() { echo "PROBE=$BET2428_PROBE ALL=$BET2428_PROBE_ALL make $*" >> "$OUT/calls"; }\n'
+        'p2_native_prepare() { :; }\n'
         'p1_run() { echo "$*" >> "$OUT/calls"; P1_RC=0; '
         'if [ "$1" = python-checks ]; then printf "%s\\n%s\\n" "$BET2428_FORMAT6_CAPTURE" '
         '"$BET2428_FORMAT6_GC_CAPTURE" > "$OUT/capture-env"; fi; }\n'
@@ -1732,3 +1733,51 @@ def test_p2_checkpoint_preflight_retains_receipts_before_compilation(tmp_path, f
     assert (out / "gt-checkpoint/inputs.txt").is_file()
     assert (out / "gt-checkpoint/restore.log").is_file()
     assert (out / "compiled").exists() == (expected == 0)
+
+
+def test_p2_native_archive_and_clock_precede_capture():
+    text = script("build.sh")
+    main = _block(text, "main() {\n", "\n# Optional evidence")
+    assert main.index("p2_native_prepare") < main.index("phase schedule-capture")
+    prepare = _block(text, "p2_native_prepare() {\n", "\nmain() {")
+    assert "pack_install" in prepare
+    assert "BET2428_NATIVE_UPLOAD_PREFIX" in prepare
+    assert "job-created.json" in prepare and "created/${BET2428_INTENT}.json" in prepare
+    assert "optional_timeout_capture" not in main
+    makefile = (Path(__file__).resolve().parents[1] / "schedule_probe/Makefile").read_text()
+    capture = _block(makefile, "capture: schedule_probe.exe\n", "\ncapture-guarded:")
+    assert capture.index("$(CAPTURE_RAW_SHA256)") < capture.rindex("capture_guarded")
+
+
+def test_p2_native_upload_failure_stops_next_command(tmp_path, monkeypatch):
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from schedule_probe import native_capture as nc
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    def failed_upload(path, prefix):
+        raise nc.tp.Refused("upload failed")
+    monkeypatch.setattr(nc, "upload_file", failed_upload)
+    monkeypatch.setattr(nc, "memory_gate", lambda: {"allowed": False, "reason": "unknown memory"})
+    monkeypatch.setattr(nc.time, "time_ns", lambda: 1000_000_000_000)
+    spec = {"row": "P2-R5", "pb": "Conv", "sample": "main", "k": None, "off": False}
+    record = nc.capture_command(tmp_path, capture, spec, {}, {"error": "no clock"}, "gs://b/native")
+    assert record["upload_error"] == "upload failed"
+    assert record["state"] == "unrun"
+    assert (capture / "P2-R5-Conv.record.json").exists()
+
+
+def test_p2_native_prepare_packages_before_manager_readback(tmp_path):
+    prepare = _block(script("build.sh"), "p2_native_prepare() {\n", "\nmain() {")
+    program = (
+        "pack_install() { echo packed >> \"$OUT/order\"; }\n"
+        "timeout() { echo readback >> \"$OUT/order\"; printf '{}\\n' > \"$8\"; }\n"
+        f"{prepare}\n"
+        f"OUT={shlex.quote(str(tmp_path))} DEST=gs://b/d HOSTNAME=pod BET2428_REPORTS=reports/ BET2428_INTENT=0123456789ab\n"
+        'p2_native_prepare\nprintf "%s\\n%s\\n" "$BET2428_NATIVE_ARCHIVE" "$BET2428_NATIVE_UPLOAD_PREFIX"\n'
+    )
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30,
+                          stdin=subprocess.DEVNULL, env={"PATH": os.environ["PATH"]})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (tmp_path / "order").read_text() == "packed\nreadback\n"
+    assert done.stdout == "/scratch/metarocq.tar.gz\ngs://b/d/native-captures/pod\n"

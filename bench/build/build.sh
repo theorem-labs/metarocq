@@ -230,6 +230,31 @@ p1_checkpoint() (
     --sha256 "$GT_CHECKPOINT_SHA256" --commit "$GT_CHECKPOINT_COMMIT" --out "$BET2428_GT_E68F" || return 38
 )
 
+# Package the installed build once. P2 needs this archive before its risky native rows.
+pack_install() {
+  find /opt/opam-root -xdev -printf '%y %p\n' | LC_ALL=C sort > "$OUT/after.lst"
+  LC_ALL=C comm -13 "$OUT/before.lst" "$OUT/after.lst" > "$OUT/added.lst"
+  cut -d' ' -f2- "$OUT/added.lst" | LC_ALL=C sort > /scratch/added.paths
+  find /opt/opam-root -xdev -newer /scratch/stamp ! -type d -printf '%p\n' | LC_ALL=C sort > /scratch/newer.paths
+  LC_ALL=C comm -23 /scratch/newer.paths /scratch/added.paths > "$OUT/modified.lst"
+  echo "added entries: $(wc -l < "$OUT/added.lst") (by type: $(cut -c1 "$OUT/added.lst" | sort | uniq -c | tr '\n' ' '))"
+  echo "pre-existing files changed by the install: $(wc -l < "$OUT/modified.lst")"
+  cat /scratch/added.paths "$OUT/modified.lst" | cut -c2- > /scratch/pack.paths
+  tar -C / --no-recursion -czf /scratch/metarocq.tar.gz -T /scratch/pack.paths || return 40
+  ( cd /scratch && sha256sum metarocq.tar.gz ) > "$OUT/metarocq.tar.gz.sha256" || return 40
+}
+
+p2_native_prepare() {
+  pack_install || return $?
+  export BET2428_NATIVE_ARCHIVE=/scratch/metarocq.tar.gz
+  export BET2428_NATIVE_UPLOAD_PREFIX="$DEST/native-captures/$HOSTNAME"
+  export BET2428_NATIVE_READBACK_URI="gs://theorem-build-io/${BET2428_REPORTS}created/${BET2428_INTENT}.json"
+  mkdir -p "$OUT/schedule-probe" || return 38
+  timeout --foreground --kill-after=5 25 python3 /scratch/gcs.py get "$BET2428_NATIVE_READBACK_URI" \
+    "$OUT/schedule-probe/job-created.json" > "$OUT/schedule-probe/readback.log" 2>&1 \
+    || : > "$OUT/schedule-probe/job-created.json"
+}
+
 main() {
   phase start
   echo "pod=$HOSTNAME node=${NODE_NAME:-unknown} host=$HOST checker=$CHECKER commit=$COMMIT patch=$PATCH image_digest=$IMAGE_DIGEST jobs=$JOBS"
@@ -439,6 +464,8 @@ main() {
     done
     [ "$checks_failed" = 0 ] || return 38
 
+    # The runner uploads this archive and earlier rows, with hashes, before P2-R5.
+    if [ "${P2_CAPTURE-}" = 1 ]; then p2_native_prepare || return $?; fi
     phase schedule-capture
     mkdir -p "$OUT/schedule-probe" "$OUT/schedule-probe-gc" || return 38
     BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture CAPTURE_DIR=/scratch/out/schedule-probe \
@@ -480,18 +507,7 @@ main() {
   fi
 
   phase pack
-  find /opt/opam-root -xdev -printf '%y %p\n' | LC_ALL=C sort > "$OUT/after.lst"
-  LC_ALL=C comm -13 "$OUT/before.lst" "$OUT/after.lst" > "$OUT/added.lst"
-  cut -d' ' -f2- "$OUT/added.lst" | LC_ALL=C sort > /scratch/added.paths
-  find /opt/opam-root -xdev -newer /scratch/stamp ! -type d -printf '%p\n' | LC_ALL=C sort > /scratch/newer.paths
-  LC_ALL=C comm -23 /scratch/newer.paths /scratch/added.paths > "$OUT/modified.lst"
-  echo "added entries: $(wc -l < "$OUT/added.lst") (by type: $(cut -c1 "$OUT/added.lst" | sort | uniq -c | tr '\n' ' '))"
-  echo "pre-existing files changed by the install: $(wc -l < "$OUT/modified.lst")"; head -20 "$OUT/modified.lst"
-  echo "added top-level dirs:"; sed 's|^/opt/opam-root/harness/||' /scratch/added.paths | cut -d/ -f1-3 | sort | uniq -c | sort -rn | head -20
-  cat /scratch/added.paths "$OUT/modified.lst" | sed 's|^/||' > /scratch/pack.paths
-  tar -C / --no-recursion -czf /scratch/metarocq.tar.gz -T /scratch/pack.paths || return 40
-  ( cd /scratch && sha256sum metarocq.tar.gz ) > "$OUT/metarocq.tar.gz.sha256"
-  echo "tarball: $(stat -c %s /scratch/metarocq.tar.gz) bytes, $(tar -tzf /scratch/metarocq.tar.gz | wc -l) members, sha256 $(cut -d' ' -f1 "$OUT/metarocq.tar.gz.sha256")"
+  if [ "${P2_CAPTURE-}" != 1 ]; then pack_install || return $?; fi
 
   phase cmxs
   grep '/metarocq_safechecker_plugin\.cmxs$' /scratch/added.paths | while read -r p; do sha256sum "$p"; done > "$OUT/cmxs.txt"

@@ -1582,6 +1582,122 @@ def read_native_capture(output_text: object) -> dict:
             "open_phases": fold.open_phases, "gc_lines": fold.gc_lines, "lost_lines": fold.lost_lines, **fold.extra}
 
 
+def classify_portfolio_row(row, pb, stdout, stderr, exit_code, *, sample="main", k=None, unrun_reason=None):
+    """Classify P2's retained native commands, not benchmark runs or Rocq witnesses.
+
+    A cut is evidence of an ending only. The one-second threshold reports a measurement;
+    it never changes a completed witness into a failure.
+    """
+    entry = row in ("P2-R5-bounded", "P2-R8", "B09", "B10")
+    result = {"row": row, "pb": pb, "sample": sample, "mode": "bounded-entry" if entry else "schedule",
+              "classification": "wrong answer", "cut_kind": None, "attempts": [],
+              "bounded_wall_seconds": None, "report_triggers": [], "reason": None}
+    if unrun_reason is not None:
+        result.update(classification="unrun", reason=unrun_reason)
+    elif exit_code in (124, 137):
+        result.update(classification="cut", cut_kind="time", reason=f"exit {exit_code}")
+    elif any(word in stderr.lower() for word in
+             ("out_of_memory", "out of memory", "cannot allocate memory", "address space limit",
+              "std::bad_alloc", "failed to allocate")):
+        result.update(classification="cut", cut_kind="memory", reason=f"allocation failure (exit {exit_code})")
+    else:
+        try:
+            if row not in ("P2-R5", "P2-R5-bounded", "P2-R8", "P2-R9", "B09", "B10") or pb not in ("Conv", "Cumul"):
+                raise Refused("unknown native row or conversion problem")
+            if type(exit_code) is not int or exit_code != 0:
+                raise Refused(f"unexpected exit {exit_code}")
+            read = read_native_capture(stderr)
+            if (read["format"] != 6 or not read["probe"]["capture"] or not read["probe"]["all"] or
+                    read["lost_lines"] or read["open_phases"]):
+                raise Refused("not a complete observed format-6 capture")
+            for field, expected in (("short_steps", 1_000_000), ("bounded_conv_fuel", 1278),
+                                    ("bounded_red_fuel", 1760), ("full_steps", 4_000_000_000),
+                                    ("full_conv_fuel", 2**62), ("full_red_fuel", 2**62)):
+                if read["probe"][field] != expected:
+                    raise Refused(f"wrong native header {field}")
+            if entry:
+                if read["declarations"] or read["outside_conversions"]:
+                    raise Refused("direct entry contains schedule conversions")
+                entries = read["bounded_entries"]
+                samples = [e["sample"] for e in entries]
+                if row in ("B09", "B10") and sample == "search":
+                    match = re.search(rf"^{row} {pb} K ([1-9][0-9]*)\n?$", stdout, re.MULTILINE)
+                    if match is None or not 0 < int(match[1]) < 128:
+                        raise Refused("native search did not find K in 1..127")
+                    k = int(match[1])
+                    expected_samples = [f"{row}/search/{n}" for n in range(128)]
+                    bounds = [(128, n) for n in range(128)]
+                    answers = [e["oracle"]["answer"] for e in entries]
+                    if len(answers) != 128 or answers[k] != "accepted" or "accepted" in answers[:k]:
+                        raise Refused("search does not identify the first success over 0..127")
+                    expected_stdout = "".join(f"{row} {pb} search/{n} {a}\n" for n, a in enumerate(answers))
+                    expected_stdout += f"{row} {pb} K {k}\n"
+                    result["k"] = k
+                else:
+                    expected_samples = [row + "/" + sample]
+                    if row in ("B09", "B10"):
+                        if type(k) is not int or not 0 < k < 128:
+                            raise Refused("missing native search K")
+                        red = {"K-1": k - 1, "K": k, "K+1": k + 1, "default": 2**62, "full": 2**62}.get(sample)
+                        if red is None:
+                            raise Refused("unknown boundary sample")
+                        bounds = [(2**62 if sample == "full" else 128, red)]
+                    else:
+                        bounds = [(32, 5) if row == "P2-R8" else (1278, 1760)]
+                    expected_stdout = f"{row} {pb} {sample} {entries[0]['oracle']['answer']}\n" if entries else ""
+                if samples != expected_samples or any(e["pb"] != pb for e in entries):
+                    raise Refused("missing, extra or reordered bounded-entry samples")
+                attempts = [e["oracle"] for e in entries]
+                for a, (conv, red) in zip(attempts, bounds):
+                    if (a["conv_fuel_bound"], a["red_fuel_bound"]) != (conv, red):
+                        raise Refused("wrong direct-entry fuels")
+                if row == "P2-R8" and not (attempts[0]["answer"] == "accepted" and
+                                           attempts[0]["caught_exhaustion"] and
+                                           attempts[0]["conv_fuel_o_hits"] + attempts[0]["red_fuel_o_hits"] > 0):
+                    raise Refused("R8 must catch inner exhaustion and succeed in the same invocation")
+                if row in ("B09", "B10") and sample != "search":
+                    a = attempts[0]
+                    if sample == "K-1":
+                        if a["answer"] != "fuel" or a["why"] != f"isconv_prog Fix {1 if row == 'B09' else 2}" or a["nested_fuel"]:
+                            raise Refused("boundary predecessor did not fail at its physical reducer site")
+                    elif a["answer"] != "accepted":
+                        raise Refused("boundary or full-default oracle did not accept")
+                if row == "P2-R5-bounded":
+                    result["bounded_wall_seconds"] = attempts[0]["seconds"]
+            else:
+                decls = read["declarations"]
+                if (len(decls) != 1 or decls[0]["end_line"] is None or decls[0]["result"] != "ok" or
+                        read["outside_conversions"] or read["bounded_entries"] or len(decls[0]["conversions"]) != 1):
+                    raise Refused("expected one complete schedule conversion")
+                call = decls[0]["conversions"][0]
+                attempts = call["attempts"]
+                if call["result"] != "ok" or attempts[2]["answer"] != "error":
+                    raise Refused("expected bounded ordinary error and final Checked")
+                if row == "P2-R5":
+                    if ([a["stage"] for a in attempts] != list(STAGES_BY_FORMAT[6]) or
+                            attempts[1]["answer"] != "CbnNoRule" or attempts[3]["answer"] != "CbnNoRule" or
+                            attempts[4]["answer"] != "accepted"):
+                        raise Refused("R5 did not reach the real full oracle after both CbnNoRule answers")
+                else:
+                    if attempts[1]["answer"] != "CbnFail" or attempts[1]["why"] != "CbnWSteps":
+                        raise Refused("R9 short machine did not exhaust")
+                    if call["stage"] not in ("full-machine", "full-oracle"):
+                        raise Refused("R9 did not fall through in schedule order")
+                    result["bounded_wall_seconds"] = attempts[2]["seconds"]
+                expected_stdout = f"{row} {pb} Checked\n"
+            result["attempts"] = attempts
+            if stdout != expected_stdout:
+                raise Refused("stdout does not agree with the observed answer")
+            result["classification"] = "witness"
+        except (Refused, IndexError, KeyError) as error:
+            result["reason"] = str(error)
+    if result["classification"] != "witness":
+        result["report_triggers"].append(f"{row} {pb} {sample}: {result['classification']}: {result['reason']}")
+    if result["bounded_wall_seconds"] is not None and result["bounded_wall_seconds"] > 1:
+        result["report_triggers"].append(f"{row} {pb}: real bounded attempt exceeded 1 s wall")
+    return result
+
+
 def _quoted(lines: list[str], declaration: Mapping) -> str:
     """The probe line that holds a stopped declaration's stuck constants: its end line, else its last gc line."""
     number = declaration["end_line"] or (declaration["last_gc"] or {}).get("line")

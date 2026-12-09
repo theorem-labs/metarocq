@@ -2076,3 +2076,328 @@ def test_portfolio_fuel_entry_rows(case):
     w.add("convert", c)
     with pytest.raises(pr.Refused):
         pr.read_native_capture(w.text())
+
+
+def native_row_stream(row="P2-R5", *, seconds=0.125, answer="accepted", caught=False):
+    """Synthetic native-row contracts; these are not real-oracle evidence."""
+    w = PortfolioLines(capture=True)
+    if row in ("P2-R5-bounded", "P2-R8"):
+        a = portfolio_attempt("bounded-entry", answer, caught=caught)
+        if row == "P2-R8":
+            a.update(conv_fuel_bound=32, red_fuel_bound=5)
+        a["seconds"] = seconds
+        w.add("bounded-entry", {"mode": "bounded-entry", "sample": row + "/main", "pb": "Conv", "oracle": a})
+        return w.text(), f"{row} Conv main {answer}\n"
+    c = portfolio_call("full-machine" if row == "P2-R9" else "full-oracle", bounded="error")
+    if row == "P2-R9":
+        c["attempts"][1].update(answer="CbnFail", why="CbnWSteps", steps=1_000_000)
+    c["attempts"][2]["seconds"] = seconds
+    c["s"] = sum(a["seconds"] for a in c["attempts"])
+    c["oracle_s"] = sum(a["seconds"] for a in c["attempts"] if a["stage"].endswith("oracle"))
+    w.phase_start("checking")
+    w.decl_start(c["decl"], c["pos"])
+    w.add("convert", c)
+    w.decl_end(c["decl"], c["pos"], calls=[c])
+    w.phase_end("checking")
+    return w.text(), f"{row} Conv Checked\n"
+
+
+@pytest.mark.parametrize("row", ["P2-R5", "P2-R5-bounded", "P2-R8", "P2-R9"])
+def test_native_rows_require_actual_path_and_answer(row):
+    stderr, stdout = native_row_stream(row, caught=row == "P2-R8")
+    result = pr.classify_portfolio_row(row, "Conv", stdout, stderr, 0)
+    assert result["classification"] == "witness"
+    assert result["report_triggers"] == []
+    assert pr.classify_portfolio_row(row, "Conv", stdout.replace("Checked", "Refused").replace(
+        "accepted", "error"), stderr, 0)["classification"] == "wrong answer"
+    if row == "P2-R8":
+        stderr, stdout = native_row_stream(row)
+        assert pr.classify_portfolio_row(row, "Conv", stdout, stderr, 0)["classification"] == "wrong answer"
+
+
+@pytest.mark.parametrize("code,text,kind", [
+    (124, "", "time"), (137, "", "time"), (2, "Fatal error: exception Out_of_memory\n", "memory"),
+    (2, "cannot allocate memory\n", "memory"), (139, "address space limit\n", "memory"),
+])
+def test_native_cut_never_counts_as_witness(code, text, kind):
+    result = pr.classify_portfolio_row("P2-R5", "Conv", "", text, code)
+    assert result["classification"] == "cut" and result["cut_kind"] == kind
+    assert result["report_triggers"]
+
+
+def test_native_unrun_and_unexpected_answer_report():
+    result = pr.classify_portfolio_row("P2-R9", "Conv", "", "", 125, unrun_reason="clock unreadable")
+    assert result["classification"] == "unrun"
+    assert "clock unreadable" in result["report_triggers"][0]
+    stderr, stdout = native_row_stream("P2-R5-bounded")
+    result = pr.classify_portfolio_row("P2-R5-bounded", "Conv", stdout, stderr, 1)
+    assert result["classification"] == "wrong answer" and result["report_triggers"]
+
+
+@pytest.mark.parametrize("row", ["P2-R5-bounded", "P2-R9"])
+@pytest.mark.parametrize("seconds,trigger", [(1.0, False), (1.000001, True)])
+def test_native_shipping_bounded_one_second_is_report_only(row, seconds, trigger):
+    stderr, stdout = native_row_stream(row, seconds=seconds)
+    result = pr.classify_portfolio_row(row, "Conv", stdout, stderr, 0)
+    assert result["classification"] == "witness"
+    assert bool(result["report_triggers"]) == trigger
+    assert result["bounded_wall_seconds"] == seconds
+
+
+def test_native_b09_b10_entry_boundary_contract():
+    for row, site in (("B09", "isconv_prog Fix 1"), ("B10", "isconv_prog Fix 2")):
+        for sample, red, answer in (("K-1", 13, "fuel"), ("K", 14, "accepted"),
+                                    ("K+1", 15, "accepted"), ("default", 2**62, "accepted"),
+                                    ("full", 2**62, "accepted")):
+            w = PortfolioLines(capture=True)
+            a = portfolio_attempt("bounded-entry", answer)
+            a.update(conv_fuel_bound=2**62 if sample == "full" else 128, red_fuel_bound=red)
+            if answer == "fuel":
+                a["why"] = site
+            w.add("bounded-entry", {"mode": "bounded-entry", "sample": row + "/" + sample,
+                                    "pb": "Conv", "oracle": a})
+            result = pr.classify_portfolio_row(row, "Conv", f"{row} Conv {sample} {answer}\n", w.text(), 0,
+                                               sample=sample, k=14)
+            assert result["classification"] == "witness"
+            assert result["attempts"][0]["cpu_s"] == 0.1
+            assert not result["report_triggers"]
+
+
+@pytest.mark.parametrize("value,allowed", [
+    ("0\n", True), (str(32 * 2**30), True), (str(32 * 2**30 + 1), False),
+    ("", False), ("-1", False), ("1.0", False), ("unreadable", False),
+])
+def test_native_memory_start_guard(tmp_path, monkeypatch, value, allowed):
+    from schedule_probe import native_capture as nc
+    path = tmp_path / "memory.current"
+    path.write_text(value)
+    if value == "unreadable":
+        def unreadable(self, *args, **kwargs):
+            raise PermissionError("memory reading denied")
+        monkeypatch.setattr(Path, "read_text", unreadable)
+    gate = nc.memory_gate(path)
+    assert gate["allowed"] is allowed
+    assert gate["cap_bytes"] == 25769803776
+    assert gate["max_current_bytes"] == 34359738368
+    if value == "unreadable":
+        assert gate["read_error"] == "memory reading denied"
+
+
+@pytest.mark.parametrize("remaining,allowed", [(599, False), (600, True), (601, True)])
+def test_native_time_left_refuses_before_launch(remaining, allowed):
+    from schedule_probe import native_capture as nc
+    clock = {"error": None, "creation_epoch_floor": 0, "deadline_epoch_lower_bound": 14400}
+    gate = nc.tp.row_window(clock, now=14400 - nc.tp.UPLOAD_MARGIN - remaining, limit=nc.ROW_LIMIT)
+    assert gate["allowed"] is allowed and gate["remaining_seconds"] == remaining
+
+
+@pytest.mark.parametrize("refusal", [None, "memory", "clock", "upload"])
+def test_native_command_guards_and_immediate_upload(tmp_path, monkeypatch, refusal):
+    from schedule_probe import native_capture as nc
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    events = []
+    memory = nc.memory_gate(tmp_path / "missing")
+    if refusal != "memory":
+        memory.update(allowed=True, memory_current_bytes=0, read_error=None, reason=None)
+    monkeypatch.setattr(nc, "memory_gate", lambda: memory)
+    monkeypatch.setattr(nc.time, "time_ns", lambda: 1_000_000_000_000)
+    monkeypatch.setattr(nc, "upload_file", lambda path, prefix: events.append(("upload", path.name)))
+    def execute(root, folder, stem, env, command):
+        events.append(("execute", stem))
+        stderr, stdout = native_row_stream()
+        (folder / (stem + ".stderr")).write_text(stderr)
+        (folder / (stem + ".stdout")).write_text(stdout)
+        (folder / (stem + ".limits.txt")).write_text("core_blocks=0\nas_bytes=25769803776\n")
+        return 0
+    monkeypatch.setattr(nc, "execute", execute)
+    clock = {"error": "missing readback"} if refusal == "clock" else {
+        "error": None, "creation_epoch_floor": 0, "deadline_epoch_lower_bound": 14400}
+    spec = {"row": "P2-R5", "pb": "Conv", "sample": "main", "k": None, "off": False}
+    result = nc.capture_command(tmp_path, capture, spec, {}, clock, "gs://bucket/native",
+                                block_reason="earlier upload failed" if refusal == "upload" else None)
+    assert result["state"] == ("completed" if refusal is None else "unrun")
+    assert any(e == ("execute", "P2-R5-Conv") for e in events) == (refusal is None)
+    assert events[-1] == ("upload", "P2-R5-Conv.sha256.txt")
+    assert ("upload", "P2-R5-Conv.record.json") in events
+    assert ("upload", "P2-R5-Conv.stderr") in events
+    command = result["command"]
+    assert command[:5] == ["timeout", "--foreground", "--kill-after=5", "600", "prlimit"]
+    assert "--as=25769803776" in command and "ulimit -c 0" in command[8]
+    if refusal:
+        assert result["exit"] == 125 and result["classification"]["classification"] == "unrun"
+
+
+def test_native_capture_checkpoint_precedes_guarded_rows_and_records_hashes(tmp_path, monkeypatch):
+    from schedule_probe import native_capture as nc
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    (capture / "P2-R1-Conv.stderr").write_text("earlier evidence\n")
+    archive = tmp_path / "metarocq.tar.gz"
+    archive.write_bytes(b"build archive")
+    events = []
+    monkeypatch.setattr(nc, "upload_file", lambda path, prefix: events.append(path.name))
+    receipt = nc.checkpoint(capture, archive, "gs://bucket/native")
+    assert receipt["files"]["metarocq.tar.gz"] == hashlib.sha256(b"build archive").hexdigest()
+    assert events == ["metarocq.tar.gz", "P2-R1-Conv.stderr", "before-native.json"]
+    assert nc.GUARDED_ROWS[:4] == ("P2-R5", "P2-R5-bounded", "P2-R8", "P2-R9")
+
+
+def test_native_guarded_capture_manifest_and_fixture_inputs():
+    root = Path(__file__).resolve().parents[1]
+    makefile = (root / "bench/schedule_probe/Makefile").read_text()
+    assert "BOUNDED_ENTRY_ROWS = P2-R5-bounded P2-R8" in makefile
+    assert "GUARDED_ROWS = P2-R5 P2-R5-bounded P2-R8 P2-R9 B09 B10" in makefile
+    assert "capture-guarded" in makefile and "native_capture.py" in makefile
+    harness = (root / "bench/schedule_probe/schedule_probe.ml").read_text()
+    assert "capture_bounded_entry" in harness and "native_r9_result" in harness
+    fixtures = (root / "bench/schedule_probe/FixtureExport.v").read_text()
+    for name in ("schedule_heta_l", "schedule_heta_r", "r8_ht", "r8_hu", "r9_ht", "r9_hu", "r9_X"):
+        assert name in fixtures
+    for removed in ("real_full_oracle_accepts_eta", "real_bounded_oracle_accepts_eta",
+                    "R3_bounded_oracle_only", "R8_caught_exhaustion_succeeds",
+                    "R9_bounded_ordinary_after_exhaustion", "R9_real_bounded_then_full_machine",
+                    "B09_boundary", "B10_boundary"):
+        assert removed not in fixtures and removed not in harness
+
+
+@pytest.mark.parametrize("k", [None, 0, 128])
+def test_native_search_never_invents_positive_k(k):
+    w = PortfolioLines(capture=True)
+    stdout = ""
+    for n in range(128):
+        answer = "accepted" if k is not None and n >= k else "fuel"
+        a = portfolio_attempt("bounded-entry", answer)
+        a.update(conv_fuel_bound=128, red_fuel_bound=n, conversion_depth=0, reduction_depth=0,
+                 conversion_units=0, reduction_units=0)
+        w.add("bounded-entry", {"mode": "bounded-entry", "sample": f"B09/search/{n}", "pb": "Conv", "oracle": a})
+        stdout += f"B09 Conv search/{n} {answer}\n"
+    if k is not None:
+        stdout += f"B09 Conv K {k}\n"
+    result = pr.classify_portfolio_row("B09", "Conv", stdout, w.text(), 0, sample="search")
+    assert result["classification"] == "wrong answer" and result["report_triggers"]
+
+
+def test_native_runner_roundtrip_and_missing_receipt_refusal(tmp_path, monkeypatch):
+    from schedule_probe import native_capture as nc
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    archive = tmp_path / "metarocq.tar.gz"
+    archive.write_bytes(b"archive")
+    (capture / "job-created.json").write_text("{}\n")
+    clock = {"error": None, "job": "job", "intent": "0123456789ab",
+             "creation_epoch_floor": 0, "deadline_epoch_lower_bound": 14400}
+    monkeypatch.setattr(nc.tp, "job_clock", lambda *args, **kwargs: clock)
+    monkeypatch.setattr(nc.time, "time_ns", lambda: 1000_000_000_000)
+    monkeypatch.setattr(nc, "memory_gate", lambda: {
+        "source": "/sys/fs/cgroup/memory.current", "memory_current_bytes": 0, "read_error": None,
+        "cap_bytes": nc.CAP_BYTES, "max_current_bytes": nc.MAX_CURRENT, "allowed": True, "reason": None})
+    events = []
+    monkeypatch.setattr(nc, "upload_file", lambda path, prefix: events.append(("upload", path.name)))
+    def execute(root, folder, stem, env, command):
+        if any(event[0] == "execute" for event in events):
+            previous = [event[1] for event in events if event[0] == "execute"][-1]
+            assert ("upload", previous + ".sha256.txt") in events
+        events.append(("execute", stem))
+        row, pb, sample = command[12:15]
+        if row.startswith("P2"):
+            stderr, stdout = native_row_stream(row, caught=row == "P2-R8")
+            stderr, stdout = stderr.replace("Conv", pb), stdout.replace("Conv", pb)
+        else:
+            w, stdout = PortfolioLines(capture=True), ""
+            for n in range(128) if sample == "search" else (None,):
+                label = f"search/{n}" if n is not None else sample
+                red = n if n is not None else {"K-1": 1, "K": 2, "K+1": 3, "default": 2**62, "full": 2**62}[sample]
+                answer = "fuel" if red < 2 else "accepted"
+                a = portfolio_attempt("bounded-entry", answer)
+                a.update(conv_fuel_bound=2**62 if sample == "full" else 128, red_fuel_bound=red,
+                         conversion_depth=0, reduction_depth=0, conversion_units=0, reduction_units=0)
+                if answer == "fuel":
+                    a["why"] = f"isconv_prog Fix {1 if row == 'B09' else 2}"
+                w.add("bounded-entry", {"mode": "bounded-entry", "sample": row + "/" + label, "pb": pb, "oracle": a})
+                stdout += f"{row} {pb} {label} {answer}\n"
+            if sample == "search":
+                stdout += f"{row} {pb} K 2\n"
+            stderr = w.text()
+        (folder / (stem + ".stdout")).write_text(stdout)
+        (folder / (stem + ".stderr")).write_text(stderr if env.get("BET2428_PROBE") == "1" else "")
+        (folder / (stem + ".limits.txt")).write_text("core_blocks=0\nas_bytes=25769803776\n")
+        return 0
+    monkeypatch.setattr(nc, "execute", execute)
+    env = {"HOST": "H1", "P2_CAPTURE": "1", "BET2428_PROBE": "1", "BET2428_PROBE_ALL": "1",
+           "BET2428_NATIVE_ARCHIVE": str(archive), "BET2428_NATIVE_UPLOAD_PREFIX": "gs://b/native"}
+    assert nc.capture_guarded(tmp_path, capture, env) == 0
+    assert events.index(("upload", "before-native.json")) < events.index(("execute", "P2-R5-Conv"))
+    report = nc.read_capture(capture)
+    assert len(report["commands"]) == 60
+    assert not report["report_triggers"]
+    manifest = capture / "native-raw-sha256.txt"
+    manifest.write_text("".join(line for line in manifest.read_text().splitlines(keepends=True)
+                                if "P2-R5-Conv.record.json" not in line))
+    with pytest.raises(nc.tp.Refused, match="missing|inventory"):
+        nc.read_capture(capture)
+
+
+@pytest.mark.parametrize("clock,margin", [
+    ({"error": "unreadable"}, 900), ({"error": None}, 900),
+    ({"error": None, "creation_epoch_floor": 0, "deadline_epoch_lower_bound": 14400}, None),
+    ({"error": None, "creation_epoch_floor": 0, "deadline_epoch_lower_bound": 14400}, "900"),
+])
+def test_native_unknown_bound_or_margin_leaves_unrun(clock, margin):
+    from schedule_probe import native_capture as nc
+    window = nc.command_window(clock, now=1000, margin=margin)
+    assert not window["allowed"] and window["reason"].startswith("unrun:")
+
+
+def test_native_search_off_keeps_no_k_and_off_does_not_duplicate_1s_trigger(tmp_path, monkeypatch):
+    from schedule_probe import native_capture as nc
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    archive = tmp_path / "metarocq.tar.gz"
+    archive.write_bytes(b"archive")
+    (capture / "job-created.json").write_text("{}\n")
+    clock = {"error": None, "job": "job", "intent": "0123456789ab",
+             "creation_epoch_floor": 0, "deadline_epoch_lower_bound": 14400}
+    monkeypatch.setattr(nc.tp, "job_clock", lambda *args, **kwargs: clock)
+    monkeypatch.setattr(nc.time, "time_ns", lambda: 1000_000_000_000)
+    monkeypatch.setattr(nc, "memory_gate", lambda: {
+        "source": "/sys/fs/cgroup/memory.current", "memory_current_bytes": 0, "read_error": None,
+        "cap_bytes": nc.CAP_BYTES, "max_current_bytes": nc.MAX_CURRENT, "allowed": True, "reason": None})
+    monkeypatch.setattr(nc, "upload_file", lambda path, prefix: None)
+    seen_commands = {}
+    def execute(root, folder, stem, env, command):
+        seen_commands[stem] = list(command)
+        row, pb, sample = command[12:15]
+        if row.startswith("P2"):
+            secs = 1.5 if row == "P2-R5-bounded" and pb == "Conv" else 0.1
+            stderr, stdout = native_row_stream(row, caught=row == "P2-R8", seconds=secs)
+            stderr, stdout = stderr.replace("Conv", pb), stdout.replace("Conv", pb)
+        else:
+            w, stdout = PortfolioLines(capture=True), ""
+            for n in range(128) if sample == "search" else (None,):
+                label = f"search/{n}" if n is not None else sample
+                red = n if n is not None else {"K-1": 1, "K": 2, "K+1": 3, "default": 2**62, "full": 2**62}[sample]
+                answer = "fuel" if red < 2 else "accepted"
+                a = portfolio_attempt("bounded-entry", answer)
+                a.update(conv_fuel_bound=2**62 if sample == "full" else 128, red_fuel_bound=red,
+                         conversion_depth=0, reduction_depth=0, conversion_units=0, reduction_units=0)
+                if answer == "fuel":
+                    a["why"] = f"isconv_prog Fix {1 if row == 'B09' else 2}"
+                w.add("bounded-entry", {"mode": "bounded-entry", "sample": row + "/" + label, "pb": pb, "oracle": a})
+                stdout += f"{row} {pb} {label} {answer}\n"
+            if sample == "search":
+                stdout += f"{row} {pb} K 2\n"
+            stderr = w.text()
+        (folder / (stem + ".stdout")).write_text(stdout)
+        (folder / (stem + ".stderr")).write_text(stderr if env.get("BET2428_PROBE") == "1" else "")
+        (folder / (stem + ".limits.txt")).write_text("core_blocks=0\nas_bytes=25769803776\n")
+        return 0
+    monkeypatch.setattr(nc, "execute", execute)
+    env = {"HOST": "H1", "P2_CAPTURE": "1", "BET2428_PROBE": "1", "BET2428_PROBE_ALL": "1",
+           "BET2428_NATIVE_ARCHIVE": str(archive), "BET2428_NATIVE_UPLOAD_PREFIX": "gs://b/native"}
+    assert nc.capture_guarded(tmp_path, capture, env) == 0
+    assert seen_commands["B09-Conv-search"][11:] == ["./schedule_probe.exe", "B09", "Conv", "search"]
+    assert seen_commands["B09-Conv-search.off"][11:] == ["./schedule_probe.exe", "B09", "Conv", "search"]
+    report = nc.read_capture(capture)
+    wall_triggers = [t for t in report["report_triggers"] if "exceeded 1 s wall" in t]
+    assert wall_triggers == ["P2-R5-bounded Conv: real bounded attempt exceeded 1 s wall"]

@@ -168,8 +168,11 @@ ev seq t observer_fault mode sample pb oracle
 
 `mode` is `bounded-entry`, `sample` is a nonempty string, and `pb` is `Conv` or `Cumul`.
 `oracle` is a completed attempt with `stage:"bounded-entry"` and all eleven oracle
-fields populated. These are direct real `oracle_conv_bounded` captures for P2-R8 and
-B01–B14, not evidence that `convert` reached every stage. `p2_measure.py` refuses
+fields populated. These are direct real `oracle_conv_bounded` captures for
+`P2-R5-bounded`, `P2-R8` and B01–B14, not evidence that `convert` reached every stage.
+The B09/B10 sample named `full` observes the real full oracle with both default
+fuel bounds through this same capture-only measurement API.
+`p2_measure.py` refuses
 bounded-entry events and capture-mode streams in benchmarks.
 
 ### Native capture inventory and exact C-versus-D extraction
@@ -189,9 +192,10 @@ and leaves every row unrun without the readback.
 
 The P2 capture Makefile runs `P2-R1`, `P2-R2`, `P2-R3`, `P2-R4a`,
 `P2-R4b-direct`, `P2-R4b-nested`, `P2-R5`, `P2-R6`, `P2-R7-direct`,
-`P2-R7-nested` and `P2-R9` through the schedule. `P2-R8` and `B01`–`B14` call
-the bounded entry directly. Every row runs at both `Conv` and `Cumul` with a `.off`
-twin: checker stdout and exit must agree, and off stderr must be empty.
+`P2-R7-nested` and `P2-R9` through the schedule. `P2-R5-bounded`, `P2-R8` and
+`B01`–`B14` call the bounded entry directly. Every row runs at both `Conv` and `Cumul`
+with a `.off` twin. Completed witnesses require identical checker stdout and exit,
+and empty off stderr. An off command that is cut or unrun is not a parity witness.
 Keep the production-default `tiny.v` SafeCheck, identity captures,
 `sampling-ok`/`sampling-fail` negative fault captures, and startup refusal captures
 for invalid or uncaptured `BET2428_CAPTURE_SHORT_STEPS`.
@@ -207,6 +211,80 @@ Retain every `.stdout`, `.stderr`, `.exit`, `tiny.v`, `commands.txt`,
 The source inventory includes both interfaces and implementations of
 `pCUICSafeReduceEtaBridge` and `safeTemplateCheckerEtaConv`, as well as the other
 changed checker modules, patcher, harness, Makefile and observer pair.
+
+#### Guarded native oracle rows (plan v66)
+
+These captures, not Rocq evaluation, establish the real-oracle answers on the eta,
+R8/R9 and B09/B10 pairs. `FixtureExport.v` calls the current typed fixtures; it
+does not extract references to the removed computational lemmas.
+
+| Row | Native command after the common guard | Required evidence |
+| --- | --- | --- |
+| `P2-R5` (`schedule`) | `./schedule_probe.exe P2-R5 PB main` | `convert` on the eta pair in `schedule_eta_Γ`, error-only bounded field, real full oracle at F's `default_fuel`; both machines `CbnNoRule`, bounded ordinary error, full acceptance, final `Checked` |
+| `P2-R5-bounded` (`bounded-entry`) | `./schedule_probe.exe P2-R5-bounded PB main` | Direct real bounded entry on the same pair at 1278/1760; retain its actual success, ordinary error, or direct/nested fuel error |
+| `P2-R8` (`bounded-entry`) | `./schedule_probe.exe P2-R8 PB main` | Real bounded entry on `r8_t`/`r8_u` in `ignore_X` at 32/5; positive inner `FuelO` hits and returned success in the same attempt |
+| `P2-R9` (`schedule`) | `./schedule_probe.exe P2-R9 PB main` | Real bounded oracle on `r9_t`/`r9_u` in `r9_X` at 1278/1760; ordinary error, inner-hit counters (zero allowed), ordered full-machine/full-oracle fall-through, final `Checked` |
+| `B09`/`B10` (`bounded-entry`) | `./schedule_probe.exe Bxx Conv search` | All reduction fuels 0..127, conversion fuel 128; actual answers and the first successful, positive K. No success, or K=0, is a failed witness, never a default K |
+| `B09`/`B10` boundary | `./schedule_probe.exe Bxx PB SAMPLE K` | `SAMPLE` is `K-1`, `K`, `K+1`, `default` or `full`. The first four use conversion fuel 128; `default` uses F's default reduction fuel. `full` calls the real full oracle with both defaults. `K-1` must return the site's direct fuel error; the other four must accept |
+
+`PB` is `Conv` or `Cumul`. Both problems use the site's recorded **Conv** search K.
+Each search, boundary command and `.off` twin is a separate guarded process; their
+exit, process CPU/wall seconds, effective limits and raw outputs are retained.
+Format-6 attempt records also retain each oracle's CPU/wall seconds, answer and fuel
+observations. The off twin disables only `BET2428_PROBE`/`BET2428_PROBE_ALL`; it is
+not a second observed oracle trace.
+
+`capture` runs earlier rows and startup/identity/sampling controls first, then calls
+`schedule_probe/native_capture.py`. The runner uploads D's already-packed
+`metarocq.tar.gz` and every earlier capture output with SHA-256 hashes before R5.
+`before-native.json` records those hashes under the immutable upload prefix's
+`earlier/` directory. A checkpoint/upload failure leaves subsequent commands unrun.
+`build.sh` sets `BET2428_NATIVE_ARCHIVE`, `BET2428_NATIVE_UPLOAD_PREFIX` and
+`BET2428_NATIVE_READBACK_URI`, and downloads the manager create readback into
+`schedule-probe/job-created.json`. No native command is allowed to use an unknown
+Job clock. All six rows precede optional `capture-timeout`.
+
+Before **every** command the runner reads `/sys/fs/cgroup/memory.current`. A missing,
+empty, unreadable, malformed or greater-than-34359738368 value refuses the start;
+equality is allowed. The runner recomputes the conservative time left with
+`timeout_path.job_clock`/`row_window`: creationTimestamp (fractional second floored)
++ activeDeadlineSeconds − current time (rounded up) − the recorded 900-second
+upload margin. A missing bound/margin or less than 600 seconds available means unrun.
+The executable command is:
+
+```text
+timeout --foreground --kill-after=5 600 prlimit --as=25769803776 bash -c 'ulimit -c 0 && ... && exec "$@"' native-capture LIMITS_FILE ./schedule_probe.exe ROW PB SAMPLE [K]
+```
+
+The shell records effective `core_blocks=0` and `as_bytes=25769803776` in
+`LIMITS_FILE` before executing the checker. There is no sticky fuel override.
+The record, stdout, stderr, exit, effective-limit file and SHA-256 receipt are uploaded
+as soon as that command ends, before the next start is considered. Upload failure
+prevents later starts; their explicit unrun records are still written and uploads attempted.
+Use `capture-guarded` for mutant reruns, with a fresh capture directory containing
+the same manager readback and a fresh immutable native upload prefix. Never run a
+mutant or its parity twin outside these guards. Retain all fourteen physical-site
+default-fuel replacement mutants; this runner does not implement or certify them.
+
+Download the native prefix and its `earlier/` files without changing file names.
+Retain `native-context.json`, `before-native.json`, `job-created.json`,
+every `.record.json`/`.sha256.txt` and `native-raw-sha256.txt`, in addition to the
+earlier `raw-sha256.txt`. Read with the matching D tooling:
+
+```sh
+PYTHONPATH=bench python3 -m schedule_probe.native_capture "$CAPTURE_DIR"
+```
+
+`probe_read.classify_portfolio_row` classifies each command as `witness`, `cut`,
+`unrun` or `wrong answer`; `native_capture.read_capture` checks hashes, manager clock,
+start guards, effective limits, command inventory, native K and off parity before
+recomputing those classifications. Exit 124/137 is a time cut; allocation failure
+at the address cap is a memory cut. Neither is a witness, even if earlier output
+looks successful. Any cut, unrun command, missing positive K or unexpected answer
+is a report trigger **before preflight**. More than 1 second of recorded real
+bounded wall time in `P2-R5-bounded` or `P2-R9` is also a report trigger, not a changed
+acceptance rule. `native-report.json` exposes those facts. No native answer, boundary
+or measurement is established by the synthetic Python tests.
 
 C's uninstrumented `extracted-src.tar.gz` is the source reference. Snapshot D's generated
 checker immediately before observer patching and preserve the first clean snapshot on
