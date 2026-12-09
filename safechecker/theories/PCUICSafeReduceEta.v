@@ -1586,7 +1586,8 @@ Section Reduce.
 
   End reducewf.
 
-  (* Wrapper conversions must not expand the 2^62 default fuel spine. *)
+  (* Keep the 2^62 default fuel spine folded during wrapper and specialization checks.
+     Full-default wrappers retain [reduce_stack_full]'s opacity barrier in importers. *)
   #[local] Strategy opaque [reduce_stack_fuel].
 
   (** The plain answer at supplied fuel, projecting away the machine's proofs. *)
@@ -1605,7 +1606,10 @@ Section Reduce.
   Definition reduce_stack Γ t π
     (h : forall Σ (wfΣ : abstract_env_ext_rel X Σ), wt Σ Γ (zip (t, π)))
     : option (term * stack) :=
-    reduce_stack_with Γ default_fuel t π h.
+    match reduce_stack_full Γ t π h with
+    | Some (exist ts _) => Some ts
+    | None => None
+    end.
 
   Lemma reduce_stack_default_eq Γ t π h :
     reduce_stack Γ t π h = reduce_stack_with Γ default_fuel t π h.
@@ -1802,7 +1806,10 @@ Section Reduce.
   (** The machine on an empty stack, read back as a term; [None] when the fuel ran out. *)
   Definition reduce_term Γ t
     (h : forall Σ, abstract_env_ext_rel X Σ -> wt Σ Γ t) : option term :=
-    reduce_term_with Γ default_fuel t h.
+    match reduce_stack Γ t [] h with
+    | Some r => Some (zip r)
+    | None => None
+    end.
 
   Lemma reduce_term_default_eq Γ t h :
     reduce_term Γ t h = reduce_term_with Γ default_fuel t h.
@@ -2862,8 +2869,6 @@ Section ReduceFns.
 
   (* We get stack overflow on Qed after Equations definitions when this is transparent *)
   Opaque reduce_stack_full.
-  (* Supplied-fuel wrappers reach the same machine without [reduce_stack_full]. *)
-  #[local] Opaque reduce_stack_fuel.
 
   (** The weak-head normal form; [None] when the fuel of the machine ran out. *)
   Definition hnf := reduce_term (cf := cf) (wt := wt) (wfP := wfP) RedFlags.default X_type X.
