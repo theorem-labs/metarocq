@@ -10,8 +10,8 @@ Import CanonicalTries.
 
 (** * ETA-COPY (wip/etak-port1-ship-2026-10-30): the η environment's copy of [PCUICCallByNeed]
 
-  Byte-for-byte the text of integ-all8's [safechecker/theories/PCUICCallByNeed.v] (1a92b56c),
-  except the import line above: [PCUICWfEnvEta] in place of [PCUICWfEnv].  The machine uses
+  The text of integ-all8's [safechecker/theories/PCUICCallByNeed.v] (1a92b56c), with
+  [PCUICWfEnvEta] in place of [PCUICWfEnv] and the budgeted entries described below. The machine uses
   only the computational operations of the abstract environment ([abstract_env_lookup],
   [abstract_env_compare_universe], [abstract_env_compare_sort],
   [abstract_env_ext_wf_universeb], [abstract_env_ext_wf_sortb], and for the primitive-operation
@@ -21,10 +21,18 @@ Import CanonicalTries.
   from base's, so base [cbn_conv] cannot be applied there; behaviour is unchanged: the same
   machine, the same answers.
 
-  Its soundness over [welltypedE] is [PCUICCallByNeedSoundEta.cbn_conv_soundE_proved], from the η
-  copies of base's proof files ([PCUICCallByNeedEtaSoundHookProof.convert_cbn_sound]).  Check that
-  this file is still the copy: lanes/check-time/eta-recopy/eta-recopy-check.sh; the proof copies:
-  their header (ETA-COPY) and [PCUICCallByNeedEtaSoundHookProof]'s list of what they change. *)
+  BET-2428 adds three definitions that have no base counterpart, a deliberate divergence from
+  the base copy. The original [cbn_init], [cbn_run], [cbn_conv] and [cbn_steps] are unchanged.
+  The additions use no environment operation beyond those listed above.
+  - [cbn_set_steps steps s] is [s] with its step budget [cbn_st_steps] replaced by [steps]; the
+    heap, the allocation state, the context map and the memo are kept.
+  - [cbn_run_budget steps] is [cbn_run] with the step budget [steps], set after both root code
+    entries have been built. At [steps = cbn_steps] it gives the answer of [cbn_run]
+    ([PCUICCallByNeedEtaSoundHookProof.cbn_run_budget_full_eq]).
+  - [cbn_conv_budget steps] reads [cbn_run_budget steps] as [cbn_conv] reads [cbn_run]: [true]
+    means convertible, at every budget; [false] means "don't know".
+  Over [welltypedE], [cbn_conv] is sound by [PCUICCallByNeedSoundEta.cbn_conv_soundE_proved],
+  and [cbn_conv_budget], at every budget, by [PCUICCallByNeedSoundEta.cbn_conv_budget_soundE]. *)
 
 (** * Call-by-need conversion fast path
 
@@ -79,7 +87,7 @@ Import CanonicalTries.
     An argument that is not a literal once evaluated leaves a neutral constant.
 
   The soundness theorem of [cbn_conv] is
-  [PCUICCallByNeedSoundHookProof.convert_cbn_sound]. *)
+  [PCUICCallByNeedEtaSoundHookProof.convert_cbn_sound]. *)
 
 (** ** Keys of the code table, of [cbn_st_gam] and of the per-code maps *)
 
@@ -186,9 +194,10 @@ Fixpoint cbn_fuel_of_pos (p : positive) (k : unit -> cbn_fuel) : cbn_fuel :=
 (** 2^62 units of recursion depth. *)
 Definition cbn_depth : cbn_fuel := cbn_fuel_of_pos 4611686018427387904%positive (fun _ => CbnFO).
 
-(** Step budget of one [cbn_conv] call. A call that exhausts it answers "don't know", and
-  [convert] then runs [isconv_term], so the value bounds only the time such a call loses;
-  it was chosen by measurement, not derived. *)
+(** The step budget of the original entries: [cbn_init] gives it to every [cbn_run] and
+  [cbn_conv] call. It was chosen by measurement, not derived. Exhaustion answers "don't know",
+  never "not convertible". The budgeted entries [cbn_run_budget] and [cbn_conv_budget] take
+  their budget as an argument instead. *)
 Definition cbn_steps : N := 4000000000%N.
 
 (** The collector runs when the cells allocated since the last collection exceed
@@ -1723,6 +1732,10 @@ Definition cbn_memo_empty : cbn_memo :=
 Definition cbn_init : cbn_state :=
   cbn_mkState (cbn_bh_holes xH) xH (cbn_gc_room 0) cbn_steps (PTree.empty _) cbn_memo_empty.
 
+(** Replace only the work budget; the heap, allocation state and memo are retained. *)
+Definition cbn_set_steps (steps : N) (s : cbn_state) : cbn_state :=
+  cbn_mkState s.(cbn_st_heap) s.(cbn_st_next) s.(cbn_st_room) steps s.(cbn_st_gam) s.(cbn_st_memo).
+
 Definition cbn_tick (s : cbn_state) : option cbn_state :=
   match s.(cbn_st_steps) with
   | N0 => None
@@ -2946,6 +2959,18 @@ Section CallByNeed.
     | CbnCFail w => CbnFail w
     end.
 
+  (** The same run, with its step budget set after constructing both root entries. *)
+  Definition cbn_run_budget (steps : N) (le : conv_pb) (t u : term) : cbn_answer :=
+    let s := cbn_init in
+    let (c1, s) := cbn_new_entry t [] s in
+    let (c2, s) := cbn_new_entry u [] s in
+    match cbn_conv_term cbn_depth nctx le cbn_env_empty c1 cbn_env_empty c2 []
+            (cbn_set_steps steps s) with
+    | CbnCOk (true, _, _) => CbnYes
+    | CbnCOk (false, _, _) => CbnNoRule
+    | CbnCFail w => CbnFail w
+    end.
+
 End CallByNeed.
 
 (** The answer of the fast path, with the reason for a "don't know". *)
@@ -2957,6 +2982,14 @@ Definition cbn_conv_answer {cf : checker_flags} (X_type : abstract_env_impl)
 Definition cbn_conv {cf : checker_flags} (X_type : abstract_env_impl) (X : X_type.π2.π1)
   (le : conv_pb) (Γ : context) (t u : term) : bool :=
   match cbn_conv_answer X_type X le Γ t u with
+  | CbnYes => true
+  | _ => false
+  end.
+
+(** A [true] answer has the same meaning at every budget; [false] is still "don't know". *)
+Definition cbn_conv_budget {cf : checker_flags} (X_type : abstract_env_impl) (X : X_type.π2.π1)
+  (steps : N) (le : conv_pb) (Γ : context) (t u : term) : bool :=
+  match cbn_run_budget X_type X Γ #|Γ| steps le t u with
   | CbnYes => true
   | _ => false
   end.
