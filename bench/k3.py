@@ -21,6 +21,10 @@ side: one owner function per rule, each with its rule table in ``test_k3.py``.
   closing line is unchanged.
 - ``assumptions``: ``Print Assumptions`` of the roots, :func:`x4_record.compare_assumptions` over two ``guard.sh``
   output folders.
+- :func:`compare_assumption_lines` (``test-assumptions``): the ``Print Assumptions`` results of two Rocq compile logs
+  (BASE's and the head's test-suite logs, a single-target log being the authoritative input): every axiom line the
+  head prints, its continuation lines joined, its blanks collapsed and each whole ``PrimInt63.``, ``PrimString.`` or
+  ``PrimFloat.`` qualifier dropped (name and type alike), is one BASE prints; each other line is printed and refuses.
 
 Command line (exit 0: passed; 1: refused or failed; 2: a usage error)::
 
@@ -28,6 +32,7 @@ Command line (exit 0: passed; 1: refused or failed; 2: a usage error)::
   python3 bench/k3.py negative-control --base INV --base-commit C --head INV --head-commit C
   python3 bench/k3.py audit --base C --head C --repo PATH
   python3 bench/k3.py assumptions --base GUARD_DIR --head GUARD_DIR
+  python3 bench/k3.py test-assumptions --base LOG --head LOG
 
 ``audit`` reads ``jj --ignore-working-copy diff --git --from BASE --to HEAD`` and each changed ``.v`` file at HEAD
 (``jj file list`` then ``jj file show``) in the jj repository at ``--repo``; each jj call has a timeout.
@@ -623,6 +628,122 @@ def jj_tree(run: Callable, repo: Path, head: str) -> Callable[[str], str | None]
     return read
 
 
+# --- the test-suite Print Assumptions lines ---------------------------------------------------------------------------
+
+#: The qualifiers :func:`compare_assumption_lines` drops, in an axiom's name and type alike, and no other: Rocq prints
+#: ``PrimInt63.int`` or ``int`` by what the printing file imports. A qualifier is whole when no identifier character,
+#: ``'`` or ``.`` comes before it: ``PrimStringAxioms.``, ``Uint63Axioms.`` and the ``PrimInt63.`` of
+#: ``Corelib.Numbers.Cyclic.Int63.PrimInt63.sub`` are kept.
+PRIMITIVE_QUALIFIER = re.compile(r"(?<![\w'.])(?:PrimInt63|PrimString|PrimFloat)\.")
+_AXIOMS = "Axioms:"
+_CLOSED = "Closed under the global context"
+#: An axiom entry's first line (Rocq's printer): its name, `` :``, then its type or the end of the line.
+_AXIOM_ENTRY = re.compile(r"[^\s:()]+ :(?: .*)?")
+#: A flagged entry, its lines joined: the flags of BET-1402's ``axioms.FLAGS`` (Rocq's printer).
+_FLAGGED_ENTRY = re.compile(r"[^\s:()]+ (?:is assumed to be guarded|is assumed to be positive|relies on an unsafe "
+                            r"hierarchy|relies on definitional UIP|has an opaque proof not checked by the kernel)\.")
+
+
+class LogAssumptions(NamedTuple):
+    """What :func:`compare_assumption_lines` reads of one log: its ``Axioms:`` blocks and its ``Closed under the
+    global context`` blocks (counts), and each axiom line it prints with the log's line number of its first print."""
+
+    blocks: int
+    closed: int
+    lines: dict[str, int]
+
+
+class AssumptionLines(NamedTuple):
+    """``passed`` when every axiom line of the head log is one the BASE log prints; ``extra``: each head line BASE
+    does not print, ``(the head log's line number of its first print, the line)``, in the head log's order; what each
+    log holds."""
+
+    passed: bool
+    extra: tuple[tuple[int, str], ...]
+    base: LogAssumptions
+    head: LogAssumptions
+
+
+def _log_assumptions(data: bytes | None, which: str) -> LogAssumptions:
+    """The :class:`LogAssumptions` of ``which`` log (its bytes; None when absent). :class:`Refused` for a log absent,
+    empty or not UTF-8, one that prints no ``Print Assumptions`` result, or an ``Axioms:`` followed by no entry."""
+    if data is None:
+        raise Refused(f"no comparison: the {which} log is absent")
+    if not isinstance(data, bytes):
+        raise Refused(f"no comparison: the {which} log is not bytes")
+    if not data:
+        raise Refused(f"no comparison: the {which} log is empty")
+    try:
+        lines = data.decode("utf-8").split("\n")
+    except UnicodeDecodeError as error:
+        raise Refused(f"no comparison: the {which} log is not UTF-8: {error}") from None
+    found: dict[str, int] = {}
+    blocks = closed = 0
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if line == _CLOSED:
+            closed += 1
+        if line != _AXIOMS:
+            continue
+        blocks += 1
+        header, entries = index, 0
+        while index < len(lines) and lines[index][:1].strip():  # an entry starts at a line's first column
+            end = index + 1
+            while end < len(lines) and lines[end].startswith(" ") and lines[end].strip():
+                end += 1
+            joined = " ".join(" ".join(lines[index:end]).split())
+            if not (_AXIOM_ENTRY.fullmatch(lines[index]) or _FLAGGED_ENTRY.fullmatch(joined)):
+                break
+            found.setdefault(PRIMITIVE_QUALIFIER.sub("", joined), index + 1)
+            entries += 1
+            index = end
+        if not entries:
+            raise Refused(f"no comparison: the {which} log's `Axioms:` at line {header} is followed by no axiom line: "
+                          "the log is cut or interleaved there")
+    if not blocks and not closed:
+        raise Refused(f"no comparison: the {which} log prints no Print Assumptions result (no `Axioms:` block and no "
+                      f"`{_CLOSED}` line)")
+    return LogAssumptions(blocks, closed, found)
+
+
+def compare_assumption_lines(base: bytes | None, head: bytes | None) -> AssumptionLines:
+    """k3's reader gate of the ``Print Assumptions`` results in two Rocq compile logs (``base`` and ``head``: their
+    bytes, None when absent): passes only when every axiom line the head log prints is one the BASE log prints,
+    anywhere in it (no line is tied to a file or a root, and how often a line is printed counts for nothing).
+
+    Each block is ``Axioms:`` then its entries: an axiom ``<name> : <type>``, or a flagged entry (``<name> is assumed
+    to be guarded.`` and the other flags of :data:`_FLAGGED_ENTRY`), each with the indented lines that continue it. The
+    block ends at the first line that starts no entry; ``Section Variables:`` and ``Theory:`` sections are not read.
+    An entry is one axiom line: its lines joined, each run of blanks one space, and each whole ``PrimInt63.``,
+    ``PrimString.`` or ``PrimFloat.`` qualifier dropped, in its name and its type (:data:`PRIMITIVE_QUALIFIER`), no
+    other prefix: ``PrimInt63.int : Set`` and ``int : Set`` are the same line, and so are ``PrimFloat.of_uint63 :
+    PrimInt63.int -> PrimFloat.float`` and ``PrimFloat.of_uint63 : int -> PrimFloat.float``; ``Uint63Axioms.eqb_refl``
+    and ``eqb_refl``, or ``Corelib.Numbers.Cyclic.Int63.PrimInt63.sub`` and ``PrimInt63.sub``, are not. Because the
+    three qualifiers are dropped inside types too, ``PrimInt63.compare`` and ``PrimString.compare`` (and any name the
+    three libraries share) read the same there, so a head line that differs from a BASE line only by which of those
+    libraries a type names passes.
+
+    A log with no ``Axioms:`` block but ``Closed under the global context`` lines prints no axiom line, so it passes
+    against any BASE log that is read. :class:`Refused` (never a pass), BASE's log first: a log absent, empty or not
+    UTF-8; one that prints neither an ``Axioms:`` block nor a ``Closed under the global context`` line; an ``Axioms:``
+    followed by no entry (the log is cut or interleaved there).
+
+    A ``make -j`` log interleaves the output of several Rocq processes: another process's line can end a block early,
+    so that the entries after it are not read, or continue an entry, so that its line is one BASE does not print. A
+    single-target log (``make -C test-suite -f Makefile.rocq TIMED=1 <target>.vo``, one Rocq process at a time) is the
+    authoritative input."""
+    base_read = _log_assumptions(base, "BASE")
+    head_read = _log_assumptions(head, "HEAD")
+    extra = tuple((number, line) for line, number in head_read.lines.items() if line not in base_read.lines)
+    return AssumptionLines(not extra, extra, base_read, head_read)
+
+
+def _counts(read: LogAssumptions) -> str:
+    return f"{read.blocks} `Axioms:` blocks, {read.closed} closed blocks, {len(read.lines)} distinct axiom lines"
+
+
 # --- the command line -------------------------------------------------------------------------------------------------
 
 
@@ -653,6 +774,10 @@ def _parser() -> argparse.ArgumentParser:
     assumptions = commands.add_parser("assumptions", allow_abbrev=False)
     assumptions.add_argument("--base", type=Path, required=True, help="BASE's guard.sh output folder")
     assumptions.add_argument("--head", type=Path, required=True, help="the head's guard.sh output folder")
+    suite = commands.add_parser("test-assumptions", allow_abbrev=False)
+    suite.add_argument("--base", type=Path, required=True,
+                       help="BASE's Rocq compile log (single-target: a make -j log interleaves processes)")
+    suite.add_argument("--head", type=Path, required=True, help="the head's Rocq compile log (single-target)")
     return parser
 
 
@@ -701,6 +826,14 @@ def main(argv: list[str] | None = None, *, run: Callable = subprocess.run, out=N
             for line in audit.refusals:
                 say(f"  refused: {line}")
             return 0 if audit.passed else 1
+        if args.command == "test-assumptions":
+            lines = compare_assumption_lines(_read_file(args.base), _read_file(args.head))
+            say(f"k3 test-suite Print Assumptions lines of HEAD {args.head} against BASE {args.base}: "
+                + ("passed: every axiom line HEAD prints, BASE prints" if lines.passed else "refused"))
+            say(f"  HEAD: {_counts(lines.head)}; BASE: {_counts(lines.base)}")
+            for number, line in lines.extra:
+                say(f"  only at HEAD, line {number}: {line}")
+            return 0 if lines.passed else 1
         result = xr.compare_assumptions(args.base, args.head)
         say(f"k3 Print Assumptions of the roots, {args.base} against {args.head}: "
             + ("passed: the same roots and names" if result.passed else "refused"))

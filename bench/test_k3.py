@@ -1162,3 +1162,433 @@ def test_assumptions_resolves_downloaded_guard_attempt(tmp_path, bucket, store):
     (folder / "attempts/winner/roots.txt").unlink()
     with pytest.raises(xr.Refused, match="incomplete attempt: .*winner/roots.txt is absent"):
         xr.compare_assumptions(original, folder)
+
+
+# --- the test-suite Print Assumptions lines -------------------------------------------------------------------------
+#
+# Real excerpts of two k3 test-suite logs (``make -k -j16 -C test-suite -f Makefile.rocq TIMED=1``): BASE F's retained
+# log (``base-test-suite.log``, 344,052 bytes) and C's kept build (``c-build-8111199729cf/test-suite.log``, 608,800
+# bytes). Only the mutations the tests name are made here.
+
+#: The block of each of prim_ops_instance.v's three prints, verbatim in both logs (BASE lines 169-216, C lines
+#: 163-210): 34 entries of qualified names, seven with continuation lines.
+PRIM_OPS_INSTANCE_BLOCK = """Axioms:
+PrimInt63.sub : PrimInt63.int -> PrimInt63.int -> PrimInt63.int
+PrimString.string : Set
+PrimFloat.opp : PrimFloat.float -> PrimFloat.float
+PrimFloat.of_uint63 : PrimInt63.int -> PrimFloat.float
+PrimStringAxioms.of_to_list :
+  forall s : PrimString.string,
+  PrimStringAxioms.of_list (PrimStringAxioms.to_list s) = s
+Uint63Axioms.of_to_Z :
+  forall x : PrimInt63.int, Uint63Axioms.of_Z (Uint63Axioms.to_Z x) = x
+PrimFloat.normfr_mantissa : PrimFloat.float -> PrimInt63.int
+PrimString.make : PrimInt63.int -> PrimString.char63 -> PrimString.string
+Uint63Axioms.ltb_spec :
+  forall x y : PrimInt63.int,
+  PrimInt63.ltb x y = true <-> (Uint63Axioms.to_Z x < Uint63Axioms.to_Z y)%Z
+PrimInt63.ltb : PrimInt63.int -> PrimInt63.int -> bool
+PrimFloat.ltb : PrimFloat.float -> PrimFloat.float -> bool
+PrimInt63.lsr : PrimInt63.int -> PrimInt63.int -> PrimInt63.int
+PrimInt63.lsl : PrimInt63.int -> PrimInt63.int -> PrimInt63.int
+PrimInt63.lor : PrimInt63.int -> PrimInt63.int -> PrimInt63.int
+PrimString.length : PrimString.string -> PrimInt63.int
+PrimInt63.leb : PrimInt63.int -> PrimInt63.int -> bool
+PrimFloat.ldshiftexp : PrimFloat.float -> PrimInt63.int -> PrimFloat.float
+PrimInt63.land : PrimInt63.int -> PrimInt63.int -> PrimInt63.int
+PrimInt63.int : Set
+PrimString.get : PrimString.string -> PrimInt63.int -> PrimString.char63
+PrimFloat.frshiftexp : PrimFloat.float -> PrimFloat.float × PrimInt63.int
+PrimFloat.float : Set
+Uint63Axioms.eqb_refl : forall x : PrimInt63.int, PrimInt63.eqb x x = true
+Uint63Axioms.eqb_correct :
+  forall i j : PrimInt63.int, PrimInt63.eqb i j = true -> i = j
+PrimInt63.eqb : PrimInt63.int -> PrimInt63.int -> bool
+PrimFloat.eqb : PrimFloat.float -> PrimFloat.float -> bool
+PrimFloat.div : PrimFloat.float -> PrimFloat.float -> PrimFloat.float
+PrimStringAxioms.compare_spec :
+  forall s1 s2 : PrimString.string,
+  PrimString.compare s1 s2 =
+  list_compare PrimInt63.compare (PrimStringAxioms.to_list s1)
+    (PrimStringAxioms.to_list s2)
+Uint63Axioms.compare_def_spec :
+  forall x y : PrimInt63.int,
+  PrimInt63.compare x y = Uint63Axioms.compare_def x y
+PrimString.compare : PrimString.string -> PrimString.string -> comparison
+PrimInt63.compare : PrimInt63.int -> PrimInt63.int -> comparison
+PrimString.cat : PrimString.string -> PrimString.string -> PrimString.string
+PrimFloat.abs : PrimFloat.float -> PrimFloat.float
+FloatAxioms.SF2Prim_Prim2SF :
+  forall x : PrimFloat.float, FloatOps.SF2Prim (FloatOps.Prim2SF x) = x
+"""
+#: BASE lines 166-216: prim_ops_instance.v's first block (the next line, 217, starts its second).
+BASE_PRIM_OPS_INSTANCE = """ROCQ compile modules_sections.v
+coind_case.vo (real: 5.65, user: 3.89, sys: 1.41, mem: 1249680 ko)
+ROCQ compile mutind.v
+""" + PRIM_OPS_INSTANCE_BLOCK
+#: BASE lines 4531-4551: a block of arity_delta_spec.v, qualified names, ended by another process's line.
+BASE_ARITY_DELTA = """Computing fresh template upper bounds executed in: 0.s
+Computing graph restriction executed in: 1.59740447998e-05s
+Quoting universe context executed in: 5.50746917725e-05s
+Quoting executed in: 0.0971169471741s
+Axioms:
+PrimInt63.sub : PrimInt63.int -> PrimInt63.int -> PrimInt63.int
+PrimString.string : Set
+PrimInt63.ltb : PrimInt63.int -> PrimInt63.int -> bool
+PrimInt63.lsr : PrimInt63.int -> PrimInt63.int -> PrimInt63.int
+PrimInt63.lsl : PrimInt63.int -> PrimInt63.int -> PrimInt63.int
+PrimInt63.lor : PrimInt63.int -> PrimInt63.int -> PrimInt63.int
+PrimString.length : PrimString.string -> PrimInt63.int
+PrimInt63.leb : PrimInt63.int -> PrimInt63.int -> bool
+PrimInt63.land : PrimInt63.int -> PrimInt63.int -> PrimInt63.int
+PrimInt63.int : Set
+PrimString.get : PrimString.string -> PrimInt63.int -> PrimString.char63
+PrimFloat.float : Set
+PrimInt63.eqb : PrimInt63.int -> PrimInt63.int -> bool
+Shared translation executed in: 0.0382709503174s
+Unshared translation executed in: 1.09672546387e-05s
+Comparing executed in: 5.00679016113e-06s
+"""
+#: BASE lines 5335-5351: prim_ops_spec.v's block (``From Corelib Require Import PrimInt63 PrimString``: short names).
+BASE_PRIM_OPS_SPEC = """po_TR5_ok = true
+     : bool
+Axioms:
+PrimInt63.sub : int -> int -> int
+PrimString.string : Set
+ltb : int -> int -> bool
+lsr : int -> int -> int
+lsl : int -> int -> int
+lor : int -> int -> int
+length : PrimString.string -> int
+leb : int -> int -> bool
+land : int -> int -> int
+int : Set
+get : PrimString.string -> int -> char63
+PrimFloat.float : Set
+PrimInt63.eqb : int -> int -> bool
+po_E1_ok =
+"""
+BASE_SUITE_LOG = BASE_PRIM_OPS_INSTANCE + BASE_ARITY_DELTA + BASE_PRIM_OPS_SPEC
+#: C lines 161-211: prim_ops_instance.v's first block, ended by another process's line.
+C_PRIM_OPS_INSTANCE = """hott_example.vo (real: 1.14, user: 0.70, sys: 0.37, mem: 355608 ko)
+ROCQ compile modules_sections.v
+""" + PRIM_OPS_INSTANCE_BLOCK + """\
+Environment is well-formed and Const(MetaRocq.TestSuite.coind_case.cc_eq_force,[]) has type: Prod(s,Ind(MetaRocq.\
+TestSuite.coind_case.cc_nstream,0,[]),App(App(App(Ind(Corelib.Init.Logic.eq,0,[Set]),Ind(MetaRocq.TestSuite.coind_case.\
+cc_nstream,0,[])),Rel(0)),App(Const(MetaRocq.TestSuite.coind_case.cc_force,[]),Rel(0))))
+"""
+#: C lines 4507-4522: a block of arity_delta_spec.v, qualified names, between two other processes' lines.
+C_ARITY_DELTA = """\
+Trans sharing test passed: structurally equal = true, memo hits = 2; environment control: not run, the quoted program \
+has no match.
+Axioms:
+PrimInt63.sub : PrimInt63.int -> PrimInt63.int -> PrimInt63.int
+PrimString.string : Set
+PrimInt63.ltb : PrimInt63.int -> PrimInt63.int -> bool
+PrimInt63.lsr : PrimInt63.int -> PrimInt63.int -> PrimInt63.int
+PrimInt63.lsl : PrimInt63.int -> PrimInt63.int -> PrimInt63.int
+PrimInt63.lor : PrimInt63.int -> PrimInt63.int -> PrimInt63.int
+PrimString.length : PrimString.string -> PrimInt63.int
+PrimInt63.leb : PrimInt63.int -> PrimInt63.int -> bool
+PrimInt63.land : PrimInt63.int -> PrimInt63.int -> PrimInt63.int
+PrimInt63.int : Set
+PrimString.get : PrimString.string -> PrimInt63.int -> PrimString.char63
+PrimFloat.float : Set
+PrimInt63.eqb : PrimInt63.int -> PrimInt63.int -> bool
+Environment is well-formed and Ind(MetaRocq.TestSuite.arity_delta.ad_pos,0,[]) has type: App(Const(MetaRocq.TestSuite.\
+arity_delta.ad_iota,[]),Construct(Corelib.Init.Datatypes.bool,0,0,[]))
+"""
+#: C lines 10888-10894: an eta_cbn_portfolio.v block of short names between ``Closed under the global context`` lines.
+C_PORTFOLIO = """Closed under the global context
+Axioms:
+PrimString.string : Set
+int : Set
+PrimFloat.float : Set
+Closed under the global context
+Closed under the global context
+"""
+C_SUITE_LOG = C_PRIM_OPS_INSTANCE + C_ARITY_DELTA + C_PORTFOLIO
+#: C lines 6384-6430: eta_cbn_portfolio.v's first block (``From Stdlib Require Import BinNat List PrimInt63``): most
+#: types, and some names, say ``int``, ``ltb``, ``eqb``, ``compare`` for the PrimInt63 ones. Its 13 lines at 6388-6426
+#: were refused when only the name's prefix was dropped.
+C_PORTFOLIO_FIRST = """Axioms:
+sub : int -> int -> int
+PrimString.string : Set
+PrimFloat.opp : PrimFloat.float -> PrimFloat.float
+PrimFloat.of_uint63 : int -> PrimFloat.float
+PrimStringAxioms.of_to_list :
+  forall s : PrimString.string,
+  PrimStringAxioms.of_list (PrimStringAxioms.to_list s) = s
+Uint63Axioms.of_to_Z :
+  forall x : int, Uint63Axioms.of_Z (Uint63Axioms.to_Z x) = x
+PrimFloat.normfr_mantissa : PrimFloat.float -> int
+PrimString.make : int -> PrimString.char63 -> PrimString.string
+Uint63Axioms.ltb_spec :
+  forall x y : int,
+  ltb x y = true <-> (Uint63Axioms.to_Z x < Uint63Axioms.to_Z y)%Z
+ltb : int -> int -> bool
+PrimFloat.ltb : PrimFloat.float -> PrimFloat.float -> bool
+lsr : int -> int -> int
+lsl : int -> int -> int
+lor : int -> int -> int
+PrimString.length : PrimString.string -> int
+PrimInt63.leb : int -> int -> bool
+PrimFloat.ldshiftexp : PrimFloat.float -> int -> PrimFloat.float
+land : int -> int -> int
+int : Set
+PrimString.get : PrimString.string -> int -> PrimString.char63
+PrimFloat.frshiftexp : PrimFloat.float -> PrimFloat.float × int
+PrimFloat.float : Set
+Uint63Axioms.eqb_refl : forall x : int, PrimInt63.eqb x x = true
+Uint63Axioms.eqb_correct :
+  forall i j : int, PrimInt63.eqb i j = true -> i = j
+PrimInt63.eqb : int -> int -> bool
+PrimFloat.eqb : PrimFloat.float -> PrimFloat.float -> bool
+PrimFloat.div : PrimFloat.float -> PrimFloat.float -> PrimFloat.float
+PrimStringAxioms.compare_spec :
+  forall s1 s2 : PrimString.string,
+  PrimString.compare s1 s2 =
+  list_compare compare (PrimStringAxioms.to_list s1)
+    (PrimStringAxioms.to_list s2)
+Uint63Axioms.compare_def_spec :
+  forall x y : int, compare x y = Uint63Axioms.compare_def x y
+PrimString.compare : PrimString.string -> PrimString.string -> comparison
+compare : int -> int -> comparison
+PrimString.cat : PrimString.string -> PrimString.string -> PrimString.string
+PrimFloat.abs : PrimFloat.float -> PrimFloat.float
+FloatAxioms.SF2Prim_Prim2SF :
+  forall x : PrimFloat.float, FloatOps.SF2Prim (FloatOps.Prim2SF x) = x
+"""
+#: C lines 11289-11294: six closed roots of eta_cbn_portfolio.v, no ``Axioms:`` block.
+C_CLOSED = "Closed under the global context\n" * 6
+#: BASE lines 1-6: the start of BASE's log, before any test file prints.
+NO_RESULT = """\
+OCAMLPATH=/scratch/src/metarocq/template-rocq/:/scratch/src/metarocq/safechecker-plugin/src:/scratch/src/metarocq/\
+erasure-plugin/src:
++ cd . && make -k -j16 -C test-suite -f Makefile.rocq TIMED=1
+make: Entering directory '/scratch/src/metarocq/test-suite'
+ROCQ DEP VFILES
+.Makefile.rocq.d (real: 2.10, user: 0.27, sys: 0.53, mem: 25740 ko)
+ROCQ compile bug1.v
+"""
+#: Real axiom entries of other trees, added by the mutations: U's guard read (``fixtures/record/guard-axioms/U-H1-r2``)
+#: prints the first, F's and U's both print the second.
+PROOF_IRRELEVANCE = "ProofIrrelevance.proof_irrelevance : forall (P : Prop) (p1 p2 : P), p1 = p2\n"
+FUNEXT = """FunctionalExtensionality.functional_extensionality_dep :
+  forall (A : Type) (B : A -> Type) (f g : forall x : A, B x),
+  (forall x : A, f x = g x) -> f = g
+"""
+
+
+def suite_lines(base: str | bytes | None, head: str | bytes | None) -> k3.AssumptionLines:
+    def data(text):
+        return text.encode("utf-8") if isinstance(text, str) else text
+
+    return k3.compare_assumption_lines(data(base), data(head))
+
+
+def mutated(text: str, old: str, new: str) -> str:
+    """``text`` with the first ``old`` replaced by ``new``."""
+    assert old in text
+    return text.replace(old, new, 1)
+
+
+def line_number(text: str, needle: str) -> int:
+    """The number of the line of ``text`` where the first ``needle`` starts (``needle`` starts a line)."""
+    return text[: text.index(needle)].count("\n") + 1
+
+
+def test_assumption_lines_pass_when_every_head_line_is_one_base_prints():
+    """(a) C's excerpts against BASE's: every axiom line of C's is one BASE's prints; what each log holds is read."""
+    result = suite_lines(BASE_SUITE_LOG, C_SUITE_LOG)
+    assert (result.passed, result.extra) == (True, ())
+    assert (result.head.blocks, result.head.closed, len(result.head.lines)) == (3, 3, 34)
+    assert (result.base.blocks, result.base.closed, len(result.base.lines)) == (3, 0, 34)
+    # continuation lines joined, the qualifiers dropped, the head line number of the first print kept
+    assert result.head.lines["string : Set"] == line_number(C_SUITE_LOG, "PrimString.string : Set")
+    assert result.head.lines["Uint63Axioms.of_to_Z : forall x : int, Uint63Axioms.of_Z (Uint63Axioms.to_Z x) = x"] \
+        == line_number(C_SUITE_LOG, "Uint63Axioms.of_to_Z :")
+    assert result.head.lines[
+        "PrimStringAxioms.compare_spec : forall s1 s2 : string, compare s1 s2 = list_compare compare "
+        "(PrimStringAxioms.to_list s1) (PrimStringAxioms.to_list s2)"
+    ] == line_number(C_SUITE_LOG, "PrimStringAxioms.compare_spec :")
+
+
+def test_assumption_lines_normalize_the_three_primitive_qualifiers_of_the_name():
+    """(a) C's eta_cbn_portfolio.v block prints ``int : Set``; BASE's arity_delta_spec.v block, ``PrimInt63.int : Set``
+    (and ``PrimString.string``, ``PrimFloat.float`` in both): the same lines once the qualifier is dropped."""
+    result = suite_lines(BASE_ARITY_DELTA, C_PORTFOLIO)
+    assert (result.passed, result.extra) == (True, ())
+    assert result.head.lines == {"string : Set": 3, "int : Set": 4, "float : Set": 5}
+
+
+def test_assumption_lines_normalize_the_three_qualifiers_in_the_type_too():
+    """C's first eta_cbn_portfolio.v block, its 13 lines at 6388-6426 included, against BASE's prim_ops_instance.v
+    block, which spells every PrimInt63, PrimString and PrimFloat name in full: the same lines once each whole
+    qualifier is dropped, in the name and in the type."""
+    result = suite_lines(BASE_PRIM_OPS_INSTANCE, C_PORTFOLIO_FIRST)
+    assert (result.passed, result.extra) == (True, ())
+    assert len(result.head.lines) == 34
+    assert result.head.lines["compare : int -> int -> comparison"] == 43  # C's line 6426
+    assert result.head.lines["Uint63Axioms.ltb_spec : forall x y : int, ltb x y = true <-> (Uint63Axioms.to_Z x < "
+                             "Uint63Axioms.to_Z y)%Z"] == 13  # C's line 6396
+
+
+def test_assumption_lines_refuse_a_type_changed_after_normalization():
+    """C's first eta_cbn_portfolio.v block with one type token changed (line 6426: ``comparison`` to ``bool``)."""
+    head = mutated(C_PORTFOLIO_FIRST, "compare : int -> int -> comparison", "compare : int -> int -> bool")
+    result = suite_lines(BASE_PRIM_OPS_INSTANCE, head)
+    assert (result.passed, result.extra) == (False, ((43, "compare : int -> int -> bool"),))
+
+
+@pytest.mark.parametrize("old, new, shown", [
+    ("PrimStringAxioms.compare_spec :", "compare_spec :",
+     "compare_spec : forall s1 s2 : string, compare s1 s2 = list_compare compare (PrimStringAxioms.to_list s1) "
+     "(PrimStringAxioms.to_list s2)"),
+    ("Uint63Axioms.eqb_refl : forall", "eqb_refl : forall", "eqb_refl : forall x : int, eqb x x = true"),
+    ("sub : int -> int -> int", "Corelib.Numbers.Cyclic.Int63.PrimInt63.sub : int -> int -> int",
+     "Corelib.Numbers.Cyclic.Int63.PrimInt63.sub : int -> int -> int"),
+], ids=["PrimStringAxioms-dropped", "Uint63Axioms-dropped", "Corelib-path"])
+def test_assumption_lines_keep_every_other_qualifier(old, new, shown):
+    """C's first eta_cbn_portfolio.v block: ``PrimStringAxioms.`` and ``Uint63Axioms.`` are no qualifier the gate
+    drops, so a line that drops one is not BASE's; nor is ``PrimInt63.`` at the end of a longer path dropped, so
+    ``Corelib.Numbers.Cyclic.Int63.PrimInt63.sub`` is not BASE's ``PrimInt63.sub``."""
+    head = mutated(C_PORTFOLIO_FIRST, old, new)
+    result = suite_lines(BASE_PRIM_OPS_INSTANCE, head)
+    assert (result.passed, result.extra) == (False, ((line_number(head, new), shown),))
+
+
+def test_assumption_lines_join_continuations_and_collapse_whitespace():
+    """(a) One entry of C's rewrapped (another split, doubled blanks, a tab) is still the line BASE prints."""
+    head = mutated(C_SUITE_LOG,
+                   "Uint63Axioms.of_to_Z :\n  forall x : PrimInt63.int, Uint63Axioms.of_Z (Uint63Axioms.to_Z x) = x\n",
+                   "Uint63Axioms.of_to_Z : forall x : PrimInt63.int,\n"
+                   "      Uint63Axioms.of_Z  (Uint63Axioms.to_Z x)\t= x\n")
+    assert suite_lines(BASE_SUITE_LOG, head).extra == ()
+
+
+@pytest.mark.parametrize("extra, shown", [
+    (PROOF_IRRELEVANCE, PROOF_IRRELEVANCE.strip()),
+    (FUNEXT, "FunctionalExtensionality.functional_extensionality_dep : forall (A : Type) (B : A -> Type) (f g : forall "
+             "x : A, B x), (forall x : A, f x = g x) -> f = g"),
+], ids=["one-line", "with-continuations"])
+def test_assumption_lines_refuse_one_extra_axiom_line_naming_it(extra, shown):
+    """(b) One axiom entry added to C's prim_ops_instance.v block."""
+    abs_line = "PrimFloat.abs : PrimFloat.float -> PrimFloat.float\n"
+    head = mutated(C_SUITE_LOG, abs_line, abs_line + extra)
+    result = suite_lines(BASE_SUITE_LOG, head)
+    assert (result.passed, result.extra) == (False, ((line_number(head, extra), shown),))
+    assert len(result.head.lines) == 35
+
+
+@pytest.mark.parametrize("old, new, shown", [
+    ("PrimInt63.sub : PrimInt63.int", "Uint63Axioms.sub : PrimInt63.int", "Uint63Axioms.sub : int -> int -> int"),
+    ("PrimInt63.sub : PrimInt63.int", "MyPrimInt63.sub : PrimInt63.int", "MyPrimInt63.sub : int -> int -> int"),
+    ("PrimInt63.sub : PrimInt63.int", "My'PrimInt63.sub : PrimInt63.int", "My'PrimInt63.sub : int -> int -> int"),
+    ("PrimInt63.sub : PrimInt63.int", "PrimInt63.subc : PrimInt63.int", "subc : int -> int -> int"),
+    ("PrimString.string : Set", "PrimString.strings : Set", "strings : Set"),
+    ("PrimFloat.opp : PrimFloat.float", "PrimFloat.neg : PrimFloat.float", "neg : float -> float"),
+], ids=["Uint63Axioms-prefix", "after-identifier-character", "after-quote", "PrimInt63-renamed",
+        "PrimString-renamed", "PrimFloat-renamed"])
+def test_assumption_lines_normalize_no_other_prefix_and_no_other_name(old, new, shown):
+    """(c) Only a whole ``PrimInt63.``, ``PrimString.`` or ``PrimFloat.`` qualifier is dropped: another prefix
+    (``Uint63Axioms.``), one of the three after an identifier character or a ``'``, or a name changed after a dropped
+    qualifier is a line BASE does not print."""
+    head = mutated(C_SUITE_LOG, old, new)
+    result = suite_lines(BASE_SUITE_LOG, head)
+    assert (result.passed, result.extra) == (False, ((line_number(head, new), shown),))
+
+
+def test_assumption_lines_read_a_flag_entry_and_the_entries_after_it():
+    """A flagged entry (Rocq's ``<name> is assumed to be guarded.``) is an axiom line of its block, and the block goes
+    on after it."""
+    flag = "MetaRocq.TestSuite.coind_case.cc_force is assumed to be guarded.\n"
+    head = mutated(C_SUITE_LOG, "PrimString.string : Set\n", "PrimString.string : Set\n" + flag)
+    head = mutated(head, "PrimFloat.abs : PrimFloat", "PrimFloat.abs2 : PrimFloat")
+    result = suite_lines(BASE_SUITE_LOG, head)
+    assert result.extra == ((line_number(head, flag), flag.strip()),
+                            (line_number(head, "PrimFloat.abs2"), "abs2 : float -> float"))
+
+
+@pytest.mark.parametrize("side", ["BASE", "HEAD"])
+@pytest.mark.parametrize("data, reason", [
+    (None, "no comparison: the {side} log is absent"),
+    (b"", "no comparison: the {side} log is empty"),
+    (b"Axioms:\nPrimFloat.float : Set\n\xff\n",
+     "no comparison: the {side} log is not UTF-8: 'utf-8' codec can't decode byte 0xff in position 30: invalid start "
+     "byte"),
+    (NO_RESULT, "no comparison: the {side} log prints no Print Assumptions result (no `Axioms:` block and no `Closed "
+                "under the global context` line)"),
+    (C_PRIM_OPS_INSTANCE[: C_PRIM_OPS_INSTANCE.index("PrimInt63.sub")],
+     "no comparison: the {side} log's `Axioms:` at line 3 is followed by no axiom line: the log is cut or "
+     "interleaved there"),
+], ids=["absent", "empty", "not-utf8", "no-result", "cut-block"])
+def test_assumption_lines_refuse_a_log_they_cannot_read(side, data, reason):
+    """(d) A missing, empty or unreadable log at either side is a refusal, never a pass, whatever the other log."""
+    logs = {"BASE": BASE_SUITE_LOG, "HEAD": C_CLOSED, side: data}
+    with pytest.raises(k3.Refused) as refusal:
+        suite_lines(logs["BASE"], logs["HEAD"])
+    assert str(refusal.value) == reason.format(side=side)
+
+
+@pytest.mark.parametrize("base", [BASE_SUITE_LOG, BASE_PRIM_OPS_SPEC, C_CLOSED],
+                         ids=["BASE-excerpts", "BASE-short-names", "closed-only"])
+def test_assumption_lines_pass_a_closed_head_against_any_base(base):
+    """(e) C's six closed roots and no ``Axioms:`` block: no axiom line, so none that BASE does not print."""
+    result = suite_lines(base, C_CLOSED)
+    assert (result.passed, result.extra, result.head) == (True, (), k3.LogAssumptions(0, 6, {}))
+
+
+def test_test_assumptions_command_line(tmp_path):
+    base, head, closed = tmp_path / "base.log", tmp_path / "head.log", tmp_path / "closed.log"
+    base.write_text(BASE_SUITE_LOG, encoding="utf-8")
+    abs_line = "PrimFloat.abs : PrimFloat.float -> PrimFloat.float\n"
+    extra = mutated(C_SUITE_LOG, abs_line, abs_line + FUNEXT)
+    head.write_text(extra, encoding="utf-8")
+    closed.write_text(C_CLOSED, encoding="utf-8")
+    out = io.StringIO()
+    assert k3.main(["test-assumptions", "--base", str(base), "--head", str(head)], out=out) == 1
+    assert out.getvalue().splitlines() == [
+        f"k3 test-suite Print Assumptions lines of HEAD {head} against BASE {base}: refused",
+        "  HEAD: 3 `Axioms:` blocks, 3 closed blocks, 35 distinct axiom lines; BASE: 3 `Axioms:` blocks, 0 closed "
+        "blocks, 34 distinct axiom lines",
+        f"  only at HEAD, line {line_number(extra, FUNEXT)}: FunctionalExtensionality.functional_extensionality_dep : "
+        "forall (A : Type) (B : A -> Type) (f g : forall x : A, B x), (forall x : A, f x = g x) -> f = g",
+    ]
+    for given_head, counts in ((closed, "0 `Axioms:` blocks, 6 closed blocks, 0 distinct axiom lines"),
+                               (base, "3 `Axioms:` blocks, 0 closed blocks, 34 distinct axiom lines")):
+        out = io.StringIO()
+        assert k3.main(["test-assumptions", "--base", str(base), "--head", str(given_head)], out=out) == 0
+        assert out.getvalue().splitlines() == [
+            f"k3 test-suite Print Assumptions lines of HEAD {given_head} against BASE {base}: passed: every axiom line "
+            "HEAD prints, BASE prints",
+            f"  HEAD: {counts}; BASE: 3 `Axioms:` blocks, 0 closed blocks, 34 distinct axiom lines",
+        ]
+
+
+@pytest.mark.parametrize("side", ["base", "head"])
+def test_test_assumptions_command_line_refuses_a_missing_or_unreadable_log(tmp_path, side):
+    """(d) at the command line: a path that names no file, or a directory, exits 1 with the reason."""
+    logs = {"base": tmp_path / "base.log", "head": tmp_path / "head.log"}
+    logs["base"].write_text(BASE_SUITE_LOG, encoding="utf-8")
+    logs["head"].write_text(C_SUITE_LOG, encoding="utf-8")
+    for given, reason in ((tmp_path / "absent.log", f"refused: no comparison: the {side.upper()} log is absent"),
+                          (tmp_path, f"refused: {tmp_path} cannot be read: [Errno 21] Is a directory: '{tmp_path}'")):
+        argv = ["test-assumptions", "--base", str(logs["base"]), "--head", str(logs["head"])]
+        argv[argv.index(f"--{side}") + 1] = str(given)
+        out = io.StringIO()
+        assert k3.main(argv, out=out) == 1
+        assert out.getvalue().splitlines() == [reason]
+
+
+def test_test_assumptions_runs_as_a_script(tmp_path):
+    """The script, run with no ``BET2428_GT_E68F`` (the gate needs no grading-tools checkout)."""
+    (tmp_path / "base.log").write_text(BASE_SUITE_LOG, encoding="utf-8")
+    (tmp_path / "head.log").write_text(C_SUITE_LOG, encoding="utf-8")
+    env = {key: value for key, value in os.environ.items() if key != "BET2428_GT_E68F"}
+    done = subprocess.run([sys.executable, str(BENCH / "k3.py"), "test-assumptions", "--base", "base.log", "--head",
+                           "head.log"], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
+                          cwd=tmp_path, env=env)
+    assert (done.returncode, done.stderr) == (0, "")
+    assert done.stdout.splitlines()[0] == ("k3 test-suite Print Assumptions lines of HEAD head.log against BASE "
+                                           "base.log: passed: every axiom line HEAD prints, BASE prints")

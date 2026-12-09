@@ -725,6 +725,7 @@ python3 bench/k3.py compare --base <BASE k3-inventory.json> --base-commit <40 he
 python3 bench/k3.py negative-control --base <inventory> --base-commit <hex> --head <inventory> --head-commit <hex>
 python3 bench/k3.py audit --base <40 hex> --head <40 hex> --repo <jj repository>
 python3 bench/k3.py assumptions --base <BASE guard.sh output folder> --head <head guard.sh output folder>
+python3 bench/k3.py test-assumptions --base <BASE Rocq compile log> --head <head Rocq compile log>
 ```
 
 Exit 0: passed; 1: refused or failed (`refused: <reason>` when no verdict can be made); 2: a usage error.
@@ -767,10 +768,31 @@ Exit 0: passed; 1: refused or failed (`refused: <reason>` when no verdict can be
   list` (empty: no such file) then `jj file show`, each call bounded by 120 s.
 - `assumptions` prints `x4_record.compare_assumptions` over two `guard.sh` folders (5.8): F's read against U's gives
   the five names only U's has and `PrimInt63.leb`, only F's.
+- `compare_assumption_lines(base, head)` (`test-assumptions`): the reader gate of the `Print Assumptions` results in
+  two Rocq compile logs. Each block is `Axioms:` then its entries, `<name> : <type>` or a flagged `<name> is assumed
+  to be guarded.` (and BET-1402's other flags), each with its indented continuation lines; the block ends at the
+  first line that starts no entry, and `Section Variables:` and `Theory:` are not read. An entry is one line: joined,
+  blanks collapsed, and each whole `PrimInt63.`, `PrimString.` or `PrimFloat.` qualifier dropped, in its name and its
+  type alike (the architect's rule, dispatch://BET-2428/comment/47525a6e-a6af-4eab-a880-7636ab7e52a7). A qualifier is
+  whole when no identifier character, `'` or `.` comes before it, so `PrimStringAxioms.`, `Uint63Axioms.` and the
+  `PrimInt63.` of `Corelib.Numbers.Cyclic.Int63.PrimInt63.sub` are kept. Because the three qualifiers are dropped
+  inside types too, `PrimInt63.compare` and `PrimString.compare` (and any name the three libraries share) read the
+  same there, so a head line that differs from a BASE line only by which of those libraries a type names passes. The
+  gate passes only when every axiom line of the head log is one the BASE log prints, anywhere in it; it prints each
+  other line with the head log's line number of its first print. A log with no `Axioms:` block but `Closed under the
+  global context` lines passes against any BASE log that is read. An absent, empty, unreadable or non-UTF-8 log at
+  either side, one that prints neither kind of block, or an `Axioms:` followed by no entry is refused (`refused:`),
+  never passed. A `make -j` log interleaves processes: another process's line can end a block early or continue an
+  entry, so a single-target log (`make -C test-suite -f Makefile.rocq TIMED=1 <target>.vo`) is the authoritative
+  input. Over the two `make -k -j16` test-suite logs, C's kept build (`c-build-8111199729cf/test-suite.log`: 152
+  `Axioms:` blocks, 10 closed, 39 distinct lines) against BASE F's (`base-test-suite.log`: 29 blocks, 39 distinct
+  lines), it passes.
 
 Tests (inventories written by build.sh's real `k3_build` and its helper over trees of F's files, with make and the
 check scripts as bash fakes; F's real erasure errors from workbench `da8f74685bed`'s `base/log.txt`; diffs made by git
-of F's files in a scratch repository, and one real jj repository for the command line):
+of F's files in a scratch repository, and one real jj repository for the command line; for `test-assumptions`,
+verbatim excerpts of BASE F's and C's test-suite logs, with the line ranges named beside them, and only the mutations
+each test names):
 
 ```sh
 cd "$LEGION_WORKSPACE" && BET2428_GT_E68F=/legion/scratch/tmp/bet2428-impl/src/gt-e68f \
