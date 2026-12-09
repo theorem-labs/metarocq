@@ -86,6 +86,7 @@ eta_f1.v
 
 # BET-64 FUEL (EtaFuel): the out-of-fuel outcome of the E checker and its printed message
 eta_fuel.v
+eta_cbn_portfolio.v
 
 # BET-2428 P2: synthetic shared-pair Timeout proposals, pending remote calibration
 eta_cbn_portfolio_timeout.v
