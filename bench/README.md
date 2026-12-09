@@ -29,10 +29,57 @@ not an additional Job. Aggregate only small normalized records.
 A source index has `format:1`, `kind:"p2-source"`, `role`, `record`, `output`,
 `context` and `probe`. Every file reference is exactly `{path, sha256}`, with a path
 relative to the index that cannot escape its directory. `record` is the unchanged
-`check_run` record; context pins identities, expected output, full kernames and captured
-M1/open-site inventories. `probe` is null for plain runs, or `{kind, file}`:
-`raw-output` uses the strict format-6 wire reader; explicit `normalized-format-6` selects
-normalized JSON and does not establish native replay or wire-decoder parity.
+`check_run` record. The context object has exactly `identity`, `expected_output`,
+`kernames`, `captured_m1` and `captured_open`, plus optional `node_facts`.
+`node_facts` is a list of pinned `{path, sha256}` references to unchanged
+`node_types.py` JSONL or hand-TSV snapshots. Keep their original snapshot basenames.
+Paths resolve relative to the source index, not the context file. The reader hashes
+every snapshot through the same input-size/path checks, then calls `node_types.lookup`
+with the raw record's `node`. Context identity fields mirror the raw record, including
+an `instance_type` of null or `"not served"`. A known raw type must agree with the
+snapshot. Only the normalized `identity.instance_type` is enriched; raw bytes stay
+unchanged. `source.pins` retains every snapshot pin, and `source.node_type_resolution`
+retains `{node, raw_instance_type, instance_type}` (null without snapshots).
+Missing/conflicting/unknown node evidence cannot supply a matched preflight or pipe2
+comparison. Old contexts without `node_facts` remain readable when the raw type is
+known, but their CLI outputs cannot supply a matched control.
+
+`probe` is null for plain runs, or `{kind, file}`. `raw-output` delegates to
+`probe_read.read_probe`: D and `observed_D` strictly require format 6; FPROBE strictly
+requires format 2 and build `5b1a7a05a01bcda888ec76ccb9f6c4bc15d985ca`.
+Explicit `normalized-format-6` selects normalized D JSON and does not establish
+native replay or wire-decoder parity. FPROBE requires raw output, not that option.
+Its comparison envelope keeps `format:2`, `domain:null`, the unchanged legacy reader
+result in `legacy_probe`, actual process measures and endings, and empty P2
+`sites`/`captured_m1`/`captured_open`. Legacy machine/oracle attempts are never
+renamed or assigned P2 fuel counters. `source.probe_format` is 2 for FPROBE, 6 for
+observed D and null for plain runs. No historical decoder or P1 selector changes.
+
+Acceptance and ordinary refusal use the pinned BET-1402 T1 `outcome.run_verdict`
+for both plain and probed output. Contradictory success/exit/termination/error
+evidence is refused. Actual time caps, memory kills and checker OOM/anomaly remain
+distinct; other T1 input/load failures are not ordinary checker refusals.
+`fuel-refusal` means a fuel refusal whose original conversion nesting is unknown.
+Plain text, including `while checking` or an `IllFormedDecl` wrapper, cannot
+distinguish direct from nested `ConversionError`: `conv_error_fuel` discards those
+wrappers before `NotEnoughFuel` is printed. Plain runs, legacy FPROBE, explicit
+normalized input, decoder hooks and unprinted/open final attempts retain this
+unknown-nesting ending. It is a Q5 failure, not a successful or zero-work result.
+
+Only the strict raw format-6 reader's completed final `full-oracle` refusal
+establishes `fuel-refusal-direct` or `fuel-refusal-nested`, using that attempt's
+`nested_fuel` boolean. Bounded attempts and GC snapshots never supply the nesting
+classification. A completed final conversion that contradicts the actual checker
+ending refuses the source. Process caps/kills and checker exceptions retain their
+actual endings instead of being replaced by a conversion result.
+
+UTC timestamp shape and start/end order are checked for every source. Long O1–O9
+objects may cross midnight without changing their actual times, caps or measures.
+Only preflight and pipe2 matching require one common UTC date for every start/end.
+Normalized oracle attempts require `caught_exhaustion` exactly for an accepted
+answer with a conversion or reduction FuelO hit. `nested_fuel` is false on non-fuel
+answers; reduction depth/units/FuelO require a reducer entry. Active oracle results
+remain null, and genuine non-exhaustion errors remain admissible.
 
 A report index has `format:1`, `kind:"p2-report"`, lists `objects`, `controls`,
 `f_samples`, `d_samples`, and one `evidence` reference. The lists pin `read-one` outputs;
@@ -86,7 +133,7 @@ The decision rows retain these distinctions:
 | Q2 | Missing, empty, unreadable, unsupported, bad-hash or contradictory evidence: invalid input |
 | Q3 | Boolean/nonfinite/negative/missing time or peak, wrong bounds or impossible stage order: invalid input, no ratio |
 | Q4 | Skipped, duplicate finished pods, input/load/setup failure or loss: no observation; resolve provenance or an eligible shared retry |
-| Q5 | Cap, cgroup termination, checker OOM/anomaly, ordinary refusal or fuel refusal: retain the distinct ending and active phase; candidate failure or uncertainty, not exclusion |
+| Q5 | Cap, cgroup termination, checker OOM/anomaly, ordinary refusal or fuel refusal: retain the distinct ending and active phase, including unknown fuel nesting (`fuel-refusal`); candidate failure or uncertainty, not exclusion |
 | Q6 | Accepted full-object wall `<=9890.000` seconds and peak `<=126976000000` bytes: record this absolute diagnostic result only; equality passes |
 | Q7 | Wall `9890.001` or peak `126976000001`, separately or together: target missed; name the bound, no A(c) inference |
 | Q8 | Required site unreached/open or required attempt absent: coverage unknown, not zero work or preserved M1 success |

@@ -110,6 +110,8 @@ def run(name=OBJECTS[0], role="D", sample=1, wall=100):
               "plain_output": "Environment is well-formed\n", "expected_output": "Environment is well-formed\n",
               "sites": [], "kernames": [],
               "captured_m1": [], "captured_open": [], "unknown": [], "active_phase": None}
+    if role == "FPROBE":
+        result.update(format=2, domain=None)
     return result
 
 
@@ -183,7 +185,8 @@ def test_inventory_rows(case):
         s = rs[6]["sites"][0]
         c = s["calls"].pop()
         c["attempts"][-1]["answer"] = None
-        c.update(active_stage="bounded-oracle", result=None, fuel=False)
+        c["attempts"][-1]["fuel"].update(nested_fuel=None, caught_exhaustion=None)
+        c.update(active_stage="bounded-oracle", result=None, fuel=None)
         s.update(status="reached-open", open_calls=[c], conversion_count=None)
         rs[6].update(status="time cap", verdict="time cap", exit_status=None)
     elif case == "bypass":
@@ -386,7 +389,7 @@ def test_outcome_rows(tag):
 
 
 @pytest.mark.parametrize("status", ("time cap", "memory kill", "checker-oom", "checker-anomaly", "refused",
-                                    "fuel-refusal-direct", "fuel-refusal-nested"))
+                                    "fuel-refusal", "fuel-refusal-direct", "fuel-refusal-nested"))
 def test_distinct_endings(status):
     rs = runs()
     rs[0].update(status=status, verdict=status, exit_status=None if status in ("time cap", "memory kill") else 1,
@@ -431,6 +434,115 @@ def test_strict_semantic_validation(case):
                    ("capture", "shadow", "bad-commit", "bad-tooling") else "Q3")["applies"]
 
 
+@pytest.mark.parametrize("case", ("uncaught-conversion", "uncaught-reduction", "caught-without-exhaustion",
+    "caught-error", "nested-success", "nested-error", "reducer-depth", "reducer-units", "reducer-fuelo",
+    "fuel-without-exhaustion", "active-nested", "active-caught"))
+def test_normalized_oracle_contradictions(case, tmp_path):
+    c = call("full-oracle" if case in ("caught-error", "nested-error", "fuel-without-exhaustion")
+             else "bounded-oracle")
+    a = c["attempts"][-1]
+    f = a["fuel"]
+    if case.startswith("uncaught-"):
+        f[case.removeprefix("uncaught-") + "_fuel_o"] = 1
+    elif case == "caught-without-exhaustion":
+        f["caught_exhaustion"] = True
+    elif case == "caught-error":
+        a["answer"] = "error"
+        f.update(conversion_fuel_o=1, caught_exhaustion=True)
+        c["result"] = "refused"
+    elif case.startswith("nested-"):
+        f["nested_fuel"] = True
+        if case == "nested-error":
+            a["answer"], c["result"] = "error", "refused"
+    elif case.startswith("reducer-"):
+        f.update(reducer_entries=0, reduction_depth=0, reduction_units=0)
+        field = {"reducer-depth": "reduction_depth", "reducer-units": "reduction_units",
+                 "reducer-fuelo": "reduction_fuel_o"}[case]
+        f[field] = 1
+        if case == "reducer-depth":
+            f["reduction_units"] = 1
+        if case == "reducer-fuelo":
+            f["caught_exhaustion"] = True
+    elif case == "fuel-without-exhaustion":
+        a["answer"], a["why"], c["result"], c["fuel"] = "fuel", "unit-fuel-site", "refused", True
+    else:
+        a["answer"] = None
+        f.update(nested_fuel=None, caught_exhaustion=None)
+        f["nested_fuel" if case == "active-nested" else "caught_exhaustion"] = False
+        c.update(active_stage="bounded-oracle", result=None, fuel=None)
+    opened = case.startswith("active-")
+    with pytest.raises(p2.Refused):
+        p2._call(c, opened=opened)
+    rs = runs()
+    s = rs[0]["sites"][0]
+    s["calls" if not opened else "open_calls"] = [c]
+    if opened:
+        s.update(calls=[], status="reached-open", conversion_count=None)
+        rs[0].update(status="time cap", verdict="time cap", exit_status=None)
+    assert not decision(rs)["candidate_ready"]
+    path, _, _ = source_index(tmp_path, rs[0])
+    with pytest.raises(p2.Refused):
+        p2.read_one(path)
+
+
+@pytest.mark.parametrize("stage", ("bounded-oracle", "full-oracle"))
+@pytest.mark.parametrize("answer", ("accepted", "error", "fuel", None))
+def test_normalized_oracle_valid_outcomes(stage, answer):
+    a = attempt(stage)
+    a["answer"] = answer
+    a["why"] = "unit-fuel-site" if answer == "fuel" else None
+    if answer in ("accepted", "fuel"):
+        a["fuel"].update(reduction_fuel_o=1, caught_exhaustion=answer == "accepted",
+                         nested_fuel=answer == "fuel")
+    elif answer is None:
+        a["fuel"].update(nested_fuel=None, caught_exhaustion=None)
+    assert p2._attempt(a, stage, active=answer is None) is a
+
+
+def test_long_object_can_cross_midnight(tmp_path):
+    rs = runs()
+    r = rs[0]
+    r["identity"].update(started_at="2026-12-08T23:00:00Z", ended_at="2026-12-09T01:00:00Z")
+    r.update(wall_seconds=7200, cpu_seconds=7000, memory_peak_bytes=123456)
+    assert p2.inventory(rs)["objects"][0]["identity"] == r["identity"]
+    assert decision(rs)["objects"][0]["absolute_target_met"]
+    path, record, _ = source_index(tmp_path, r)
+    before = (tmp_path / "record.json").read_bytes()
+    actual = p2.read_one(path)
+    assert actual["identity"] == r["identity"]
+    assert (actual["wall_seconds"], actual["cpu_seconds"], actual["memory_peak_bytes"]) == (7200, 7000, 123456)
+    assert actual["identity"]["caps"] == record["caps"]
+    assert (tmp_path / "record.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("case", ("cross-midnight", "different-day", "all-cross-midnight"))
+def test_comparisons_require_one_common_utc_date(case):
+    cs = controls()
+    f, d = arms()
+    groups = (cs, f + d)
+    for group in groups:
+        for r in group if case == "all-cross-midnight" else group[-1:]:
+            r["identity"].update(
+                started_at="2026-12-08T23:00:00Z" if case != "different-day" else "2026-12-10T01:00:00Z",
+                ended_at="2026-12-09T01:00:00Z" if case != "different-day" else "2026-12-10T02:00:00Z")
+    assert p2.preflight(cs)["hold_long_probes"]
+    comparison = p2.pipe2_compare(f, d)
+    assert not comparison["matched"] and comparison["status"] == "inconclusive"
+
+
+@pytest.mark.parametrize("start,end", (
+    ("2026-12-09T02:00:00Z", "2026-12-09T01:00:00Z"),
+    ("2026-12-09T01:00:00", "2026-12-09T02:00:00"),
+    ("2026-12-09T01:00:00+01:00", "2026-12-09T02:00:00+01:00"),
+    ("invalid", "2026-12-09T02:00:00Z"),
+))
+def test_timestamp_shape_and_order_still_refused(start, end):
+    r = run()
+    r["identity"].update(started_at=start, ended_at=end)
+    with pytest.raises(p2.Refused):
+        p2._run(r)
+
+
 @pytest.mark.parametrize("field", ("wall_seconds", "cpu_seconds", "memory_peak_bytes"))
 @pytest.mark.parametrize("bad", (None, True, False, -1, float("inf"), float("-inf"), float("nan")))
 def test_invalid_measurements_never_pass(field, bad):
@@ -472,13 +584,61 @@ def test_open_site_never_claims_m1_preservation():
     ("time cap", "unfinished\n", True, False),
     ("checker-oom", "Fatal error: exception Out of memory\n", False, False),
     ("checker-anomaly", "Anomaly: unexpected exception\n", False, False),
-    ("fuel-refusal-direct", "Error: Refused: the checker ran out of fuel in isconv_full\n", False, False),
-    ("fuel-refusal-nested", "Error: Refused: the checker ran out of fuel in reduce_stack, while checking Test.x\n", False, False),
-    ("refused", "Error: Not convertible\n", False, False)))
+    ("fuel-refusal", "Error: Refused: the checker ran out of fuel in isconv_full\n", False, False),
+    ("fuel-refusal", "Error: Refused: the checker ran out of fuel in reduce_stack, while checking Harness.Submission.x\n", False, False),
+    ("fuel-refusal", "Error: IllFormedDecl Harness.Submission.x (NotEnoughFuel unit-fuel-site)\n", False, False),
+    ("refused", "Error:\nType error: Not convertible, while checking Harness.Submission.top\n", False, False),
+    ("input failure", "Error: unclassified input\n", False, False),
+    ("load failure", 'Error: Cannot find a physical path bound to logical path Missing.\n', False, False)))
 def test_raw_endings_remain_distinct(ending, output, cap, memory):
     raw = {"exit_status": 0 if ending == "accepted" else 1, "time_cap": cap, "oom_killed": memory,
            "input_refused": None, "setup_failed": None}
     assert p2._ending(raw, output) == ending
+
+
+@pytest.mark.parametrize("output", (
+    "Environment is well-formed\nEnvironment is well-formed\n",
+    "Environment is well-formed\nError: broken\n",
+))
+@pytest.mark.parametrize("role", ("plain_F", "D", "FPROBE"))
+def test_canonical_t1_rejects_ambiguous_success(output, role, tmp_path):
+    r = run(OBJECTS[8] if role == "FPROBE" else OBJECTS[0], role, 1001 if role == "FPROBE" else 1)
+    r["plain_output"] = output
+    path, _, _ = source_index(tmp_path, r)
+    with pytest.raises(p2.Refused):
+        p2.read_one(path)
+
+
+@pytest.mark.parametrize("role", ("plain_F", "D", "FPROBE"))
+def test_canonical_t1_success_prefix_is_not_a_local_regex(role, tmp_path):
+    r = run(OBJECTS[8] if role == "FPROBE" else OBJECTS[0], role, 1001 if role == "FPROBE" else 1)
+    output = "Environment is well-formed (unit contract suffix)\n"
+    r["plain_output"] = r["expected_output"] = output
+    path, _, _ = source_index(tmp_path, r)
+    assert p2.read_one(path)["status"] == "accepted"
+
+
+@pytest.mark.parametrize("case", ("exit", "time", "memory", "checker-oom", "fuel"))
+def test_success_cannot_hide_termination_or_checker_error(case):
+    raw = {"exit_status": 1 if case == "exit" else 0, "time_cap": case == "time",
+           "oom_killed": case == "memory", "input_refused": None, "setup_failed": None}
+    output = "Environment is well-formed\n"
+    output += {"checker-oom": "Fatal error: exception Out of memory\n",
+               "fuel": "Error: Refused: the checker ran out of fuel\n"}.get(case, "")
+    with pytest.raises(p2.Refused, match="contradictory"):
+        p2._ending(raw, output)
+
+
+@pytest.mark.parametrize("role", ("plain_F", "D", "FPROBE"))
+@pytest.mark.parametrize("output,status", (
+    ("Error:\nType error: Not convertible, while checking Harness.Submission.top\n", "refused"),
+    ("Error: unclassified input\n", "input failure"),
+))
+def test_read_one_uses_canonical_refusal_and_input_verdicts(role, output, status, tmp_path):
+    r = run(OBJECTS[8] if role == "FPROBE" else OBJECTS[0], role, 1001 if role == "FPROBE" else 1)
+    r.update(exit_status=1, status=status, verdict=status, plain_output=output)
+    path, _, _ = source_index(tmp_path, r)
+    assert p2.read_one(path)["status"] == status
 
 
 @pytest.mark.parametrize("gate", tuple(GATES))
@@ -518,10 +678,31 @@ def pinned(directory, name, data):
     return {"path": name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
+def format2_output(r):
+    """Synthetic legacy protocol stream, not a native capture."""
+    from test_probe_read import ProbeLines, conv
+
+    w = ProbeLines()
+    w.probe()
+    w.phase_start("checking")
+    name = r["declaration"]
+    w.decl_start(name, 0)
+    w.convert(name, 0)
+    w.decl_end(name, 0, conversions=conv(1, oracle=1))
+    w.phase_end("checking")
+    return w.text([r["plain_output"].rstrip("\n")])
+
+
+def snapshot_row(**changes):
+    return {"format": 1, "time": "2026-12-09T01:00:00Z", "context": "worker", "namespace": "grade",
+            "job": "job", "pod": "pod", "phase": "Running", "node": "node",
+            "instance_type": "c3-highmem-8", "error": None, **changes}
+
+
 def source_index(directory, r=None, *, output=None, probe_kind="normalized-format-6"):
     directory.mkdir(exist_ok=True)
     r = r or runs()[0]
-    output = r["plain_output"] if output is None else output
+    output = (format2_output(r) if r["role"] == "FPROBE" else r["plain_output"]) if output is None else output
     identity = r["identity"]
     rid = check_run.run_id(identity["build_commit"], r["object"], r["kind"], r["declaration"], "none",
                             identity["caps"]["time_seconds"], sample=r["sample"])
@@ -539,19 +720,125 @@ def source_index(directory, r=None, *, output=None, probe_kind="normalized-forma
                   started_at=identity["started_at"], ended_at=identity["ended_at"], sample=r["sample"],
                   facts={"output_sha256": hashlib.sha256(output.encode()).hexdigest()})
     context = {"identity": identity, "expected_output": r["expected_output"],
-               "captured_m1": r["captured_m1"], "captured_open": r["captured_open"], "kernames": r["kernames"]}
+               "captured_m1": r["captured_m1"], "captured_open": r["captured_open"], "kernames": r["kernames"],
+               "node_facts": [pinned(directory, "20261209T010000Z.jsonl",
+                                     (json.dumps(snapshot_row()) + "\n").encode())]}
     payload = {k: r[k] for k in ("format", "capture", "shadow", "domain", "sites", "kernames")}
     index = {"format": 1, "kind": "p2-source", "role": r["role"],
              "record": pinned(directory, "record.json", record),
              "output": pinned(directory, "output.txt", output.encode()),
              "context": pinned(directory, "context.json", context),
              "probe": {"kind": probe_kind, "file": pinned(directory, "probe.json", payload)} if record["probe"] else None}
+    if r["role"] == "FPROBE":
+        index["probe"] = {"kind": "raw-output", "file": index["output"]}
     (directory / "index.json").write_text(json.dumps(index))
     return directory / "index.json", record, index
 
 
 def rewrite_index(path, index):
     path.write_text(json.dumps(index))
+
+
+@pytest.mark.parametrize("case", ("accepted", "capped", "bad-legacy-field", "D", "observed_D", "format6",
+                                  "normalized6", "wrong-commit"))
+def test_read_one_raw_format2_fprobe(case, tmp_path):
+    from test_probe_read import PortfolioLines
+
+    r = run(OBJECTS[8], "FPROBE", 1001)
+    if case == "capped":
+        r.update(status="time cap", verdict="time cap", exit_status=None, wall_seconds=7200,
+                 plain_output="unfinished\n")
+    elif case in ("D", "observed_D"):
+        r.update(role=case)
+        r["identity"]["build_commit"] = COMMITS["D"]
+    elif case == "wrong-commit":
+        r["identity"]["build_commit"] = COMMITS["D"]
+    output = format2_output(r)
+    if case == "format6":
+        output = PortfolioLines().text([r["plain_output"].rstrip("\n")])
+    elif case == "bad-legacy-field":
+        output = output.replace('"machine_answer":"CbnFail"', '"machine_answer":"invalid"', 1)
+    path, _, index = source_index(tmp_path, r, output=output)
+    index["probe"] = {"kind": "raw-output", "file": index["output"]}
+    if case == "normalized6":
+        payload = {k: run()[k] for k in ("format", "capture", "shadow", "domain", "sites", "kernames")}
+        index["probe"] = {"kind": "normalized-format-6", "file": pinned(tmp_path, "probe.json", payload)}
+    rewrite_index(path, index)
+    before = {name: (tmp_path / name).read_bytes() for name in ("record.json", "output.txt")}
+    if case not in ("accepted", "capped"):
+        with pytest.raises(p2.Refused):
+            p2.read_one(path)
+    else:
+        actual = p2.read_one(path)
+        legacy = p2.pr.read_probe(output, None, before["record.json"])
+        assert actual["format"] == 2 and actual["domain"] is None
+        assert actual["legacy_probe"] == legacy
+        assert actual["status"] == r["status"] and actual["wall_seconds"] == r["wall_seconds"]
+        assert actual["cpu_seconds"] == r["cpu_seconds"] and actual["memory_peak_bytes"] == r["memory_peak_bytes"]
+        assert actual["identity"]["build_commit"] == COMMITS["FPROBE"]
+        assert actual["sites"] == actual["captured_m1"] == actual["captured_open"] == []
+        assert actual["source"]["probe_format"] == 2
+        assert "attempts" not in json.dumps(actual) and "conversion_fuel" not in json.dumps(actual)
+    assert {name: (tmp_path / name).read_bytes() for name in before} == before
+
+
+@pytest.mark.parametrize("case", ("jsonl", "tsv", "known", "not-served", "raw-conflict", "context-conflict",
+    "raw-invalid", "no-snapshot", "no-snapshot-known", "conflicting", "wrong-node", "bad-hash", "unknown", "malformed"))
+def test_read_one_node_snapshot_resolution(case, tmp_path):
+    r = run(p2.FAST_OBJECTS[0], "observed_D", 2001)
+    path, record, index = source_index(tmp_path, r)
+    context = json.loads((tmp_path / "context.json").read_text())
+    if case not in ("known", "raw-conflict", "no-snapshot-known"):
+        record["instance_type"] = context["identity"]["instance_type"] = None
+    if case == "not-served":
+        record["instance_type"] = context["identity"]["instance_type"] = "not served"
+    if case == "raw-invalid":
+        record["instance_type"] = context["identity"]["instance_type"] = True
+    if case == "raw-conflict":
+        record["instance_type"] = context["identity"]["instance_type"] = "n2-standard-8"
+    elif case == "context-conflict":
+        context["identity"]["instance_type"] = "n2-standard-8"
+    refs = context["node_facts"]
+    if case == "tsv":
+        refs[:] = [pinned(tmp_path, "node-types-20261209T0100Z.tsv",
+                          b"worker\tjob\tpod\tRunning\tnode\tc3-highmem-8\n")]
+    elif case in ("no-snapshot", "no-snapshot-known"):
+        del context["node_facts"]
+    elif case == "conflicting":
+        refs.append(pinned(tmp_path, "20261209T020000Z.jsonl",
+                           (json.dumps(snapshot_row(instance_type="n2-standard-8")) + "\n").encode()))
+    elif case in ("wrong-node", "unknown", "malformed"):
+        row = (snapshot_row(node="other-node") if case == "wrong-node" else
+               snapshot_row(instance_type=None, error="label unavailable") if case == "unknown" else {"format": 1})
+        refs[:] = [pinned(tmp_path, "20261209T010000Z.jsonl", (json.dumps(row) + "\n").encode())]
+    elif case == "bad-hash":
+        (tmp_path / refs[0]["path"]).write_text("changed\n")
+    index["record"] = pinned(tmp_path, "record.json", record)
+    index["context"] = pinned(tmp_path, "context.json", context)
+    rewrite_index(path, index)
+    before = (tmp_path / "record.json").read_bytes()
+    if case in ("jsonl", "tsv", "known", "not-served", "no-snapshot-known"):
+        actual = p2.read_one(path)
+        assert actual["identity"]["instance_type"] == "c3-highmem-8"
+        cs = controls()
+        cs[2] = actual
+        f, d = arms()
+        d[0]["source"] = actual["source"]
+        if case == "no-snapshot-known":
+            assert not p2.preflight(cs)["passed"]
+            assert not p2.pipe2_compare(f, d)["matched"]
+            assert actual["source"]["node_type_resolution"] is None
+        else:
+            assert p2.preflight(cs)["passed"]
+            assert p2.pipe2_compare(f, d)["matched"]
+            assert actual["source"]["node_type_resolution"] == {
+                "node": record["node"], "raw_instance_type": record["instance_type"], "instance_type": "c3-highmem-8"}
+            assert [pin for pin in actual["source"]["pins"] if pin["purpose"].startswith("node_facts ")] == [
+                {"purpose": f"node_facts {i}", **ref} for i, ref in enumerate(refs)]
+    else:
+        with pytest.raises(p2.Refused):
+            p2.read_one(path)
+    assert (tmp_path / "record.json").read_bytes() == before
 
 
 @pytest.mark.parametrize("case", ("hash", "accept-exit", "exit-no-accept", "existing", "capture", "shadow",
@@ -723,6 +1010,136 @@ def test_read_one_format6_raw_probe(case, tmp_path):
         if stage not in p2.STAGES[:2]:
             assert actual["attempts"][2]["fuel"]["conversion"] == 1278
             assert actual["attempts"][2]["fuel"]["reduction"] == 1760
+
+
+FUEL_OUTPUT = "Error: Refused: the checker ran out of fuel in unit-fuel-site, while checking Harness.Submission.top\n"
+REFUSAL_OUTPUT = "Error:\nType error: Not convertible, while checking Harness.Submission.top\n"
+
+
+def terminal_probe_source(directory, *, nested=False, bounded_nested=False, final="fuel",
+                          mode="completed", plain=FUEL_OUTPUT, ending="fuel-refusal"):
+    """Synthetic strict format-6 terminal streams, not native captures."""
+    from test_probe_read import (PortfolioLines, ProbeLines, portfolio_aggregate, portfolio_attempt,
+                                 portfolio_call, portfolio_gc)
+
+    r = run()
+    r.update(status=ending, verdict=ending, exit_status=0 if ending == "accepted" else
+             None if ending in ("time cap", "memory kill") else 1, plain_output=plain)
+    w = PortfolioLines()
+    w.phase_start("checking")
+    outside = mode == "outside"
+    name = None if outside else PREFIX + "top"
+    if not outside:
+        w.decl_start(name, 0)
+    c = portfolio_call("full-oracle", final, nested=nested, bounded="fuel" if bounded_nested else "error",
+                       decl=name, pos=None if outside else 0)
+    c["attempts"][2]["nested_fuel"] = bounded_nested
+    if mode in ("active-gc", "closed-gc"):
+        g = portfolio_gc("full-oracle", closed=mode == "closed-gc", bounded="fuel", decl=name)
+        g["attempts"][2]["nested_fuel"] = True
+        if mode == "closed-gc":
+            g["attempts"][-1] = portfolio_attempt("full-oracle", "fuel", nested=True)
+        w.add("gc", g)
+    else:
+        calls = [c]
+        if mode == "unprinted":
+            header = json.loads(w.lines[0][len(check_run.PROBE_PREFIX):])
+            header["all"] = False
+            w.lines[0] = check_run.PROBE_PREFIX + json.dumps(header)
+            earlier = portfolio_call("full-oracle", bounded="fuel", decl=name)
+            earlier["attempts"][2]["nested_fuel"] = True
+            c["idx"] = 1
+            w.add("convert", earlier)
+            calls.insert(0, earlier)
+        elif mode != "absent":
+            w.add("convert", c)
+        if mode == "absent":
+            calls = []
+        if not outside:
+            failed = final in ("fuel", "error") and mode != "absent"
+            ProbeLines.decl_end(w, name, 0, result="error" if failed else "ok",
+                               failed_at="check_wf_decl" if failed else None,
+                               conversions=portfolio_aggregate(calls))
+        w.phase_end("checking", calls=calls if outside else [])
+    output = w.text([plain.rstrip("\n")])
+    path, record, index = source_index(directory, r, output=output)
+    index["probe"] = {"kind": "raw-output", "file": index["output"]}
+    rewrite_index(path, index)
+    return path, record, index
+
+
+@pytest.mark.parametrize("nested", (False, True))
+@pytest.mark.parametrize("bounded_nested", (False, True))
+@pytest.mark.parametrize("mode", ("completed", "outside"))
+@pytest.mark.parametrize("plain", (FUEL_OUTPUT, "Error: NotEnoughFuel unit-fuel-site\n"))
+def test_final_full_oracle_decides_fuel_nesting(nested, bounded_nested, mode, plain, tmp_path):
+    path, _, _ = terminal_probe_source(tmp_path, nested=nested, bounded_nested=bounded_nested, mode=mode, plain=plain)
+    before = {name: (tmp_path / name).read_bytes() for name in ("output.txt", "record.json")}
+    actual = p2.read_one(path)
+    expected = "fuel-refusal-nested" if nested else "fuel-refusal-direct"
+    assert actual["status"] == actual["verdict"] == expected
+    assert actual["endings"] == [expected]
+    assert actual["plain_output"] == plain
+    calls = actual["outside_conversions"] if mode == "outside" else actual["sites"][0]["calls"]
+    assert calls[-1]["attempts"][-1]["fuel"]["nested_fuel"] is nested
+    assert calls[-1]["attempts"][2]["fuel"]["nested_fuel"] is bounded_nested
+    assert {name: (tmp_path / name).read_bytes() for name in before} == before
+
+
+@pytest.mark.parametrize("mode", ("absent", "unprinted", "active-gc", "closed-gc"))
+def test_unprinted_or_open_final_fuel_nesting_stays_unknown(mode, tmp_path):
+    path, _, _ = terminal_probe_source(tmp_path, mode=mode, nested=True)
+    actual = p2.read_one(path)
+    assert actual["status"] == actual["verdict"] == "fuel-refusal"
+    assert actual["endings"] == ["fuel-refusal"]
+
+
+@pytest.mark.parametrize("kind", ("plain", "legacy", "normalized", "decoder-hook"))
+def test_nonwire_fuel_nesting_stays_unknown(kind, tmp_path):
+    r = run(OBJECTS[8], "FPROBE", 1001) if kind == "legacy" else run(role="plain_F" if kind == "plain" else "D")
+    r.update(status="fuel-refusal", verdict="fuel-refusal", exit_status=1, plain_output=FUEL_OUTPUT)
+    if kind in ("normalized", "decoder-hook"):
+        c = call("full-oracle", "fuel")
+        c["attempts"][-1]["fuel"].update(conversion_fuel_o=1, nested_fuel=True)
+        s = site("top")
+        s["calls"] = [c]
+        r["sites"] = [s]
+    path, _, index = source_index(tmp_path, r)
+    decoder = None
+    if kind == "decoder-hook":
+        payload = json.loads((tmp_path / "probe.json").read_text())
+        index["probe"] = {"kind": "raw-output", "file": index["output"]}
+        rewrite_index(path, index)
+        decoder = lambda output, samples, record: payload
+    actual = p2.read_one(path, raw_decoder=decoder)
+    assert actual["status"] == actual["verdict"] == "fuel-refusal"
+
+
+@pytest.mark.parametrize("final,plain,ending", (
+    ("fuel", "Environment is well-formed\n", "accepted"),
+    ("fuel", REFUSAL_OUTPUT, "refused"),
+    ("error", FUEL_OUTPUT, "fuel-refusal"),
+))
+def test_completed_final_refusal_must_agree_with_actual_ending(final, plain, ending, tmp_path):
+    path, _, _ = terminal_probe_source(tmp_path, final=final, plain=plain, ending=ending)
+    with pytest.raises(p2.Refused, match="contradict"):
+        p2.read_one(path)
+
+
+def test_bounded_nested_fuel_does_not_override_full_ordinary_error(tmp_path):
+    path, _, _ = terminal_probe_source(tmp_path, final="error", bounded_nested=True,
+                                       plain=REFUSAL_OUTPUT, ending="refused")
+    assert p2.read_one(path)["status"] == "refused"
+
+
+@pytest.mark.parametrize("ending,plain", (
+    ("time cap", "unfinished\n"), ("memory kill", "Killed\n"),
+    ("checker-oom", "Fatal error: exception Out of memory\n"),
+    ("checker-anomaly", "Anomaly: unexpected exception\n"),
+))
+def test_completed_conversion_does_not_replace_actual_termination(ending, plain, tmp_path):
+    path, _, _ = terminal_probe_source(tmp_path, nested=True, plain=plain, ending=ending)
+    assert p2.read_one(path)["status"] == ending
 
 
 def report_index(tmp_path):

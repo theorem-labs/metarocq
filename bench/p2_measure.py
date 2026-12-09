@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """P2 direct diagnostic measurements, restricted to the G1 milestone (plan v59).
 
-The pure API accepts format-6 *normalized* runs, not native wire captures. A run
+The pure API accepts format-6 *normalized* D/plain runs and format-2 FPROBE
+comparison envelopes, not native wire captures. A run
 has object/role/sample/kind/profile, status/verdict/exit_status, exact nonnegative
 wall_seconds/cpu_seconds and integer memory_peak_bytes, plain_output and
 expected_output, identity, domain, capture=False, shadow=False, sites, kernames,
@@ -20,11 +21,16 @@ references, and probe (null for plain runs, otherwise {kind, file}). Every file
 reference is exactly {path, sha256}; paths are relative to the index and cannot
 escape it. Context supplies identity, expected_output, captured_m1, captured_open
 and kernames. Record is check_run's unchanged record.json, not a replacement
-schema. Probe kind raw-output delegates to probe_read.read_probe and requires
-format 6. Kind normalized-format-6 explicitly selects already normalized probe
-JSON with format/capture/shadow/domain/sites/kernames. This option establishes no
-native replay or wire parity. Raw format 6 uses the strict probe reader; historical
-format-2--5 schemas and meanings remain unchanged.
+schema. Probe kind raw-output delegates to probe_read.read_probe: D/observed_D
+require format 6; the pinned FPROBE requires its retained format 2. FPROBE keeps
+the unchanged legacy fold in legacy_probe, format=2, domain=null and no P2 sites
+or attempts. Kind normalized-format-6 explicitly selects already normalized D
+probe JSON with format/capture/shadow/domain/sites/kernames. This option establishes
+no native replay or wire parity. Historical format-2--5 decoders remain unchanged.
+Context may also pin node_facts, a list of node_types snapshots. Its identity
+mirrors the raw instance_type, including null; only the normalized identity is
+enriched by lookup of the raw record's node. Snapshot pins and resolution remain
+in source, never in the raw record. CLI comparisons require resolved snapshots.
 
 Report index (format 1, kind p2-report): objects, controls, f_samples, d_samples
 are lists of pinned read-one output files; evidence is one pinned JSON file.
@@ -49,7 +55,9 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Callable
 
+import bet1402
 import check_run
+import node_types
 import probe_read as pr
 
 SHORT_BUDGET = 1_000_000
@@ -96,7 +104,7 @@ PIPE2_SAMPLES = (1001, 1002, 1003)
 SITE_STATUSES = ("unreached", "reached-open", "completed", "completed-without-bounded-stage")
 NO_OBSERVATION = ("skipped", "duplicate finished pods", "input failure", "load failure", "setup failure", "lost")
 FAILURE_ENDINGS = ("time cap", "memory kill", "checker-oom", "checker-anomaly", "refused",
-                   "fuel-refusal-direct", "fuel-refusal-nested")
+                   "fuel-refusal", "fuel-refusal-direct", "fuel-refusal-nested")
 STATUSES = ("accepted", *NO_OBSERVATION, *FAILURE_ENDINGS)
 GATES = ("native", "proof", "axiom", "default_specialization", "full_fallback", "extraction")
 BASE = "66799c56d6f73adcaef876c1328b96e2180c5837"
@@ -180,7 +188,7 @@ def resolve_suffix(suffix, kernames):
     return matches[0] if matches else None
 
 
-def _utc(identity):
+def _timestamps(identity):
     values = []
     for key in ("started_at", "ended_at"):
         value = _text(identity.get(key), key)
@@ -191,8 +199,13 @@ def _utc(identity):
         _require(dt.tzinfo is not None and dt.utcoffset() == timezone.utc.utcoffset(dt), f"{key}: not UTC")
         values.append(dt)
     _require(values[0] <= values[1], "end precedes start")
-    _require(values[0].date() == values[1].date(), "start/end UTC date mismatch")
-    return values[0].date().isoformat()
+    return tuple(values)
+
+
+def _utc(identity):
+    start, end = _timestamps(identity)
+    _require(start.date() == end.date(), "start/end UTC date mismatch")
+    return start.date().isoformat()
 
 
 def _identity(identity):
@@ -225,7 +238,7 @@ def _identity(identity):
     _require(isinstance(node.get("model"), str) and node["model"].strip().lower() not in _UNKNOWN,
              "unknown CPU model")
     _whole(node.get("cpus"), "CPU count", positive=True)
-    return _utc(identity)
+    return _timestamps(identity)
 
 
 def _attempt(a, stage, *, active=False):
@@ -261,14 +274,19 @@ def _attempt(a, stage, *, active=False):
             _require(f[f"{key}_depth"] <= bound and f[f"{key}_depth"] <= f[f"{key}_units"],
                      f"{stage}: impossible supplied fuel depth", "Q3")
         _whole(f.get("reducer_entries"), f"{stage} reducer entries")
+        _require(f["reducer_entries"] != 0 or all(f[k] == 0 for k in
+                 ("reduction_depth", "reduction_units", "reduction_fuel_o")),
+                 "reduction work without reducer entries")
         for key in ("nested_fuel", "caught_exhaustion"):
-            _require(type(f.get(key)) is bool or active and f.get(key) is None,
-                     f"{stage}: {key} is not boolean/null for this state")
+            _require(f.get(key) is None if active else type(f.get(key)) is bool,
+                     f"{stage}: {key} must be {'null' if active else 'boolean'}")
         exhausted = f["conversion_fuel_o"] + f["reduction_fuel_o"] > 0
-        _require(not f["caught_exhaustion"] or exhausted, "caught exhaustion without FuelO")
         if not active:
             _require(answer in ("accepted", "error", "fuel"), f"{stage}: unsupported oracle answer")
             _require(answer != "fuel" or exhausted, "fuel refusal without FuelO")
+            _require(f["caught_exhaustion"] == (answer == "accepted" and exhausted),
+                     "caught exhaustion contradicts answer and FuelO")
+            _require(answer == "fuel" or not f["nested_fuel"], "nested fuel without fuel answer")
     else:
         _require(fuel is None, f"{stage}: non-oracle fuel counters")
     if stage == "syntactic" and not active:
@@ -348,10 +366,19 @@ def _site(s):
 
 def _run(r, *, measurements=True, sites=True):
     _mapping(r, "run")
-    _require(type(r.get("format")) is int and r["format"] == 6, "unsupported normalized format (requires 6)")
+    legacy = r.get("role") == "FPROBE"
+    _require(type(r.get("format")) is int and r["format"] == (2 if legacy else 6),
+             "unsupported normalized format for role (FPROBE requires 2; D/plain requires 6)")
     _require(r.get("capture") is False, "capture mode is not benchmark evidence")
     _require(r.get("shadow") is False, "P1 shadow run is not P2 evidence")
-    _domain(r.get("domain"))
+    if legacy:
+        _require(r.get("domain") is None and r.get("sites") == [] and
+                 r.get("captured_m1") == [] and r.get("captured_open") == [],
+                 "FPROBE cannot supply P2 bounds or site evidence")
+        _require(_mapping(r.get("identity"), "identity").get("build_commit") == FPROBE,
+                 "FPROBE requires retained F-order commit")
+    else:
+        _domain(r.get("domain"))
     _text(r.get("object"), "object")
     _text(r.get("role"), "role")
     _whole(r.get("sample"), "sample", positive=True)
@@ -389,7 +416,7 @@ def _run(r, *, measurements=True, sites=True):
     return r
 
 
-def _diagnostic_output(text):
+def _diagnostic_output(text, *, probe_format=6):
     """Strip only well-formed diagnostic lines; malformed diagnostics are invalid."""
     _require(isinstance(text, str), "output is not text")
     result = []
@@ -407,7 +434,8 @@ def _diagnostic_output(text):
             _require(not event.get("capture") and not event.get("shadow") and
                      not any("shadow" in key for key in event), "capture/shadow diagnostic event")
             if event["ev"] == "probe":
-                _require(type(event.get("format")) is int and event["format"] == 6, "unsupported probe format")
+                _require(type(event.get("format")) is int and event["format"] == probe_format,
+                         f"unsupported probe format for role (requires {probe_format})")
         else:
             result.append(line)
     return "".join(result)
@@ -419,6 +447,12 @@ def _match(runs, *, check_file=True):
     if not runs:
         return ["no eligible observations"]
     first = runs[0]
+    for i, r in enumerate(runs):
+        if "source" in r:
+            source = r["source"]
+            resolution = source.get("node_type_resolution") if isinstance(source, Mapping) else None
+            if not isinstance(resolution, Mapping) or resolution.get("instance_type") != r["identity"]["instance_type"]:
+                reasons.append(f"sample {i}: instance type lacks pinned node snapshot resolution")
     keys = (*_COMMON_IDENTITY, *(("check_file_sha256",) if check_file else ()))
     for key in keys:
         if any(r["identity"].get(key) != first["identity"].get(key) for r in runs[1:]):
@@ -878,11 +912,15 @@ def _decode_text(data, what):
 
 
 def _ending(record, plain):
-    """Cgroup termination, checker exceptions and direct/nested fuel stay distinct."""
-    accepted = bool(re.search(r"(?m)^Environment is well-formed(?:$| and )", plain))
+    """Keep actual endings distinct; printed fuel errors do not preserve conversion nesting."""
+    outcome = bet1402.load("outcome")
+    verdict = outcome.run_verdict(record["exit_status"], plain, record["time_cap"],
+                                  record["oom_killed"] is True, check_run.rocq_ran(record))
+    accepted = verdict.verdict == outcome.ACCEPTED
+    # A success-looking line cannot override T1, even after a cap or alongside another verdict.
+    has_success = any(line.startswith(outcome.SUCCESS) for line in plain.splitlines())
     errors = bool(re.search(r"(?mi)^(?:Error:|Refused:)|Stack overflow|Out.of.memory|ran out of fuel|NotEnoughFuel", plain))
-    _require(not accepted or record["exit_status"] == 0 and not record["time_cap"] and
-             not record["oom_killed"] and not errors and record["input_refused"] is None and
+    _require(not has_success or accepted and not errors and record["input_refused"] is None and
              record["setup_failed"] is None, "contradictory acceptance versus exit/termination/error")
     if record["input_refused"] is not None:
         return "input failure"
@@ -896,13 +934,41 @@ def _ending(record, plain):
         return "accepted"
     _require(record["exit_status"] != 0, "contradictory zero exit without acceptance output")
     if "ran out of fuel" in plain or "NotEnoughFuel" in plain:
-        nested = "while checking" in plain or "IllFormedDecl" in plain
-        return "fuel-refusal-nested" if nested else "fuel-refusal-direct"
+        return "fuel-refusal"
     if re.search(r"Out of memory|out of memory|Out_of_memory", plain):
         return "checker-oom"
     if "Stack overflow" in plain or "Anomaly" in plain:
         return "checker-anomaly"
-    return "refused"
+    if verdict.verdict == outcome.REFUSED:
+        return "refused"
+    return "load failure" if verdict.row == 8 else "input failure"
+
+
+def _probe_ending(status, read):
+    """Only a strict completed final conversion can establish direct/nested full-oracle fuel."""
+    calls = [c for d in read["declarations"] for c in d["conversions"]] + read["outside_conversions"]
+    final = max(calls, key=lambda c: c["line"], default=None)
+    if final is None or final["result"] != "refused":
+        return status
+    # A later open conversion/declaration makes this printed call insufficient final evidence.
+    for d in read["declarations"]:
+        g = d["last_gc"]
+        if d["start_line"] > final["line"] or (
+                g is not None and g["line"] > final["line"] and g["conv_stage"] is not None):
+            return status
+    g = read["outside_gc"]
+    if g is not None and g["line"] > final["line"] and g["conv_stage"] is not None:
+        return status
+    # A process cap/kill or checker exception is an actual ending, not a completed checker verdict.
+    if status in ("time cap", "memory kill", "checker-oom", "checker-anomaly"):
+        return status
+    attempt = final["attempts"][-1]
+    fuel = attempt["answer"] == "fuel"
+    _require(attempt["stage"] == "full-oracle" and status == ("fuel-refusal" if fuel else "refused"),
+             "completed final conversion contradicts actual ending")
+    if fuel:
+        return "fuel-refusal-nested" if attempt["nested_fuel"] else "fuel-refusal-direct"
+    return status
 
 
 def _probe_payload(read):
@@ -1001,21 +1067,28 @@ def read_one(path, *, raw_decoder: Callable | None = None):
             inputs.sources.append({"purpose": "probe", **probe["file"]})
         else:
             probe_data = inputs.pinned(probe["file"], "probe", small=probe["kind"] != "raw-output")
+    context = _json(context_data, "context")
+    _keys(context, ("identity", "expected_output", "captured_m1", "captured_open", "kernames",
+                    *(("node_facts",) if isinstance(context, dict) and "node_facts" in context else ())), "context")
+    snapshots = {}
+    for i, ref in enumerate(_list(context.get("node_facts", []), "node_facts")):
+        data = inputs.pinned(ref, f"node_facts {i}")
+        _require(ref["path"] not in snapshots, "repeated node snapshot path")
+        snapshots[ref["path"]] = data
     try:
         check_run.read_record(raw)
     except ValueError as error:
         raise Refused(f"record: {error}") from None
     record = _json(raw, "record")
-    context = _keys(_json(context_data, "context"),
-                    ("identity", "expected_output", "captured_m1", "captured_open", "kernames"), "context")
     _require(record.get("planted") is None and record.get("perf") is None, "capture/planted/profile record")
     _require(isinstance(record.get("facts"), dict), "missing record facts")
     _require(record["facts"].get("output_sha256") == index["output"]["sha256"], "record output hash mismatch")
     output = _decode_text(output_data, "output")
-    plain = _diagnostic_output(output)
-    status = _ending(record, plain)
     role = index["role"]
     _require(role in (*PREFLIGHT_ROLES, "D", "FPROBE"), "wrong source role")
+    legacy = role == "FPROBE"
+    plain = _diagnostic_output(output, probe_format=2 if legacy else 6)
+    status = _ending(record, plain)
     observed = role in ("D", "FPROBE", "observed_D")
     _require(type(record.get("probe")) is bool and record["probe"] == observed,
              "source role/probe record disagreement")
@@ -1024,11 +1097,23 @@ def read_one(path, *, raw_decoder: Callable | None = None):
         _require(plain == output, "plain source contains diagnostic events")
         payload = {"format": 6, "capture": False, "shadow": False, "domain": dict(DOMAIN), "sites": [], "kernames": []}
     elif probe["kind"] == "normalized-format-6":
+        _require(not legacy, "FPROBE requires raw format-2 output, not normalized-format-6")
         payload = _probe_payload(_json(probe_data, "normalized-format-6"))
     else:
         _require(probe_data == output_data, "raw probe output differs from pinned Rocq output")
         try:
-            payload = _probe_payload((raw_decoder or pr.read_probe)(output, None, raw))
+            if legacy:
+                _require(raw_decoder is None, "FPROBE requires the canonical raw probe reader")
+                read = pr.read_probe(output, None, raw)
+                _require(read["lost_lines"] == 0, "lost FPROBE lines")
+                payload = {"format": 2, "capture": False, "shadow": False, "domain": None, "sites": [],
+                           "kernames": [d["name"] for d in read["declarations"]], "legacy_probe": read,
+                           "active_phase": next(iter(read["open_phases"]), None)}
+            else:
+                read = (raw_decoder or pr.read_probe)(output, None, raw)
+                payload = _probe_payload(read)
+                if raw_decoder is None:
+                    status = _probe_ending(status, read)
         except ValueError as error:
             raise Refused(f"raw probe reader: {error}") from None
     identity = dict(_mapping(context["identity"], "context identity"))
@@ -1040,6 +1125,18 @@ def read_one(path, *, raw_decoder: Callable | None = None):
              "context/record hardware conflict")
     _require(record.get("argv") == [record.get("executable"), *identity.get("flags", [])],
              "context/record load flags conflict")
+    resolution = None
+    if snapshots:
+        try:
+            resolved = node_types.lookup(_text(record.get("node"), "record node"), snapshots)
+        except node_types.Refused as error:
+            raise Refused(f"node snapshots: {error}") from None
+        raw_type = record.get("instance_type")
+        _require(raw_type is None or isinstance(raw_type, str), "invalid raw instance type")
+        known = isinstance(raw_type, str) and raw_type.strip().lower() not in _UNKNOWN
+        _require(not known or raw_type == resolved, "raw instance type conflicts with node snapshots")
+        identity["instance_type"] = resolved
+        resolution = {"node": record["node"], "raw_instance_type": raw_type, "instance_type": resolved}
     sample = record.get("sample", 1)
     rid = check_run.check_identity(record["run_id"], sample)
     declaration12 = (hashlib.sha256(record["declaration"].encode()).hexdigest()[:12]
@@ -1048,7 +1145,7 @@ def read_one(path, *, raw_decoder: Callable | None = None):
              (identity["build_commit"][:12], record["object"], record["kind"], declaration12,
               record["profile"], identity["caps"]["time_seconds"]),
              "record run ID contradicts build/object/declaration/controls")
-    r = {"format": 6, "object": record["object"], "role": role, "sample": sample,
+    r = {"format": payload["format"], "object": record["object"], "role": role, "sample": sample,
          "kind": record["kind"], "declaration": record["declaration"], "profile": record["profile"],
          "status": status, "verdict": status, "exit_status": record["exit_status"],
          "capture": payload.get("capture"), "shadow": payload.get("shadow"), "domain": payload.get("domain"),
@@ -1062,8 +1159,10 @@ def read_one(path, *, raw_decoder: Callable | None = None):
                     or [status],
          "source": {"index": index_ref, "pins": inputs.sources, "run_id": record["run_id"], "pod": record["pod"],
                     "probe_input_kind": probe["kind"] if probe else None,
+                    "probe_format": 2 if legacy else 6 if probe else None,
+                    "node_type_resolution": resolution,
                     "native_wire_parity_established": False}}
-    for field in ("outside_conversions", "outside_open_call"):
+    for field in ("outside_conversions", "outside_open_call", "legacy_probe"):
         if field in payload:
             r[field] = payload[field]
     _run(r)
