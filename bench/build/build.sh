@@ -10,6 +10,8 @@
 # P2_CAPTURE=1 uses all eight targets, C's digest-pinned clean extraction reference and the digest-staged
 # BASE..C changed-path list. It retains exact comparison evidence and format-6 portfolio/GC captures separately
 # from P1's historical recovery; pack, smoke, build records and immutable publication remain the ordinary build's.
+# After that publication its guarded native rows (p2_native_rows), then the optional Timeout rows, run; neither
+# changes the Job's exit.
 set -uo pipefail
 umask 022
 : "${HOST:?}" "${CHECKER:?}" "${COMMIT:?}" "${IMAGE_DIGEST:?}" "${PATCH:?}" "${INPUTS:?}" "${JOBS:?}" "${IN:?}" "${DEST:?}" "${WITH_TEST_SUITE:?}"
@@ -230,31 +232,6 @@ p1_checkpoint() (
     --sha256 "$GT_CHECKPOINT_SHA256" --commit "$GT_CHECKPOINT_COMMIT" --out "$BET2428_GT_E68F" || return 38
 )
 
-# Package the installed build once. P2 needs this archive before its risky native rows.
-pack_install() {
-  find /opt/opam-root -xdev -printf '%y %p\n' | LC_ALL=C sort > "$OUT/after.lst"
-  LC_ALL=C comm -13 "$OUT/before.lst" "$OUT/after.lst" > "$OUT/added.lst"
-  cut -d' ' -f2- "$OUT/added.lst" | LC_ALL=C sort > /scratch/added.paths
-  find /opt/opam-root -xdev -newer /scratch/stamp ! -type d -printf '%p\n' | LC_ALL=C sort > /scratch/newer.paths
-  LC_ALL=C comm -23 /scratch/newer.paths /scratch/added.paths > "$OUT/modified.lst"
-  echo "added entries: $(wc -l < "$OUT/added.lst") (by type: $(cut -c1 "$OUT/added.lst" | sort | uniq -c | tr '\n' ' '))"
-  echo "pre-existing files changed by the install: $(wc -l < "$OUT/modified.lst")"
-  cat /scratch/added.paths "$OUT/modified.lst" | cut -c2- > /scratch/pack.paths
-  tar -C / --no-recursion -czf /scratch/metarocq.tar.gz -T /scratch/pack.paths || return 40
-  ( cd /scratch && sha256sum metarocq.tar.gz ) > "$OUT/metarocq.tar.gz.sha256" || return 40
-}
-
-p2_native_prepare() {
-  pack_install || return $?
-  export BET2428_NATIVE_ARCHIVE=/scratch/metarocq.tar.gz
-  export BET2428_NATIVE_UPLOAD_PREFIX="$DEST/native-captures/$HOSTNAME"
-  export BET2428_NATIVE_READBACK_URI="gs://theorem-build-io/${BET2428_REPORTS}created/${BET2428_INTENT}.json"
-  mkdir -p "$OUT/schedule-probe" || return 38
-  timeout --foreground --kill-after=5 25 python3 /scratch/gcs.py get "$BET2428_NATIVE_READBACK_URI" \
-    "$OUT/schedule-probe/job-created.json" > "$OUT/schedule-probe/readback.log" 2>&1 \
-    || : > "$OUT/schedule-probe/job-created.json"
-}
-
 main() {
   phase start
   echo "pod=$HOSTNAME node=${NODE_NAME:-unknown} host=$HOST checker=$CHECKER commit=$COMMIT patch=$PATCH image_digest=$IMAGE_DIGEST jobs=$JOBS"
@@ -464,8 +441,6 @@ main() {
     done
     [ "$checks_failed" = 0 ] || return 38
 
-    # The runner uploads this archive and earlier rows, with hashes, before P2-R5.
-    if [ "${P2_CAPTURE-}" = 1 ]; then p2_native_prepare || return $?; fi
     phase schedule-capture
     mkdir -p "$OUT/schedule-probe" "$OUT/schedule-probe-gc" || return 38
     BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture CAPTURE_DIR=/scratch/out/schedule-probe \
@@ -507,7 +482,18 @@ main() {
   fi
 
   phase pack
-  if [ "${P2_CAPTURE-}" != 1 ]; then pack_install || return $?; fi
+  find /opt/opam-root -xdev -printf '%y %p\n' | LC_ALL=C sort > "$OUT/after.lst"
+  LC_ALL=C comm -13 "$OUT/before.lst" "$OUT/after.lst" > "$OUT/added.lst"
+  cut -d' ' -f2- "$OUT/added.lst" | LC_ALL=C sort > /scratch/added.paths
+  find /opt/opam-root -xdev -newer /scratch/stamp ! -type d -printf '%p\n' | LC_ALL=C sort > /scratch/newer.paths
+  LC_ALL=C comm -23 /scratch/newer.paths /scratch/added.paths > "$OUT/modified.lst"
+  echo "added entries: $(wc -l < "$OUT/added.lst") (by type: $(cut -c1 "$OUT/added.lst" | sort | uniq -c | tr '\n' ' '))"
+  echo "pre-existing files changed by the install: $(wc -l < "$OUT/modified.lst")"; head -20 "$OUT/modified.lst"
+  echo "added top-level dirs:"; sed 's|^/opt/opam-root/harness/||' /scratch/added.paths | cut -d/ -f1-3 | sort | uniq -c | sort -rn | head -20
+  cat /scratch/added.paths "$OUT/modified.lst" | sed 's|^/||' > /scratch/pack.paths
+  tar -C / --no-recursion -czf /scratch/metarocq.tar.gz -T /scratch/pack.paths || return 40
+  ( cd /scratch && sha256sum metarocq.tar.gz ) > "$OUT/metarocq.tar.gz.sha256"
+  echo "tarball: $(stat -c %s /scratch/metarocq.tar.gz) bytes, $(tar -tzf /scratch/metarocq.tar.gz | wc -l) members, sha256 $(cut -d' ' -f1 "$OUT/metarocq.tar.gz.sha256")"
 
   phase cmxs
   grep '/metarocq_safechecker_plugin\.cmxs$' /scratch/added.paths | while read -r p; do sha256sum "$p"; done > "$OUT/cmxs.txt"
@@ -553,6 +539,37 @@ main() {
   grep -q 'Environment is well-formed' "$OUT/smoke.out" || { echo "smoke output lacks 'Environment is well-formed'"; return 61; }
   touch "$OUT/ok"
   phase built
+}
+
+# P2's six guarded native rows, only after core publication: the archive and every earlier capture are already
+# published with their hashes (core-sha256.txt), and the time left once they end is spent on these rows, not on the
+# core's own steps and uploads. A cut, unrun or unexpected row is a report trigger; it never changes the Job's exit.
+p2_native_rows() {
+  local capture="$OUT/schedule-probe-native" capture_rc f prefix
+  phase native-rows
+  mkdir -p "$capture" || return 0
+  prefix="$DEST/native-captures/$HOSTNAME"
+  export BET2428_NATIVE_UPLOAD_PREFIX="$prefix"
+  export BET2428_NATIVE_CORE_REFERENCE="$DEST/complete.json"
+  export BET2428_NATIVE_READBACK_URI="gs://theorem-build-io/${BET2428_REPORTS}created/${BET2428_INTENT}.json"
+  timeout --foreground --kill-after=5 25 python3 /scratch/gcs.py get "$BET2428_NATIVE_READBACK_URI" "$capture/job-created.json" \
+    > "$capture/readback.log" 2>&1 || : > "$capture/job-created.json"
+  (
+    cd "$SRC/metarocq" || exit 38
+    BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-guarded CAPTURE_DIR=/scratch/out/schedule-probe-native
+  ) > "$capture/capture.log" 2>&1
+  capture_rc=$?
+  echo "$capture_rc" > "$capture/capture.exit"
+  for f in "$capture"/capture.{log,exit} "$capture"/readback.log; do
+    if [ -f "$f" ]; then sha256sum "$f"; fi
+  done > "$capture/post-sha256.txt"
+  for f in "$capture"/capture.{log,exit} "$capture"/readback.log "$capture"/post-sha256.txt; do
+    if [ -f "$f" ]; then
+      timeout --foreground --kill-after=5 25 python3 /scratch/gcs.py put "$f" "$prefix/${f#"$capture"/}" || echo "native upload failed: $f"
+    fi
+  done
+  echo "guarded native rows exit $capture_rc; core already complete"
+  return 0
 }
 
 # Optional evidence runs only after core publication; it cannot change core success.
@@ -683,7 +700,7 @@ work() {
       retain_failure "$DEST/failed/$HOSTNAME"
       exit 4
     }
-    if [ "${P2_CAPTURE-}" = 1 ]; then optional_timeout_capture; fi
+    if [ "${P2_CAPTURE-}" = 1 ]; then p2_native_rows; optional_timeout_capture; fi
     phase done
     exit 0
   fi

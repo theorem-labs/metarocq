@@ -11,6 +11,7 @@ import subprocess
 import time
 
 import probe_read as pr
+import publication
 import timeout_path as tp
 
 GUARDED_ROWS = ("P2-R5", "P2-R5-bounded", "P2-R8", "P2-R9", "B09", "B10")
@@ -18,6 +19,12 @@ ROW_LIMIT = 600
 CAP_BYTES = 24 * 2**30
 MAX_CURRENT = 32 * 2**30
 SAMPLES = ("search", "K-1", "K", "K+1", "default", "full")
+CORE_COMPLETE = "core-complete.json"
+CORE_HASHES = "core-sha256.txt"
+# Each core artifact the native rows stand on, at the pod path whose `sha256sum PATH` line build.sh's publication
+# writes to core-sha256.txt (OUT is /scratch/out).
+CORE_ARTIFACTS = {"metarocq.tar.gz": "/scratch/metarocq.tar.gz",
+                  "schedule-probe/raw-sha256.txt": "/scratch/out/schedule-probe/raw-sha256.txt"}
 
 
 def command_window(clock, *, now, margin):
@@ -91,22 +98,74 @@ def row_command(capture, spec):
 
 
 def upload_file(path, prefix):
-    limit = "900" if path.name == "metarocq.tar.gz" else "25"
-    done = subprocess.run(["timeout", "--foreground", "--kill-after=5", limit, "python3", "/scratch/gcs.py",
+    done = subprocess.run(["timeout", "--foreground", "--kill-after=5", "25", "python3", "/scratch/gcs.py",
                            "put", str(path), prefix.rstrip("/") + "/" + path.name])
     tp._require(done.returncode == 0, f"native evidence upload failed: {path.name} (exit {done.returncode})")
 
 
-def checkpoint(capture, archive, prefix):
-    """Publish the built archive and every earlier capture, with hashes, before R5 can start."""
-    tp._require(archive.is_file(), "missing D build archive before native rows")
-    files = [archive] + sorted(p for p in capture.iterdir() if p.is_file() and p.suffix in
-                              (".stdout", ".stderr", ".exit", ".txt", ".v"))
-    receipt = {"files": {p.name: tp._sha(p) for p in files}, "upload_prefix": prefix.rstrip("/") + "/earlier"}
+def download(uri, path):
+    done = subprocess.run(["timeout", "--foreground", "--kill-after=5", "25", "python3", "/scratch/gcs.py",
+                           "get", uri, str(path)])
+    tp._require(done.returncode == 0, f"download of {uri} failed (exit {done.returncode})")
+
+
+def _core_base(reference):
+    tp._require(isinstance(reference, str) and reference.startswith("gs://")
+                and reference.endswith("/" + publication.COMPLETE), "missing or invalid core reference")
+    return reference.removesuffix(publication.COMPLETE)
+
+
+def _core_attempt(capture, reference):
+    """The attempt that the retained copy of complete.json names; it must list core-sha256.txt and both artifacts."""
+    _core_base(reference)
+    ref = tp._read_json(capture / CORE_COMPLETE)
+    files = ref.get("files") if isinstance(ref, dict) else None
+    tp._require(isinstance(ref, dict) and type(ref.get("format")) is int and ref["format"] == 1
+                and ref.get("marker") == "build.json" and isinstance(ref.get("attempt"), str)
+                and publication._ATTEMPT.fullmatch(ref["attempt"]) is not None
+                and isinstance(files, list) and all(isinstance(name, str) for name in files),
+                f"{reference}: reference has another form")
+    missing = sorted({CORE_HASHES, *CORE_ARTIFACTS} - set(files))
+    tp._require(not missing, f"{reference}: attempt {ref['attempt']} lists no {', '.join(missing)}")
+    return ref["attempt"]
+
+
+def core_hashes(text):
+    """Each CORE_ARTIFACTS digest in core-sha256.txt's text; a malformed, duplicate or absent line refuses."""
+    values = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        match = re.fullmatch(r"([0-9a-f]{64})  (/[^\r\n]+)", line)
+        tp._require(match is not None, f"{CORE_HASHES}:{number}: malformed SHA-256 entry")
+        digest, path = match.groups()
+        tp._require(path not in values, f"{CORE_HASHES}:{number}: duplicate path {path}")
+        values[path] = digest
+    missing = [name for name, path in CORE_ARTIFACTS.items() if path not in values]
+    tp._require(not missing, f"{CORE_HASHES} lacks {', '.join(missing)}")
+    return {name: values[path] for name, path in CORE_ARTIFACTS.items()}
+
+
+def core_receipt(capture, reference):
+    """checkpoint's and read_capture's one reading of the retained complete.json and core-sha256.txt copies."""
+    attempt = _core_attempt(capture, reference)
+    return {"core_reference": reference, "attempt": attempt, "error": None,
+            "sha256": core_hashes((capture / CORE_HASHES).read_text())}
+
+
+def checkpoint(capture, reference, prefix):
+    """Before R5 can start, record D's published core attempt, which already holds the build archive and every
+    earlier capture with their hashes. An unread core reference is the receipt's error, and no command starts."""
+    try:
+        base = _core_base(reference)
+        download(reference, capture / CORE_COMPLETE)
+        attempt = _core_attempt(capture, reference)
+        download(f"{base}attempts/{attempt}/{CORE_HASHES}", capture / CORE_HASHES)
+        receipt = core_receipt(capture, reference)
+    except (OSError, ValueError) as error:
+        receipt = {"core_reference": reference, "error": "core reference not established: " + str(error)}
     tp._write_json(capture / "before-native.json", receipt)
-    for path in files:
-        upload_file(path, receipt["upload_prefix"])
-    upload_file(capture / "before-native.json", prefix)
+    for name in (CORE_COMPLETE, CORE_HASHES, "before-native.json"):
+        if (capture / name).is_file():
+            upload_file(capture / name, prefix)
     return receipt
 
 
@@ -176,18 +235,20 @@ def capture_guarded(root, capture, environ):
     tp._require(prefix.startswith("gs://"), "missing immutable native upload prefix")
     clock = tp.job_clock(capture / "job-created.json", job_name=environ.get("BET2428_JOB_NAME"),
                          intent=environ.get("BET2428_INTENT"), expected_deadline=tp.P2_DEADLINE_SECONDS)
+    reference = environ.get("BET2428_NATIVE_CORE_REFERENCE")
     context = {"clock": clock, "upload_margin_seconds": tp.UPLOAD_MARGIN, "upload_prefix": prefix,
-               "readback_uri": environ.get("BET2428_NATIVE_READBACK_URI"), "rows": list(GUARDED_ROWS)}
+               "readback_uri": environ.get("BET2428_NATIVE_READBACK_URI"), "core_reference": reference,
+               "rows": list(GUARDED_ROWS)}
     tp._write_json(capture / "native-context.json", context)
-    blocked = environ.get("BET2428_NATIVE_BLOCK_REASON") or None
+    blocked = None
     try:
-        checkpoint(capture, Path(environ.get("BET2428_NATIVE_ARCHIVE", "/scratch/metarocq.tar.gz")), prefix)
+        blocked = checkpoint(capture, reference, prefix)["error"]
         for name in ("native-context.json", "job-created.json"):
             upload_file(capture / name, prefix)
     except (OSError, tp.Refused) as error:
-        blocked = "archive/earlier evidence not uploaded: " + str(error)
+        blocked = blocked or "native checkpoint not uploaded: " + str(error)
         if not (capture / "before-native.json").is_file():
-            tp._write_json(capture / "before-native.json", {"error": blocked})
+            tp._write_json(capture / "before-native.json", {"core_reference": reference, "error": blocked})
     records = []
     for row in GUARDED_ROWS:
         k = None
@@ -207,7 +268,8 @@ def capture_guarded(root, capture, environ):
     tp._write_json(capture / "native-report.json", {"commands": records, "report_triggers": [
         reason for r in records for reason in r["classification"]["report_triggers"]]})
     names = {p.name for p in capture.iterdir() if p.name.startswith(("P2-R5", "P2-R8", "P2-R9", "B09", "B10"))}
-    names |= {"before-native.json", "native-context.json", "job-created.json", "native-report.json"}
+    names |= {"before-native.json", "native-context.json", "job-created.json", "native-report.json",
+              CORE_COMPLETE, CORE_HASHES}
     tp._write_hashes(capture, {n for n in names if (capture / n).is_file()}, "native-raw-sha256.txt")
     for name in ("native-report.json", "native-raw-sha256.txt"):
         upload_file(capture / name, prefix)
@@ -240,6 +302,16 @@ def read_capture(capture):
     tp._require(required <= set(raw), "missing native command inventory")
     tp._require({n.removesuffix(".record.json") for n in raw if n.endswith(".record.json")} == expected_stems,
                 "extra native command inventory")
+    core = tp._read_json(capture / "before-native.json")
+    tp._require(isinstance(core, dict) and tp._same(core.get("core_reference"), context.get("core_reference")),
+                "native core reference differs from capture context")
+    if core.get("error") is None:
+        tp._require({CORE_COMPLETE, CORE_HASHES} <= set(raw), "missing hash-bound core reference")
+        tp._require(tp._same(core, core_receipt(capture, context["core_reference"])),
+                    "core reference receipt differs from retained core reference")
+    else:
+        tp._require(set(core) == {"core_reference", "error"} and isinstance(core["error"], str) and bool(core["error"]),
+                    "invalid core reference error")
     reports = []
     for name in sorted(n for n in raw if n.endswith(".record.json")):
         record = tp._read_json(capture / name)
@@ -273,6 +345,7 @@ def read_capture(capture):
                         "unrun command lacks reason or exit 125")
         if record["state"] == "completed":
             tp._require(window["allowed"] and gate["allowed"], "native command started without proved guards")
+            tp._require(core["error"] is None, "native command started without core reference")
         code = int((capture / (stem + ".exit")).read_text())
         tp._require(code == record["exit"], "native exit receipt mismatch")
         limits_file = capture / (stem + ".limits.txt")

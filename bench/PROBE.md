@@ -235,6 +235,7 @@ Only H1 build/tester Jobs run native capture commands, never the shared issue po
 ```sh
 BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture CAPTURE_DIR=/scratch/out/schedule-probe
 BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-gc GC_CAPTURE_DIR=/scratch/out/schedule-probe-gc
+BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-guarded CAPTURE_DIR=/scratch/out/schedule-probe-native
 BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-timeout TIMEOUT_CAPTURE_DIR=/scratch/out/schedule-probe-timeout
 ```
 
@@ -246,7 +247,8 @@ and leaves every row unrun without the readback.
 The P2 capture Makefile runs `P2-R1`, `P2-R2`, `P2-R3`, `P2-R4a`,
 `P2-R4b-direct`, `P2-R4b-nested`, `P2-R5`, `P2-R6`, `P2-R7-direct`,
 `P2-R7-nested` and `P2-R9` through the schedule. `P2-R5-bounded`, `P2-R8` and
-`B01`–`B14` call the bounded entry directly. Every row runs at both `Conv` and `Cumul`
+`B01`–`B14` call the bounded entry directly. `capture` runs all but the six guarded
+rows below; `capture-guarded` runs those. Every row runs at both `Conv` and `Cumul`
 with a `.off` twin. Completed witnesses require identical checker stdout and exit,
 and empty off stderr. An off command that is cut or unrun is not a parity witness.
 Keep the production-default `tiny.v` SafeCheck, identity captures,
@@ -287,15 +289,28 @@ Format-6 attempt records also retain each oracle's CPU/wall seconds, answer and 
 observations. The off twin disables only `BET2428_PROBE`/`BET2428_PROBE_ALL`; it is
 not a second observed oracle trace.
 
-`capture` runs earlier rows and startup/identity/sampling controls first, then calls
-`schedule_probe/native_capture.py`. The runner uploads D's already-packed
-`metarocq.tar.gz` and every earlier capture output with SHA-256 hashes before R5.
-`before-native.json` records those hashes under the immutable upload prefix's
-`earlier/` directory. A checkpoint/upload failure leaves subsequent commands unrun.
-`build.sh` sets `BET2428_NATIVE_ARCHIVE`, `BET2428_NATIVE_UPLOAD_PREFIX` and
-`BET2428_NATIVE_READBACK_URI`, and downloads the manager create readback into
-`schedule-probe/job-created.json`. No native command is allowed to use an unknown
-Job clock. All six rows precede optional `capture-timeout`.
+`capture`'s exit covers only its own rows, the startup/identity/sampling controls,
+their parity and `raw-sha256.txt`, never a guarded row. The six rows run through
+`capture-guarded` (`schedule_probe/native_capture.py`) only after D's core publication:
+build.sh's `p2_native_rows` starts it once `capture`, `capture-gc`, the core Python
+checks, the rest of the core build and the immutable `complete.json` are done, and
+`optional_timeout_capture` follows it. A cut, unrun or unexpected guarded row is a
+report trigger, not a build failure, so it cannot stop the publication of D's build
+archive; and up to 60 commands of 600 seconds no longer stand between the deadline and
+the core's remaining steps and archive upload. That publication already holds
+`metarocq.tar.gz` and every earlier capture output, hashed in `core-sha256.txt`.
+Before R5, the runner's checkpoint downloads that `complete.json` and the attempt's
+`core-sha256.txt`, keeps them as `core-complete.json` and `core-sha256.txt`, and records
+in `before-native.json` the reference, the attempt it names and the `metarocq.tar.gz`
+and `schedule-probe/raw-sha256.txt` SHA-256 values; it uploads no archive. A missing,
+unreadable or malformed core reference leaves every guarded command unrun with that
+reason, as does a checkpoint upload failure. `p2_native_rows` sets
+`BET2428_NATIVE_UPLOAD_PREFIX` (`<output>/native-captures/<pod>`),
+`BET2428_NATIVE_CORE_REFERENCE` (`<output>/complete.json`) and
+`BET2428_NATIVE_READBACK_URI`, downloads the manager create readback into
+`schedule-probe-native/job-created.json`, and records and uploads the target's
+`capture.exit` and `capture.log`; that exit never changes the Job's exit. No native
+command is allowed to use an unknown Job clock.
 
 Before **every** command the runner reads `/sys/fs/cgroup/memory.current`. A missing,
 empty, unreadable, malformed or greater-than-34359738368 value refuses the start;
@@ -315,14 +330,14 @@ The record, stdout, stderr, exit, effective-limit file and SHA-256 receipt are u
 as soon as that command ends, before the next start is considered. Upload failure
 prevents later starts; their explicit unrun records are still written and uploads attempted.
 Use `capture-guarded` for mutant reruns, with a fresh capture directory containing
-the same manager readback and a fresh immutable native upload prefix. Never run a
-mutant or its parity twin outside these guards. Retain all fourteen physical-site
-default-fuel replacement mutants; this runner does not implement or certify them.
+the same manager readback, the same core reference and a fresh immutable native upload
+prefix. Never run a mutant or its parity twin outside these guards. Retain all fourteen
+physical-site default-fuel replacement mutants; this runner does not implement or certify them.
 
-Download the native prefix and its `earlier/` files without changing file names.
-Retain `native-context.json`, `before-native.json`, `job-created.json`,
-every `.record.json`/`.sha256.txt` and `native-raw-sha256.txt`, in addition to the
-earlier `raw-sha256.txt`. Read with the matching D tooling:
+Download the native prefix without changing file names. Retain `native-context.json`,
+`before-native.json`, `core-complete.json`, `core-sha256.txt`, `job-created.json`,
+every `.record.json`/`.sha256.txt` and `native-raw-sha256.txt`; the core attempt keeps
+the earlier `schedule-probe/raw-sha256.txt`. Read with the matching D tooling:
 
 ```sh
 PYTHONPATH=bench python3 -m schedule_probe.native_capture "$CAPTURE_DIR"
@@ -330,9 +345,11 @@ PYTHONPATH=bench python3 -m schedule_probe.native_capture "$CAPTURE_DIR"
 
 `probe_read.classify_portfolio_row` classifies each command as `witness`, `cut`,
 `unrun` or `wrong answer`; `native_capture.read_capture` checks hashes, manager clock,
-start guards, effective limits, command inventory, native K and off parity before
-recomputing those classifications. Exit 124/137 is a time cut; allocation failure
-at the address cap is a memory cut. Neither is a witness, even if earlier output
+the recorded core reference against the retained `core-complete.json` and
+`core-sha256.txt` (no command may start without it), start guards, effective limits,
+command inventory, native K and off parity before recomputing those classifications.
+Exit 124/137 is a time cut; allocation failure at the address cap is a memory cut.
+Neither is a witness, even if earlier output
 looks successful. Any cut, unrun command, missing positive K or unexpected answer
 is a report trigger **before preflight**. More than 1 second of recorded real
 bounded wall time in `P2-R5-bounded` or `P2-R9` is also a report trigger, not a changed
@@ -373,7 +390,8 @@ capture, proof or independent replay.
 `capture-timeout` is optional, H1-only evidence, with no `schedule_probe.exe`
 prerequisite and no change to C. It runs **last**, after the core build/archive,
 portfolio/GC captures and core Python checks are uploaded, with
-`core-sha256.txt` and the ordinary immutable `complete.json` already kept.
+`core-sha256.txt` and the ordinary immutable `complete.json` already kept, and after
+the six guarded native rows.
 Optional failure never invalidates core completion.
 
 The build reads the immutable ledger Job readback from

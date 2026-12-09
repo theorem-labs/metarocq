@@ -22,6 +22,7 @@ import json
 import math
 import re
 import os
+import subprocess
 from collections import Counter
 from pathlib import Path
 from typing import NamedTuple
@@ -2228,19 +2229,251 @@ def test_native_command_guards_and_immediate_upload(tmp_path, monkeypatch, refus
         assert result["exit"] == 125 and result["classification"]["classification"] == "unrun"
 
 
-def test_native_capture_checkpoint_precedes_guarded_rows_and_records_hashes(tmp_path, monkeypatch):
+NATIVE_BUILD = "results/BET-2428/bench/build-outputs/" + "1" * 40 + "-p2-capture"
+NATIVE_CORE = f"gs://theorem-build-io/{NATIVE_BUILD}/complete.json"
+NATIVE_HASHES = f"gs://theorem-build-io/{NATIVE_BUILD}/attempts/core1/core-sha256.txt"
+
+
+def native_core(tmp_path, bucket, store, monkeypatch):
+    """D's core attempt as build.sh's work publishes it: ``publication.publish`` over the artifacts, whose
+    core-sha256.txt holds ``sha256sum PATH`` of each at its pod path. The runner's downloads read that bucket.
+    Returns the receipt the checkpoint must record and the list of URIs downloaded."""
+    import publication
+    import test_publication as tpub
+    from schedule_probe import native_capture as nc
+    artifacts = tpub.files(tmp_path, "core")
+    raw = tmp_path / "core" / "raw-sha256.txt"
+    raw.write_text("earlier capture hashes\n")
+    artifacts["schedule-probe/raw-sha256.txt"] = raw
+    pod = {name: "/scratch/out/" + name for name in artifacts} | {"metarocq.tar.gz": "/scratch/metarocq.tar.gz"}
+    hashes = tmp_path / "core" / "core-sha256.txt"
+    hashes.write_text("".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {pod[name]}\n"
+                              for name, path in artifacts.items()))
+    artifacts["core-sha256.txt"] = hashes
+    publication.publish(tpub.Store(bucket), NATIVE_BUILD, "build.json", tpub.COMMIT, artifacts, attempt="core1")
+    downloads = []
+
+    def download(uri, path):
+        downloads.append(uri)
+        name = uri.removeprefix("gs://theorem-build-io/")
+        nc.tp._require(name in store, f"download of {uri} failed (exit 1)")
+        path.write_bytes(store[name])
+    monkeypatch.setattr(nc, "download", download)
+    receipt = {"core_reference": NATIVE_CORE, "attempt": "core1", "error": None,
+               "sha256": {"metarocq.tar.gz": hashlib.sha256(artifacts["metarocq.tar.gz"].read_bytes()).hexdigest(),
+                          "schedule-probe/raw-sha256.txt": hashlib.sha256(raw.read_bytes()).hexdigest()}}
+    return receipt, downloads
+
+
+def native_runner(tmp_path, monkeypatch, bucket, store):
+    """capture_guarded's H1 inputs: a create readback whose clock leaves time, memory under the start bound, D's
+    published core attempt and an upload log; returns (module, capture, environment, events, receipt)."""
     from schedule_probe import native_capture as nc
     capture = tmp_path / "capture"
     capture.mkdir()
-    (capture / "P2-R1-Conv.stderr").write_text("earlier evidence\n")
-    archive = tmp_path / "metarocq.tar.gz"
-    archive.write_bytes(b"build archive")
+    (capture / "job-created.json").write_text("{}\n")
+    clock = {"error": None, "job": "job", "intent": "0123456789ab",
+             "creation_epoch_floor": 0, "deadline_epoch_lower_bound": 14400}
+    monkeypatch.setattr(nc.tp, "job_clock", lambda *args, **kwargs: clock)
+    monkeypatch.setattr(nc.time, "time_ns", lambda: 1000_000_000_000)
+    monkeypatch.setattr(nc, "memory_gate", lambda: {
+        "source": "/sys/fs/cgroup/memory.current", "memory_current_bytes": 0, "read_error": None,
+        "cap_bytes": nc.CAP_BYTES, "max_current_bytes": nc.MAX_CURRENT, "allowed": True, "reason": None})
+    receipt, _ = native_core(tmp_path, bucket, store, monkeypatch)
     events = []
-    monkeypatch.setattr(nc, "upload_file", lambda path, prefix: events.append(path.name))
-    receipt = nc.checkpoint(capture, archive, "gs://bucket/native")
-    assert receipt["files"]["metarocq.tar.gz"] == hashlib.sha256(b"build archive").hexdigest()
-    assert events == ["metarocq.tar.gz", "P2-R1-Conv.stderr", "before-native.json"]
+    monkeypatch.setattr(nc, "upload_file", lambda path, prefix: events.append(("upload", path.name)))
+    env = {"HOST": "H1", "P2_CAPTURE": "1", "BET2428_PROBE": "1", "BET2428_PROBE_ALL": "1",
+           "BET2428_NATIVE_CORE_REFERENCE": NATIVE_CORE,
+           "BET2428_NATIVE_UPLOAD_PREFIX": f"gs://theorem-build-io/{NATIVE_BUILD}/native-captures/pod"}
+    return nc, capture, env, events, receipt
+
+
+def write_native_witness(folder, stem, env, command, *, seconds=0.125):
+    """A guarded command's synthetic witness output (a protocol contract, not real-oracle evidence)."""
+    row, pb, sample = command[12:15]
+    if row.startswith("P2"):
+        stderr, stdout = native_row_stream(row, caught=row == "P2-R8", seconds=seconds)
+        stderr, stdout = stderr.replace("Conv", pb), stdout.replace("Conv", pb)
+    else:
+        w, stdout = PortfolioLines(capture=True), ""
+        for n in range(128) if sample == "search" else (None,):
+            label = f"search/{n}" if n is not None else sample
+            red = n if n is not None else {"K-1": 1, "K": 2, "K+1": 3, "default": 2**62, "full": 2**62}[sample]
+            answer = "fuel" if red < 2 else "accepted"
+            a = portfolio_attempt("bounded-entry", answer)
+            a.update(conv_fuel_bound=2**62 if sample == "full" else 128, red_fuel_bound=red,
+                     conversion_depth=0, reduction_depth=0, conversion_units=0, reduction_units=0)
+            if answer == "fuel":
+                a["why"] = f"isconv_prog Fix {1 if row == 'B09' else 2}"
+            w.add("bounded-entry", {"mode": "bounded-entry", "sample": row + "/" + label, "pb": pb, "oracle": a})
+            stdout += f"{row} {pb} {label} {answer}\n"
+        if sample == "search":
+            stdout += f"{row} {pb} K 2\n"
+        stderr = w.text()
+    (folder / (stem + ".stdout")).write_text(stdout)
+    (folder / (stem + ".stderr")).write_text(stderr if env.get("BET2428_PROBE") == "1" else "")
+    (folder / (stem + ".limits.txt")).write_text("core_blocks=0\nas_bytes=25769803776\n")
+    return 0
+
+
+def test_native_checkpoint_records_the_published_core_attempt_and_uploads_no_archive(tmp_path, monkeypatch, bucket,
+                                                                                     store):
+    from schedule_probe import native_capture as nc
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    receipt, downloads = native_core(tmp_path, bucket, store, monkeypatch)
+    events = []
+    monkeypatch.setattr(nc, "upload_file", lambda path, prefix: events.append((path.name, prefix)))
+    assert nc.checkpoint(capture, NATIVE_CORE, "gs://b/native") == receipt
+    assert json.loads((capture / "before-native.json").read_text()) == receipt
+    assert downloads == [NATIVE_CORE, NATIVE_HASHES]
+    assert events == [(name, "gs://b/native") for name in ("core-complete.json", "core-sha256.txt", "before-native.json")]
     assert nc.GUARDED_ROWS[:4] == ("P2-R5", "P2-R5-bounded", "P2-R8", "P2-R9")
+
+
+def _complete_change(field, value):
+    def change(store, env):
+        key = f"{NATIVE_BUILD}/complete.json"
+        reference = json.loads(store[key])
+        reference[field] = value(reference[field])
+        store[key] = json.dumps(reference).encode()
+    return change
+
+
+def _hashes_change(edit):
+    def change(store, env):
+        key = f"{NATIVE_BUILD}/attempts/core1/core-sha256.txt"
+        store[key] = edit(store[key].decode()).encode()
+    return change
+
+
+ARCHIVE_LINE = re.compile(r"^[0-9a-f]{64}  /scratch/metarocq\.tar\.gz\n", re.M)
+NATIVE_CORE_FAULTS = {
+    "unset": (lambda store, env: env.pop("BET2428_NATIVE_CORE_REFERENCE"), "missing or invalid core reference"),
+    "not complete.json": (lambda store, env: env.update(BET2428_NATIVE_CORE_REFERENCE=NATIVE_CORE.replace(
+        "complete.json", "build.json")), "missing or invalid core reference"),
+    "reference absent": (lambda store, env: store.pop(f"{NATIVE_BUILD}/complete.json"),
+                         f"download of {NATIVE_CORE} failed (exit 1)"),
+    "reference not JSON": (lambda store, env: store.update({f"{NATIVE_BUILD}/complete.json": b"not json\n"}),
+                           "Expecting value: line 1 column 1 (char 0)"),
+    "another marker": (_complete_change("marker", lambda _: "plugin.json"), f"{NATIVE_CORE}: reference has another form"),
+    "unsafe attempt": (_complete_change("attempt", lambda _: "../core1"), f"{NATIVE_CORE}: reference has another form"),
+    "core hashes not listed": (_complete_change("files", lambda files: [f for f in files if f != "core-sha256.txt"]),
+                               f"{NATIVE_CORE}: attempt core1 lists no core-sha256.txt"),
+    "core hashes absent": (lambda store, env: store.pop(f"{NATIVE_BUILD}/attempts/core1/core-sha256.txt"),
+                           f"download of {NATIVE_HASHES} failed (exit 1)"),
+    "archive line absent": (_hashes_change(lambda text: ARCHIVE_LINE.sub("", text)),
+                            "core-sha256.txt lacks metarocq.tar.gz"),
+    "duplicate archive line": (_hashes_change(lambda text: text + ARCHIVE_LINE.search(text).group()),
+                               "core-sha256.txt:6: duplicate path /scratch/metarocq.tar.gz"),
+    "malformed line": (_hashes_change(lambda text: "not a SHA-256 line\n" + text),
+                       "core-sha256.txt:1: malformed SHA-256 entry"),
+}
+
+
+@pytest.mark.parametrize("fault", NATIVE_CORE_FAULTS)
+def test_native_missing_core_reference_leaves_every_command_unrun(tmp_path, monkeypatch, bucket, store, fault):
+    """A missing, unreadable or malformed core reference or core-sha256.txt blocks all 60 guarded commands as unrun
+    with that reason; none starts, before-native.json records the reason, and the reader accepts the unrun capture."""
+    nc, capture, env, events, _ = native_runner(tmp_path, monkeypatch, bucket, store)
+    change, reason = NATIVE_CORE_FAULTS[fault]
+    change(store, env)
+
+    def execute(root, folder, stem, env, command):
+        pytest.fail("a guarded command started without D's core reference")
+    monkeypatch.setattr(nc, "execute", execute)
+    assert nc.capture_guarded(tmp_path, capture, env) == 1
+    error = "core reference not established: " + reason
+    assert json.loads((capture / "before-native.json").read_text()) == {
+        "core_reference": env.get("BET2428_NATIVE_CORE_REFERENCE"), "error": error}
+    records = [json.loads(path.read_text()) for path in sorted(capture.glob("*.record.json"))]
+    assert len(records) == 60
+    assert {(r["state"], r["reason"], r["exit"]) for r in records} == {("unrun", error, 125)}
+    assert events.index(("upload", "before-native.json")) < events.index(("upload", "P2-R5-Conv.record.json"))
+    report = nc.read_capture(capture)
+    assert len(report["commands"]) == 60
+    assert {r["classification"] for r in report["commands"]} == {"unrun"}
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("receipt archive hash", "core reference receipt differs from retained core reference"),
+    ("retained core hashes", "core reference receipt differs from retained core reference"),
+    ("retained reference unbound", "missing hash-bound core reference"),
+    ("receipt error", "native command started without core reference"),
+    ("context reference", "native core reference differs from capture context"),
+])
+def test_native_reader_verifies_the_recorded_core_reference(tmp_path, monkeypatch, bucket, store, change, reason):
+    nc, capture, env, events, receipt = native_runner(tmp_path, monkeypatch, bucket, store)
+    monkeypatch.setattr(nc, "execute", lambda root, folder, stem, env, command:
+                        write_native_witness(folder, stem, env, command))
+    assert nc.capture_guarded(tmp_path, capture, env) == 0
+    assert nc.read_capture(capture)["report_triggers"] == []
+    names = set(nc.tp._manifest(capture / "native-raw-sha256.txt"))
+    before = capture / "before-native.json"
+    if change == "receipt archive hash":
+        before.write_text(json.dumps({**receipt, "sha256": {**receipt["sha256"], "metarocq.tar.gz": "0" * 64}}))
+    elif change == "retained core hashes":
+        hashes = capture / "core-sha256.txt"
+        hashes.write_text(ARCHIVE_LINE.sub("0" * 64 + "  /scratch/metarocq.tar.gz\n", hashes.read_text()))
+    elif change == "retained reference unbound":
+        names.discard("core-complete.json")
+    elif change == "receipt error":
+        before.write_text(json.dumps({"core_reference": NATIVE_CORE, "error": "core reference not established: x"}))
+    else:
+        context = json.loads((capture / "native-context.json").read_text())
+        context["core_reference"] = NATIVE_CORE.replace("1" * 40, "2" * 40)
+        (capture / "native-context.json").write_text(json.dumps(context))
+    nc.tp._write_hashes(capture, names, "native-raw-sha256.txt")
+    with pytest.raises(nc.tp.Refused, match="^" + re.escape(reason) + "$"):
+        nc.read_capture(capture)
+
+
+GUARDED = {"P2-R5", "P2-R5-bounded", "P2-R8", "P2-R9", "B09", "B10"}
+UNGUARDED = {"P2-R1", "P2-R2", "P2-R3", "P2-R4a", "P2-R4b-direct", "P2-R4b-nested", "P2-R6", "P2-R7-direct",
+             "P2-R7-nested", *(f"B{i:02}" for i in (*range(1, 9), *range(11, 15)))}
+
+
+@pytest.mark.parametrize("failing_row,code", [(None, 0), ("P2-R5", 0), ("B09", 0), ("P2-R1", 2)])
+def test_native_rows_are_left_out_of_capture_and_of_its_exit(tmp_path, failing_row, code):
+    """The Makefile's actual `capture` recipe, run by make in a copy of the tree that holds every capture source, with
+    the checker, rocq and python3 replaced by scripts: no guarded row and no native runner runs, a guarded row's
+    failure cannot reach the exit, and a failing unguarded row fails it."""
+    folder = tmp_path / "tree/bench/schedule_probe"
+    folder.mkdir(parents=True)
+    (folder / "Makefile").write_bytes((Path(__file__).resolve().parent / "schedule_probe/Makefile").read_bytes())
+    listed = subprocess.run(["make", "-s", "--no-print-directory", "-C", str(folder), "--eval",
+                             'bet2428-sources: ; @printf "%s\\n" $(CAPTURE_SOURCES)', "bet2428-sources"],
+                            capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, check=True)
+    for name in listed.stdout.split():
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            path.write_text("capture source\n")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    scripts = {
+        folder / "schedule_probe.exe": (
+            '#!/bin/bash\nprintf "%s %s\\n" "$1" "$2" >> "$CALLS"\n[ "$1" = "$FAILING_ROW" ] && exit 1\n'
+            'if [ "${BET2428_CAPTURE_SHORT_STEPS+set}" = set ]; then\n'
+            '  case "${BET2428_CAPTURE-}/$BET2428_CAPTURE_SHORT_STEPS" in 1/0|1/1000000) ;; *) exit 2 ;; esac\n'
+            'fi\nprintf "%s %s answered\\n" "$1" "$2"\n'),
+        bin_dir / "rocq": "#!/bin/bash\nexit 0\n",
+        bin_dir / "python3": '#!/bin/bash\necho "python3 $*" >> "$CALLS"\nexit 1\n',
+    }
+    for path, text in scripts.items():
+        path.write_text(text)
+        path.chmod(0o755)
+    out, calls = tmp_path / "out", tmp_path / "calls"
+    done = subprocess.run(["make", "-C", str(folder), "-o", "schedule_probe.exe", "capture", f"CAPTURE_DIR={out}"],
+                          capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
+                          env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "BET2428_PROBE": "1",
+                               "BET2428_PROBE_ALL": "1", "CALLS": str(calls), "FAILING_ROW": failing_row or ""})
+    assert done.returncode == code, done.stdout + done.stderr
+    lines = calls.read_text().splitlines()
+    assert [line for line in lines if line.startswith("python3 ")] == []
+    rows = {line.split()[0] for line in lines}
+    assert rows == UNGUARDED | {"identity", "sampling-ok", "sampling-fail"} and not rows & GUARDED
+    assert (out / "raw-sha256.txt").is_file()
 
 
 def test_native_guarded_capture_manifest_and_fixture_inputs():
@@ -2278,56 +2511,20 @@ def test_native_search_never_invents_positive_k(k):
     assert result["classification"] == "wrong answer" and result["report_triggers"]
 
 
-def test_native_runner_roundtrip_and_missing_receipt_refusal(tmp_path, monkeypatch):
-    from schedule_probe import native_capture as nc
-    capture = tmp_path / "capture"
-    capture.mkdir()
-    archive = tmp_path / "metarocq.tar.gz"
-    archive.write_bytes(b"archive")
-    (capture / "job-created.json").write_text("{}\n")
-    clock = {"error": None, "job": "job", "intent": "0123456789ab",
-             "creation_epoch_floor": 0, "deadline_epoch_lower_bound": 14400}
-    monkeypatch.setattr(nc.tp, "job_clock", lambda *args, **kwargs: clock)
-    monkeypatch.setattr(nc.time, "time_ns", lambda: 1000_000_000_000)
-    monkeypatch.setattr(nc, "memory_gate", lambda: {
-        "source": "/sys/fs/cgroup/memory.current", "memory_current_bytes": 0, "read_error": None,
-        "cap_bytes": nc.CAP_BYTES, "max_current_bytes": nc.MAX_CURRENT, "allowed": True, "reason": None})
-    events = []
-    monkeypatch.setattr(nc, "upload_file", lambda path, prefix: events.append(("upload", path.name)))
+def test_native_runner_roundtrip_and_missing_receipt_refusal(tmp_path, monkeypatch, bucket, store):
+    nc, capture, env, events, receipt = native_runner(tmp_path, monkeypatch, bucket, store)
+
     def execute(root, folder, stem, env, command):
         if any(event[0] == "execute" for event in events):
             previous = [event[1] for event in events if event[0] == "execute"][-1]
             assert ("upload", previous + ".sha256.txt") in events
         events.append(("execute", stem))
-        row, pb, sample = command[12:15]
-        if row.startswith("P2"):
-            stderr, stdout = native_row_stream(row, caught=row == "P2-R8")
-            stderr, stdout = stderr.replace("Conv", pb), stdout.replace("Conv", pb)
-        else:
-            w, stdout = PortfolioLines(capture=True), ""
-            for n in range(128) if sample == "search" else (None,):
-                label = f"search/{n}" if n is not None else sample
-                red = n if n is not None else {"K-1": 1, "K": 2, "K+1": 3, "default": 2**62, "full": 2**62}[sample]
-                answer = "fuel" if red < 2 else "accepted"
-                a = portfolio_attempt("bounded-entry", answer)
-                a.update(conv_fuel_bound=2**62 if sample == "full" else 128, red_fuel_bound=red,
-                         conversion_depth=0, reduction_depth=0, conversion_units=0, reduction_units=0)
-                if answer == "fuel":
-                    a["why"] = f"isconv_prog Fix {1 if row == 'B09' else 2}"
-                w.add("bounded-entry", {"mode": "bounded-entry", "sample": row + "/" + label, "pb": pb, "oracle": a})
-                stdout += f"{row} {pb} {label} {answer}\n"
-            if sample == "search":
-                stdout += f"{row} {pb} K 2\n"
-            stderr = w.text()
-        (folder / (stem + ".stdout")).write_text(stdout)
-        (folder / (stem + ".stderr")).write_text(stderr if env.get("BET2428_PROBE") == "1" else "")
-        (folder / (stem + ".limits.txt")).write_text("core_blocks=0\nas_bytes=25769803776\n")
-        return 0
+        return write_native_witness(folder, stem, env, command)
     monkeypatch.setattr(nc, "execute", execute)
-    env = {"HOST": "H1", "P2_CAPTURE": "1", "BET2428_PROBE": "1", "BET2428_PROBE_ALL": "1",
-           "BET2428_NATIVE_ARCHIVE": str(archive), "BET2428_NATIVE_UPLOAD_PREFIX": "gs://b/native"}
     assert nc.capture_guarded(tmp_path, capture, env) == 0
     assert events.index(("upload", "before-native.json")) < events.index(("execute", "P2-R5-Conv"))
+    assert ("upload", "metarocq.tar.gz") not in events
+    assert json.loads((capture / "before-native.json").read_text()) == receipt
     report = nc.read_capture(capture)
     assert len(report["commands"]) == 60
     assert not report["report_triggers"]
@@ -2349,52 +2546,15 @@ def test_native_unknown_bound_or_margin_leaves_unrun(clock, margin):
     assert not window["allowed"] and window["reason"].startswith("unrun:")
 
 
-def test_native_search_off_keeps_no_k_and_off_does_not_duplicate_1s_trigger(tmp_path, monkeypatch):
-    from schedule_probe import native_capture as nc
-    capture = tmp_path / "capture"
-    capture.mkdir()
-    archive = tmp_path / "metarocq.tar.gz"
-    archive.write_bytes(b"archive")
-    (capture / "job-created.json").write_text("{}\n")
-    clock = {"error": None, "job": "job", "intent": "0123456789ab",
-             "creation_epoch_floor": 0, "deadline_epoch_lower_bound": 14400}
-    monkeypatch.setattr(nc.tp, "job_clock", lambda *args, **kwargs: clock)
-    monkeypatch.setattr(nc.time, "time_ns", lambda: 1000_000_000_000)
-    monkeypatch.setattr(nc, "memory_gate", lambda: {
-        "source": "/sys/fs/cgroup/memory.current", "memory_current_bytes": 0, "read_error": None,
-        "cap_bytes": nc.CAP_BYTES, "max_current_bytes": nc.MAX_CURRENT, "allowed": True, "reason": None})
-    monkeypatch.setattr(nc, "upload_file", lambda path, prefix: None)
+def test_native_search_off_keeps_no_k_and_off_does_not_duplicate_1s_trigger(tmp_path, monkeypatch, bucket, store):
+    nc, capture, env, _, _ = native_runner(tmp_path, monkeypatch, bucket, store)
     seen_commands = {}
+
     def execute(root, folder, stem, env, command):
         seen_commands[stem] = list(command)
-        row, pb, sample = command[12:15]
-        if row.startswith("P2"):
-            secs = 1.5 if row == "P2-R5-bounded" and pb == "Conv" else 0.1
-            stderr, stdout = native_row_stream(row, caught=row == "P2-R8", seconds=secs)
-            stderr, stdout = stderr.replace("Conv", pb), stdout.replace("Conv", pb)
-        else:
-            w, stdout = PortfolioLines(capture=True), ""
-            for n in range(128) if sample == "search" else (None,):
-                label = f"search/{n}" if n is not None else sample
-                red = n if n is not None else {"K-1": 1, "K": 2, "K+1": 3, "default": 2**62, "full": 2**62}[sample]
-                answer = "fuel" if red < 2 else "accepted"
-                a = portfolio_attempt("bounded-entry", answer)
-                a.update(conv_fuel_bound=2**62 if sample == "full" else 128, red_fuel_bound=red,
-                         conversion_depth=0, reduction_depth=0, conversion_units=0, reduction_units=0)
-                if answer == "fuel":
-                    a["why"] = f"isconv_prog Fix {1 if row == 'B09' else 2}"
-                w.add("bounded-entry", {"mode": "bounded-entry", "sample": row + "/" + label, "pb": pb, "oracle": a})
-                stdout += f"{row} {pb} {label} {answer}\n"
-            if sample == "search":
-                stdout += f"{row} {pb} K 2\n"
-            stderr = w.text()
-        (folder / (stem + ".stdout")).write_text(stdout)
-        (folder / (stem + ".stderr")).write_text(stderr if env.get("BET2428_PROBE") == "1" else "")
-        (folder / (stem + ".limits.txt")).write_text("core_blocks=0\nas_bytes=25769803776\n")
-        return 0
+        seconds = 1.5 if command[12:14] == ["P2-R5-bounded", "Conv"] else 0.1
+        return write_native_witness(folder, stem, env, command, seconds=seconds)
     monkeypatch.setattr(nc, "execute", execute)
-    env = {"HOST": "H1", "P2_CAPTURE": "1", "BET2428_PROBE": "1", "BET2428_PROBE_ALL": "1",
-           "BET2428_NATIVE_ARCHIVE": str(archive), "BET2428_NATIVE_UPLOAD_PREFIX": "gs://b/native"}
     assert nc.capture_guarded(tmp_path, capture, env) == 0
     assert seen_commands["B09-Conv-search"][11:] == ["./schedule_probe.exe", "B09", "Conv", "search"]
     assert seen_commands["B09-Conv-search.off"][11:] == ["./schedule_probe.exe", "B09", "Conv", "search"]

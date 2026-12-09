@@ -182,7 +182,9 @@ The archive URI names C's `extracted-src.tar.gz` under
 `gs://theorem-build-io/results/BET-2428/`; pin its SHA-256 and resolved immutable attempt.
 The renderer digest-stages the changed-path bytes for H1 verification. It selects
 `<commit>-p2-capture/`, compiles the eight required targets, performs the exact clean
-comparison, and runs portfolio/GC/Timeout captures and their Python checks. It does not download
+comparison, runs the portfolio/GC captures and their Python checks and publishes the core
+attempt; only then does it run the six guarded native rows and, last, the optional Timeout
+captures and their reader check. It does not download
 P1's historical baseline or patch. `--p2-capture` cannot be combined with
 `--schedule-capture`, `--guard`, `--workbench`, `--test-build-end` or `--planted`.
 `--with-test-suite` remains the separate full k3 request, not a prerequisite for the
@@ -198,7 +200,7 @@ the explicitly historical P1 and format-2–5 sections are not P2 instructions.
 #### Native real-oracle evidence before Timeout captures
 
 Plan v66's real-oracle answers on the eta, R8/R9 and B09/B10 pairs come from D's
-native captures, not from Rocq evaluation. `capture` retains:
+native captures, not from Rocq evaluation. `capture-guarded` retains:
 
 - `P2-R5`, through `convert` on the eta pair in `schedule_eta_Γ`, with an error-only
   bounded field and the **real** full oracle at F's `default_fuel`: both machines'
@@ -223,12 +225,21 @@ plus activeDeadlineSeconds, minus the current time and the recorded 900-second
 upload margin, must leave at least 600 seconds. An unknown reading, bound or margin
 means **unrun**, with a retained reason.
 
-D packages its installed build before these rows. Before R5, the runner uploads
-that archive and the earlier captures with hashes; after each command, it uploads
-the output, record and receipt before considering the next start. Upload failure
-prevents subsequent starts. These rows precede optional `capture-timeout`.
-`build.sh` supplies the archive, immutable native prefix and manager create readback;
-bare harness commands bypass the guards and are not the capture procedure.
+These rows run only after D's core publication. build.sh's `p2_native_rows` runs
+`capture-guarded` once `capture`, `capture-gc`, the core Python checks, the rest of the
+core build and the immutable `complete.json` are done; `optional_timeout_capture` follows
+it. The reasons: a cut, unrun or unexpected row is a report trigger, not a build failure,
+so it cannot stop D's build archive from being published, and the Job's deadline no longer
+has to hold up to 60 commands of 600 seconds ahead of the core's own remaining steps and
+archive upload. `capture`'s exit covers only its own rows, controls and raw hashes.
+Before R5, the runner records the published `complete.json`, the attempt it names and
+that attempt's `core-sha256.txt` values for `metarocq.tar.gz` and
+`schedule-probe/raw-sha256.txt`; it uploads no archive, and a missing or unreadable core
+reference leaves every command unrun. After each command, it uploads the output, record
+and receipt before considering the next start. Upload failure prevents subsequent starts.
+The guarded target's exit is recorded and uploaded; it never changes the Job's exit.
+`build.sh` supplies the immutable native prefix, the core reference and the manager
+create readback; bare harness commands bypass the guards and are not the capture procedure.
 Use `capture-guarded` with fresh capture/upload directories for mutant reruns.
 The fourteen-site inventory and per-site default-fuel replacement mutants remain
 required; a direct-entry event alone does not establish a physical-site boundary.
@@ -252,7 +263,8 @@ none of the real-oracle answers; those remain unverified until D's H1 Job runs.
 
 #### Timeout path capture and reader
 
-P2 runs optional `capture-timeout` last, after immutable core publication.
+P2 runs optional `capture-timeout` last, after immutable core publication and the six
+guarded native rows.
 Order: C at sizes 24 and 40, full-budget F at size 24, then law sizes 4–20.
 Core success never depends on optional capture or reader results.
 The existing H1 build supplies the upload prefix and immutable Job readback:

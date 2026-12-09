@@ -33,7 +33,8 @@ override CAPTURE_DIR := $(abspath $(CAPTURE_DIR))
 ROWS = P2-R1 P2-R2 P2-R3 P2-R4a P2-R4b-direct P2-R4b-nested P2-R5 P2-R6 P2-R7-direct P2-R7-nested P2-R9
 # These rows call the real oracle_conv_bounded directly, not the convert schedule.
 BOUNDED_ENTRY_ROWS = P2-R5-bounded P2-R8 B01 B02 B03 B04 B05 B06 B07 B08 B09 B10 B11 B12 B13 B14
-# Every command of these rows, including search/parity/mutant reruns, uses native_capture.py.
+# Every command of these rows, including search/parity/mutant reruns, uses native_capture.py through
+# capture-guarded; `capture` leaves them out, and its exit covers only its own rows, controls and raw hashes.
 GUARDED_ROWS = P2-R5 P2-R5-bounded P2-R8 P2-R9 B09 B10
 # The sources whose sha256 each capture records in source-sha256.txt.
 CAPTURE_SOURCES = schedule_probe.ml FixtureExport.v export_fixtures.sh Makefile native_capture.py ../timeout_path.py ../probe_read.py \
@@ -167,13 +168,11 @@ capture: schedule_probe.exe
 	  capture_command "$$stem"; test $$rc = 0 || failed=1; \
 	done; done; \
 	$(CAPTURE_RAW_SHA256); hashes=$$?; \
-	early_failed=$$failed; if [ $$hashes != 0 ]; then early_failed=1; fi; \
-	block=""; if [ $$early_failed != 0 ]; then block="earlier native capture failed"; fi; \
-	BET2428_NATIVE_BLOCK_REASON="$$block" PYTHONPATH="$(abspath ..)" python3 -c \
-	  'import os; from pathlib import Path; from schedule_probe.native_capture import capture_guarded; raise SystemExit(capture_guarded(Path("$(abspath ../..)"), Path("$(CAPTURE_DIR)"), os.environ))'; native_rc=$$?; \
-	test $$early_failed = 0 && test $$native_rc = 0
+	test $$failed = 0 && test $$hashes = 0
 
-# Mutant/parity reruns use the same guarded runner and a fresh immutable capture/upload directory.
+# The single entry for the guarded rows and their parity/mutant reruns, each into a fresh immutable
+# capture/upload directory. build.sh's p2_native_rows runs it only after core publication, and
+# native_capture.checkpoint records that published attempt before P2-R5 can start.
 capture-guarded: schedule_probe.exe
 	@PYTHONPATH="$(abspath ..)" python3 -c \
 	  'import os; from pathlib import Path; from schedule_probe.native_capture import capture_guarded; raise SystemExit(capture_guarded(Path("$(abspath ../..)"), Path("$(CAPTURE_DIR)"), os.environ))'

@@ -1542,7 +1542,6 @@ def test_p2_runs_exact_comparison_named_targets_both_captures_and_format6_checks
         'phase() { echo "$1" >> "$OUT/phases"; }\n'
         f'python3() {{ echo "$*" >> "$OUT/calls"; return {comparison_rc}; }}\n'
         'make() { echo "PROBE=$BET2428_PROBE ALL=$BET2428_PROBE_ALL make $*" >> "$OUT/calls"; }\n'
-        'p2_native_prepare() { :; }\n'
         'p1_run() { echo "$*" >> "$OUT/calls"; P1_RC=0; '
         'if [ "$1" = python-checks ]; then printf "%s\\n%s\\n" "$BET2428_FORMAT6_CAPTURE" '
         '"$BET2428_FORMAT6_GC_CAPTURE" > "$OUT/capture-env"; fi; }\n'
@@ -1580,6 +1579,8 @@ def test_p2_runs_exact_comparison_named_targets_both_captures_and_format6_checks
         "bench/test_p2_measure.py::test_outcome_rows bench/test_extraction_compare.py::test_compare_exact_rows")
     assert (tmp_path / "capture-env").read_text().splitlines() == [
         f"{tmp_path}/schedule-probe", f"{tmp_path}/schedule-probe-gc"]
+    # No guarded native row runs before core publication: these eight are main's commands up to the core checks.
+    assert len(calls) == 8
 
 
 @pytest.mark.parametrize("main_rc", [0, 38])
@@ -1603,6 +1604,7 @@ def test_p2_publishes_full_capture_artifacts_or_retains_failure(tmp_path, main_r
         "set -uo pipefail\nphase() { :; }\n"
         'python3() { echo "$*" >> "$OUT/calls"; [ "$2" = resolve ] && return 1; return 0; }\n'
         'sha256sum() { printf "%064d  %s\\n" 0 "$1"; }\n'
+        'p2_native_rows() { echo "native rows" >> "$OUT/calls"; }\n'
         'optional_timeout_capture() { echo "optional capture" >> "$OUT/calls"; }\n'
         "main() { " + ('touch "$OUT/ok"; ' if main_rc == 0 else "") + f"return {main_rc}; }}\n"
         f"{work}\n"
@@ -1623,11 +1625,12 @@ def test_p2_publishes_full_capture_artifacts_or_retains_failure(tmp_path, main_r
         assert publications[0][-1] == f"build.json={out}/build.json"
         assert published["core-sha256.txt"] == f"{out}/core-sha256.txt"
         assert not any(name.startswith("schedule-probe-timeout/") for name in published)
-        assert calls[-1] == ["optional", "capture"]
+        assert calls[-2:] == [["native", "rows"], ["optional", "capture"]]
     else:
         assert publications == []
         retained = {call[3] for call in calls if call[1] == "put"}
         assert {f"gs://b/p2/failed/pod/{name}" for name in artifacts} <= retained
+        assert ["native", "rows"] not in calls
 
 
 def test_p2_core_hash_failure_retains_failure_and_publishes_nothing(tmp_path):
@@ -1642,6 +1645,7 @@ def test_p2_core_hash_failure_retains_failure_and_publishes_nothing(tmp_path):
         'python3() { echo "$*" >> "$OUT/calls"; [ "$2" = resolve ] && return 1; return 0; }\n'
         'sha256sum() { echo "$1" >> "$OUT/hashed"; [ "$1" = "$OUT/extracted-src.tar.gz" ] && return 1; '
         'printf "%064d  %s\\n" 0 "$1"; }\n'
+        'p2_native_rows() { echo "native rows" >> "$OUT/calls"; }\n'
         'optional_timeout_capture() { echo "optional capture" >> "$OUT/calls"; }\n'
         'main() { touch "$OUT/ok"; return 0; }\n'
         f"{work}\n"
@@ -1654,6 +1658,7 @@ def test_p2_core_hash_failure_retains_failure_and_publishes_nothing(tmp_path):
     assert (out / "hashed").read_text().splitlines()[-1] == f"{out}/extracted-src.tar.gz"
     calls = [shlex.split(line) for line in (out / "calls").read_text().splitlines()]
     assert [call for call in calls if call[1] == "publish"] == []
+    assert ["native", "rows"] not in calls
     assert ["optional", "capture"] not in calls
     retained = {call[3] for call in calls if call[1] == "put"}
     assert {f"gs://b/p2/failed/pod/{name}" for name in ("build.log", "build.exit", "extracted-src.tar.gz",
@@ -1735,20 +1740,6 @@ def test_p2_checkpoint_preflight_retains_receipts_before_compilation(tmp_path, f
     assert (out / "compiled").exists() == (expected == 0)
 
 
-def test_p2_native_archive_and_clock_precede_capture():
-    text = script("build.sh")
-    main = _block(text, "main() {\n", "\n# Optional evidence")
-    assert main.index("p2_native_prepare") < main.index("phase schedule-capture")
-    prepare = _block(text, "p2_native_prepare() {\n", "\nmain() {")
-    assert "pack_install" in prepare
-    assert "BET2428_NATIVE_UPLOAD_PREFIX" in prepare
-    assert "job-created.json" in prepare and "created/${BET2428_INTENT}.json" in prepare
-    assert "optional_timeout_capture" not in main
-    makefile = (Path(__file__).resolve().parents[1] / "schedule_probe/Makefile").read_text()
-    capture = _block(makefile, "capture: schedule_probe.exe\n", "\ncapture-guarded:")
-    assert capture.index("$(CAPTURE_RAW_SHA256)") < capture.rindex("capture_guarded")
-
-
 def test_p2_native_upload_failure_stops_next_command(tmp_path, monkeypatch):
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -1767,17 +1758,104 @@ def test_p2_native_upload_failure_stops_next_command(tmp_path, monkeypatch):
     assert (capture / "P2-R5-Conv.record.json").exists()
 
 
-def test_p2_native_prepare_packages_before_manager_readback(tmp_path):
-    prepare = _block(script("build.sh"), "p2_native_prepare() {\n", "\nmain() {")
+def _p2_work(tmp_path, main_body, *, publish_rc=0, native_rc=0):
+    """build.sh's actual p2_native_rows, optional_timeout_capture and work of a P2 build, with main's body given. The
+    bucket client, the publisher, make, uv, timeout and sha256sum are bash functions; each call is a line of events."""
+    functions = _block(script("build.sh"), "p2_native_rows() {\n", "\nreports_begin\n")
+    out, src = tmp_path / "out", tmp_path / "src"
+    (src / "metarocq/safechecker-plugin/src").mkdir(parents=True)
+    (out / "extraction-clean").mkdir(parents=True)
+    (out / "extraction-clean/inventory.json").write_text("retained evidence\n")
+    (out / "schedule-probe").mkdir()
+    (out / "schedule-probe/raw-sha256.txt").write_text("earlier capture hashes\n")
     program = (
-        "pack_install() { echo packed >> \"$OUT/order\"; }\n"
-        "timeout() { echo readback >> \"$OUT/order\"; printf '{}\\n' > \"$8\"; }\n"
-        f"{prepare}\n"
-        f"OUT={shlex.quote(str(tmp_path))} DEST=gs://b/d HOSTNAME=pod BET2428_REPORTS=reports/ BET2428_INTENT=0123456789ab\n"
-        'p2_native_prepare\nprintf "%s\\n%s\\n" "$BET2428_NATIVE_ARCHIVE" "$BET2428_NATIVE_UPLOAD_PREFIX"\n'
+        "set -uo pipefail\n"
+        'phase() { echo "phase $1" >> "$OUT/events"; }\n'
+        'python3() { echo "python3 $*" >> "$OUT/events"; [ "$2" = resolve ] && return 1; '
+        f'[ "$2" = publish ] && return {publish_rc}; [ "$2" = get ] && printf "{{}}\\n" > "$4"; return 0; }}\n'
+        'timeout() { shift 3; "$@"; }\n'
+        'sha256sum() { printf "%064d  %s\\n" 0 "$1"; }\n'
+        'make() { echo "make $* PROBE=${BET2428_PROBE-} ALL=${BET2428_PROBE_ALL-} '
+        'PREFIX=${BET2428_NATIVE_UPLOAD_PREFIX-} CORE=${BET2428_NATIVE_CORE_REFERENCE-} PWD=$PWD" >> "$OUT/events"; '
+        f'[ "$3" = capture-guarded ] && return {native_rc}; return 0; }}\n'
+        'uv() { echo "uv $*" >> "$OUT/events"; }\n'
+        f"main() {{\n{main_body}\n}}\n{functions}\n"
+        f"OUT={shlex.quote(str(out))} SRC={shlex.quote(str(src))} DEST=gs://b/p2 PATCH=none HOSTNAME=pod "
+        f"COMMIT={F} WITH_TEST_SUITE=0 P2_CAPTURE=1 BET2428_REPORTS=results/BET-2428/bench/pre-drivers/ "
+        f"BET2428_INTENT={INTENT}\nwork\n"
     )
     done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30,
                           stdin=subprocess.DEVNULL, env={"PATH": os.environ["PATH"]})
+    return done, out, src, (out / "events").read_text().splitlines()
+
+
+@pytest.mark.parametrize("native_rc", [0, 1, 124, 137])
+def test_p2_guarded_rows_follow_core_publication_and_keep_its_exit(tmp_path, native_rc):
+    """The guarded runner starts only after the core attempt is published: from the source tree, under observation,
+    with the native prefix and that attempt's complete.json, once the create readback is in its own capture folder.
+    Its exit (0 a witness, 1 a non-witness, 124 or 137 a cut) is recorded and uploaded at once, the Timeout rows still
+    follow, and the Job exits 0."""
+    done, out, src, events = _p2_work(tmp_path, 'touch "$OUT/ok"; return 0', native_rc=native_rc)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert (tmp_path / "order").read_text() == "packed\nreadback\n"
-    assert done.stdout == "/scratch/metarocq.tar.gz\ngs://b/d/native-captures/pod\n"
+    native = out / "schedule-probe-native"
+    publish = next(i for i, e in enumerate(events)
+                   if e.startswith(f"python3 /scratch/publication.py publish gs://b/p2 build.json {F} "))
+    readback = events.index("python3 /scratch/gcs.py get gs://theorem-build-io/results/BET-2428/bench/pre-drivers/"
+                            f"created/{INTENT}.json {native}/job-created.json")
+    guarded = events.index("make -C bench/schedule_probe capture-guarded CAPTURE_DIR=/scratch/out/schedule-probe-native "
+                           "PROBE=1 ALL=1 PREFIX=gs://b/p2/native-captures/pod CORE=gs://b/p2/complete.json "
+                           f"PWD={src}/metarocq")
+    timeout_rows = next(i for i, e in enumerate(events) if e.startswith("make -C bench/schedule_probe capture-timeout "))
+    assert publish < readback < guarded < timeout_rows
+    assert [i for i, e in enumerate(events) if e.startswith("make ")] == [guarded, timeout_rows]
+    assert (native / "capture.exit").read_text() == f"{native_rc}\n"
+    uploads = [(i, e.split()[3:]) for i, e in enumerate(events)
+               if e.startswith("python3 /scratch/gcs.py put ") and "/native-captures/" in e]
+    assert [upload for _, upload in uploads] == [[f"{native}/{name}", f"gs://b/p2/native-captures/pod/{name}"]
+                                                 for name in ("capture.log", "capture.exit", "readback.log",
+                                                              "post-sha256.txt")]
+    assert all(guarded < i < timeout_rows for i, _ in uploads)
+    assert [e for e in events if e.startswith("phase ")][-4:] == [
+        "phase upload", "phase native-rows", "phase optional-timeout-capture", "phase done"]
+
+
+def test_p2_failed_core_publication_runs_no_guarded_row(tmp_path):
+    done, out, _, events = _p2_work(tmp_path, 'touch "$OUT/ok"; return 0', publish_rc=2)
+    assert done.returncode == 4, done.stdout + done.stderr
+    assert not any(e.startswith("make ") for e in events)
+    assert "phase native-rows" not in events
+    assert not (out / "schedule-probe-native").exists()
+
+
+def test_p2_order_is_capture_gc_checks_publication_guarded_rows_then_timeout(tmp_path):
+    """main's actual steps from the clean comparison to the core Python checks, then the actual work: capture,
+    capture-gc, the format-6 Python checks, core publication, the guarded native rows, then the Timeout rows."""
+    steps = _block(script("build.sh"),
+                   '  if [ "${SCHEDULE_CAPTURE-}" = 1 ] || [ "${P2_CAPTURE-}" = 1 ]; then\n    phase clean-comparison',
+                   "\n  phase pack")
+    body = ('p1_run() { echo "p1_run $1" >> "$OUT/events"; P1_RC=0; }\n'
+            f'CLEAN_REF_SHA256={P2_C_SHA256} BET2428_CLEAN_SNAPSHOT="$OUT/extraction-clean"\n'
+            f'{steps}\ntouch "$OUT/ok"')
+    done, _, _, events = _p2_work(tmp_path, body)
+    assert done.returncode == 0, done.stdout + done.stderr
+    order = []
+    for event in events:
+        if event.startswith("make -C bench/schedule_probe "):
+            order.append(event.split()[3])
+        elif event == "p1_run python-checks":
+            order.append("python-checks")
+        elif event.startswith("python3 /scratch/publication.py publish "):
+            order.append("publish")
+    assert order == ["capture", "capture-gc", "python-checks", "publish", "capture-guarded", "capture-timeout"]
+
+
+def test_p2_published_core_hashes_are_what_the_native_checkpoint_reads(tmp_path):
+    """The core-sha256.txt that work publishes names the build archive and the earlier capture's raw hashes at the
+    pod paths that native_capture's checkpoint reads; OUT is /scratch/out in the Job."""
+    from schedule_probe import native_capture as nc
+
+    assert re.search(r"^OUT=/scratch/out SRC=/scratch/src$", script("build.sh"), re.M)
+    done, out, _, _ = _p2_work(tmp_path, 'touch "$OUT/ok"; return 0')
+    assert done.returncode == 0, done.stdout + done.stderr
+    text = (out / "core-sha256.txt").read_text().replace(str(out), "/scratch/out")
+    assert nc.core_hashes(text) == {"metarocq.tar.gz": "0" * 64, "schedule-probe/raw-sha256.txt": "0" * 64}
