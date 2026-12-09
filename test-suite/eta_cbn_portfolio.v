@@ -351,7 +351,7 @@ Section schedule_rows.
       SafeTemplateCheckerEtaConv.eta_oracle_conv_bounded_sound); intros; discriminate.
   Defined.
   Definition schedule_accepts {A : Type} (r : PCUICTypeCheckerEta.check_result A) : bool :=
-    match r with PCUICTypeCheckerEta.Checked_c _ => true | PCUICTypeCheckerEta.Refused_c _ => false end.
+    match r with PCUICTypeCheckerEta.Checked_c _ => true | PCUICTypeCheckerEta.TypeError_c _ _ => false | PCUICTypeCheckerEta.Refused_c _ => false end.
 
   Example portfolio_bounds :
     PCUICTypeCheckerEta.cbn_short_steps = 1000000%N /\
@@ -627,7 +627,7 @@ Proof.
   apply globenv_decl; [exact hd|]. constructor.
   - exact hf.
   - exact hu.
-  - exact (iv_vdef (Σ, Monomorphic_ctx) [] si_na b A s hb hA hs).
+  - exact (iv_vdef _ [] si_na b A s hb hA hs).
   - intros op hop. rewrite hp in hop. discriminate.
 Qed.
 
@@ -707,7 +707,6 @@ Section nat_typing.
     - apply typeE_Lambda.
       + exact (iv_vass Σ Γ nat_zna fo_N Sort.type1 (nat_type_typed Γ hΓ) eq_refl).
       + exact (iv_P_typed Σ _ w).
-    - exact hc.
   Qed.
   Lemma nat_false_at_case_type Γ (hΓ : wf_localE Σ Γ) c (hc : Σ ;;; Γ |-E c : fo_N) :
     Σ ;;; Γ |-E iv_False : nat_case_type c.
