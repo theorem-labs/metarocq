@@ -11,6 +11,10 @@
 # number, stops the script before any work (exit 2).
 #
 # The work (run by reports_run, as build.sh's):
+# 0. core: `ulimit -c 0` first, so RLIMIT_CORE is 0, soft and hard, for every process the work starts (prepare's,
+#    base's and each request's compilers and their children): none writes a core file to the pod's disk. The limit a
+#    child reads is printed (`workbench core-file limit of a child: soft 0 hard 0`, also base/log.txt's first line);
+#    a limit that cannot be set so ends the work before prepare, exit 15.
 # 1. prepare: build.sh's phases start, inputs, env, deps-check, extlib, equations and configure, with the same
 #    commands and exit codes (TIMED=1 needs GNU time, so its check is not tied to a test-suite build here); the
 #    extracted tree is copied to /scratch/pristine (`cp -a`) before configure.
@@ -24,19 +28,32 @@
 #    there: request n is processed (4.), then n + 1. Else `workbench idle <UTC time>` at most once a minute, and
 #    WB_POLL seconds of sleep. Three polls in a row with a failed bucket read (an existence check, or the download of
 #    a request) end the work with exit 70.
-# 4. request n: the download (its sha256 printed), extracted to /scratch/wb/<n>/, the sync (5.), then its cmd run in
-#    the tree with `timeout <L> bash -c "$(cat cmd)"`, L = 10,800 s or the seconds left before WB_SECONDS when fewer;
-#    the output of the three to the pod log and to the request's log. Then, each create-only: <n>/log.txt,
-#    <n>/outputs.tar.gz (when the request lists outputs and its cmd ran), <n>/exit.json last
-#    {n, exit, seconds, tarball_sha256, cmd}; then the line `workbench <n> exit <rc> seconds <s>`. <rc> is the cmd's
-#    exit (124: its time ran out), or, when it did not run, tar's exit for a tarball that does not extract or the sync's
-#    (1: the request refused, the reason in the log).
+# 4. request n: the download (its sha256 printed), extracted to /scratch/wb/<n>/; the disk measured (6.) and the
+#    core-file limit a child reads printed; the sync (5.); then its cmd run in the tree with
+#    `timeout <L> bash -c "$(cat cmd)"`, L = 10,800 s or the seconds left before WB_SECONDS when fewer; then the disk
+#    measured again, whatever came before. The output of each to the pod log and to the request's log. A disk total
+#    above WB_DISK_LIMIT or unknown, or a child's core-file limit other than 0 soft and hard, refuses the request
+#    before its sync: its cmd does not run. Then, each create-only: <n>/log.txt, <n>/outputs.tar.gz (when the request
+#    lists outputs and its cmd ran), <n>/exit.json last {n, exit, seconds, tarball_sha256, cmd}; then the line
+#    `workbench <n> exit <rc> seconds <s>`; then the request's own files below /scratch/wb are removed: <n>/,
+#    <n>.tar.gz, <n>.log, <n>.outputs.tar.gz and <n>.exit.json, nothing else (the tree, the pristine copy, state.json
+#    and other requests' files stay). A failed upload keeps them all. <rc> is the cmd's exit (124: its time ran out),
+#    or, when it did not run, tar's exit for a tarball that does not extract, 1 (the request refused by the disk
+#    guard, the core-file check or the sync, the reason in the log), or the sync's 2 (a write of it failed).
 # 5. the sync (/scratch/wb-helper.py, the staged workbench_sync.py module verified by sha256:
 #    bench/workbench.py imports its path rule directly): for each path of the previous request, or given or deleted by
 #    this one, the tree gets the request's file, else nothing when the request deletes it, else the pristine tree's
 #    file, else nothing. A file is written only where its bytes differ (an unchanged file keeps its mtime, so make
 #    rebuilds only what changed), each written or removed path is printed, and /scratch/wb/state.json keeps the
 #    request's paths for the next one.
+# 6. the disk guard (the helper's disk): `du -sbx` of the Job's emptyDir (WB_SCRATCH, /scratch) and of each writable
+#    working directory, HOME, TMPDIR (/tmp when unset) and the opam root (`opam var root`); a root that another
+#    counts (the same real directory, or one below it on that one's file system) is counted there, once. -x keeps du
+#    on each root's file system, so a HOME of / reads neither /proc nor the emptyDir. One line `disk <when>: <JSON>`
+#    in the request's log gives each root's bytes, the total and the limit, or the error. A total above
+#    WB_DISK_LIMIT (34,359,738,368 bytes, 32 GiB) refuses the request, a total at it does not; a root absent, empty or
+#    not a directory, or a du that fails, prints a message or prints another shape, leaves the total unknown, which
+#    refuses it too.
 #
 # Objects. Read, below WB_IN/<intent>/: <n>.tar.gz and stop (bench/workbench.py writes them). Written, below
 # WB_OUT/<intent>/: base/log.txt, base/exit.json, <n>/log.txt, <n>/outputs.tar.gz, <n>/exit.json.
@@ -51,7 +68,8 @@
 # Exit codes of the work: 0 stop, or out of time; build.sh's 10 (a download failed), 11 (an input of another sha256),
 # 12 (the source tarball does not extract), 13 (opam env failed), 20 to 23 (ExtLib or Equations), 30 (no tree),
 # 32 (configure failed), 35 (no GNU time); 14 (the copy to /scratch/pristine failed); 33 (the base build failed);
-# 4 (an upload failed); 5 (a step on the pod's own disk failed); 70 (three polls in a row with a failed read).
+# 15 (the core-file limit is not 0); 4 (an upload failed); 5 (a step on the pod's own disk failed, a request's
+# removal included); 70 (three polls in a row with a failed read).
 set -uo pipefail
 umask 022
 # BET2428-GCS-BLOCK
@@ -65,6 +83,8 @@ for v in WB_SECONDS WB_POLL; do
 done
 OUT=/scratch/out SRC=/scratch/src PRISTINE=/scratch/pristine WB_DIR=/scratch/wb
 WB_GCS=/scratch/gcs.py WB_HELPER=/scratch/wb-helper.py WB_CMD_SECONDS=10800 WB_T0=$(date +%s)
+# The disk guard's emptyDir (render_build.py's volume scratch) and its limit in bytes (6.), 32 GiB.
+WB_SCRATCH=/scratch WB_DISK_LIMIT=34359738368
 mkdir -p "$OUT" "$SRC" "$WB_DIR" /scratch/in /scratch/cache
 export XDG_CACHE_HOME=/scratch/cache DUNE_CACHE=disabled
 
@@ -77,6 +97,39 @@ put() { python3 "$WB_GCS" put "$1" "$2"; }
 
 # wb_exists URL: 0 there, 3 absent; any other status is a failed read (python3 exits 1 on an error of its own).
 wb_exists() { python3 "$WB_HELPER" exists "$WB_GCS" "$1"; }
+
+# core_limit: RLIMIT_CORE as a child of this shell reads it, `soft <s> hard <h>` (ulimit's figures, or unlimited).
+core_limit() { bash -c 'echo "soft $(ulimit -Sc) hard $(ulimit -Hc)"'; }
+
+# core_zero: RLIMIT_CORE 0, soft and hard, for this shell and so for every process it starts, with what a child reads
+# printed. 15: a child reads another limit.
+core_zero() {
+  local core
+  ulimit -c 0 || echo "workbench: ulimit -c 0 failed"
+  core=$(core_limit)
+  echo "workbench core-file limit of a child: $core"
+  [ "$core" = "soft 0 hard 0" ] || { echo "workbench: the core-file limit is not 0: stopping before any work"; return 15; }
+}
+
+# disk_use N WHEN: the disk guard (6.) into request N's log, WHEN before or after its work. The helper's exit: 0 for a
+# total known and at most WB_DISK_LIMIT, 3 for one above it; any other leaves the total unknown.
+disk_use() {
+  local opam_root
+  opam_root=$(opam var root 2> /dev/null) || opam_root=
+  python3 "$WB_HELPER" disk --when "$2" --limit "$WB_DISK_LIMIT" --root "scratch=$WB_SCRATCH" --root "HOME=${HOME-}" \
+    --root "TMPDIR=${TMPDIR:-/tmp}" --root "opam-root=$opam_root" 2>&1 | tee -a "$WB_DIR/$1.log"
+  return "${PIPESTATUS[0]}"
+}
+
+# cleanup N: request N's own files below WB_DIR, once its log, outputs and exit.json are uploaded: its folder, tarball,
+# log, outputs tarball and exit.json, and nothing else. 5: a removal failed, or N is not a request number.
+cleanup() {
+  case $1 in
+    '' | 0* | *[!0-9]*) echo "workbench: '$1' is not a request number: nothing removed"; return 5 ;;
+  esac
+  rm -rf -- "$WB_DIR/$1" && rm -f -- "$WB_DIR/$1.tar.gz" "$WB_DIR/$1.log" "$WB_DIR/$1.outputs.tar.gz" \
+    "$WB_DIR/$1.exit.json" || { echo "workbench $1: its local files were not all removed"; return 5; }
+}
 
 # build.sh's main up to configure, with its commands and exit codes; the tree is copied to $PRISTINE before configure.
 prepare() {
@@ -144,7 +197,8 @@ base() {
   local start rc seconds
   phase base
   start=$(date +%s)
-  ( cd "$SRC/metarocq" && make -j"$JOBS" $TARGETS TIMED=1 ) 2>&1 | tee "$OUT/base.log"; rc=${PIPESTATUS[0]}
+  echo "workbench core-file limit of a child: $(core_limit)" | tee "$OUT/base.log"
+  ( cd "$SRC/metarocq" && make -j"$JOBS" $TARGETS TIMED=1 ) 2>&1 | tee -a "$OUT/base.log"; rc=${PIPESTATUS[0]}
   seconds=$(( $(date +%s) - start ))
   put "$OUT/base.log" "$WB_OUT/$BET2428_INTENT/base/log.txt" || return 4
   python3 "$WB_HELPER" base-record --exit "$rc" --seconds "$seconds" --commit "$COMMIT" --out "$OUT/base-exit.json" || return 5
@@ -153,11 +207,12 @@ base() {
   [ "$rc" = 0 ] || return 33
 }
 
-# request N LIMIT: request N, its cmd bounded by LIMIT seconds. 0: done, its exit.json written; 10: the download
-# failed, nothing else done; 4: an upload failed; 5: a step on the pod's disk failed.
+# request N LIMIT: request N, its cmd bounded by LIMIT seconds. 0: done, its exit.json written and then its own files
+# removed; 10: the download failed, nothing else done; 4: an upload failed (its files are kept); 5: a step on the pod's
+# disk failed (the removal too, after the end line).
 request() {
   local n=$1 limit=$2 dir=$WB_DIR/$1 tarball=$WB_DIR/$1.tar.gz log=$WB_DIR/$1.log dest=$WB_OUT/$BET2428_INTENT/$1
-  local start rc sha seconds ran=0
+  local start rc sha seconds disk core ran=0
   start=$(date +%s)
   python3 "$WB_GCS" get "$WB_IN/$BET2428_INTENT/$n.tar.gz" "$tarball" || { echo "workbench $n: the download failed"; return 10; }
   sha=$(sha256sum "$tarball") || return 5
@@ -167,7 +222,25 @@ request() {
   tar -xzf "$tarball" -C "$dir" --no-same-owner 2>&1 | tee -a "$log"; rc=${PIPESTATUS[0]}
   if [ "$rc" != 0 ]; then
     echo "workbench $n: the tarball does not extract (tar exit $rc)" | tee -a "$log"
-  else
+  fi
+  disk_use "$n" before; disk=$?
+  if [ "$rc" = 0 ] && [ "$disk" != 0 ]; then
+    rc=1
+    if [ "$disk" = 3 ]; then
+      echo "workbench $n: refused: the disk holds more than $WB_DISK_LIMIT bytes (disk before)" | tee -a "$log"
+    else
+      echo "workbench $n: refused: the disk use is unknown (disk before, exit $disk)" | tee -a "$log"
+    fi
+  fi
+  if [ "$rc" = 0 ]; then
+    core=$(core_limit)
+    echo "workbench $n core-file limit of a child: $core" | tee -a "$log"
+    if [ "$core" != "soft 0 hard 0" ]; then
+      rc=1
+      echo "workbench $n: refused: the core-file limit is not 0" | tee -a "$log"
+    fi
+  fi
+  if [ "$rc" = 0 ]; then
     python3 "$WB_HELPER" sync --request "$dir" --tree "$SRC/metarocq" --pristine "$PRISTINE" --state "$WB_DIR/state.json" 2>&1 | tee -a "$log"; rc=${PIPESTATUS[0]}
   fi
   if [ "$rc" = 0 ]; then
@@ -176,6 +249,7 @@ request() {
     ( cd "$SRC/metarocq" && timeout "$limit" bash -c "$(cat "$dir/cmd")" < /dev/null ) 2>&1 | tee -a "$log"; rc=${PIPESTATUS[0]}
   fi
   seconds=$(( $(date +%s) - start ))
+  disk_use "$n" after
   put "$log" "$dest/log.txt" || return 4
   if [ "$ran" = 1 ] && [ -e "$dir/outputs" ]; then
     python3 "$WB_HELPER" outputs --request "$dir" --tree "$SRC/metarocq" --out "$WB_DIR/$n.outputs.tar.gz" || return 5
@@ -185,6 +259,7 @@ request() {
     --request "$dir" --out "$WB_DIR/$n.exit.json" || return 5
   put "$WB_DIR/$n.exit.json" "$dest/exit.json" || return 4
   echo "workbench $n exit $rc seconds $seconds"
+  cleanup "$n"
 }
 
 loop() {
@@ -219,6 +294,7 @@ loop() {
 
 # The pod's work, which reports_run runs in the background beside the beat loop.
 work() {
+  core_zero || exit
   prepare || exit
   base || exit
   python3 "$WB_HELPER" init --state "$WB_DIR/state.json" || exit 5

@@ -8,8 +8,10 @@ jj, gcloud and kubectl are fakes that answer in the shapes those tools print: jj
 precondition, and the builds-bet pod list of ``fixtures/nodes/pods-builds-bet.json``. A wait test that needs exact
 seconds gives wait a fake clock. A wait test that reads the log again gives wait a sleep that records each pause: no
 test sleeps. workbench.sh's ``request`` and ``loop`` run in bash with a local folder as the bucket
-(a stand-in for gcs.py with its command line and exit codes) and stand-ins for ``timeout``, ``sleep`` and ``date``: no
-test reaches gs:// or a cluster, makes a process group or sends a signal.
+(a stand-in for gcs.py with its command line and exit codes) and stand-ins for ``timeout``, ``sleep``, ``date`` and
+``opam var root``: no test reaches gs:// or a cluster, makes a process group or sends a signal. The disk guard measures
+only small folders each test makes (its emptyDir, HOME, TMPDIR and opam root); a fake ``du`` prints the shapes it
+refuses. The core-file test reads ``ulimit`` in a child that exits normally: no test aborts a process.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 from pathlib import Path
@@ -291,19 +294,32 @@ def functions(*names: str) -> str:
     return "\n".join(found) + "\n"
 
 
+#: workbench.sh's request functions with the disk guard's and the removal's.
+REQUEST = ("put", "wb_exists", "core_limit", "disk_use", "cleanup", "request", "loop")
+#: workbench.sh's WB_DISK_LIMIT: 32 GiB.
+LIMIT = 34_359_738_368
+
+
 class Bench:
-    """workbench.sh's request folder layout over a local bucket, its tree, pristine copy and helper."""
+    """workbench.sh's request folder layout over a local bucket: its emptyDir (``scratch``: the request folders, the
+    tree and the pristine copy), its HOME, TMPDIR and opam root, each a small folder of its own, and its helper."""
 
     def __init__(self, tmp_path: Path, helper: Path):
         self.tmp, self.helper = tmp_path, helper
-        self.bucket, self.wb, self.src = tmp_path / "bucket", tmp_path / "wb", tmp_path / "src"
-        self.pristine, self.tree = tmp_path / "pristine", tmp_path / "src" / "metarocq"
-        for folder in (self.bucket, self.wb):
-            folder.mkdir()
+        self.bucket, self.scratch = tmp_path / "bucket", tmp_path / "scratch"
+        self.wb, self.src = self.scratch / "wb", self.scratch / "src"
+        self.pristine, self.tree = self.scratch / "pristine", self.scratch / "src" / "metarocq"
+        self.home, self.tmpdir, self.opam = tmp_path / "home", tmp_path / "tmp", tmp_path / "opam-root"
+        for folder in (self.bucket, self.wb, self.home, self.tmpdir, self.opam):
+            folder.mkdir(parents=True)
         write_tree(self.pristine, PRISTINE)
         shutil.copytree(self.pristine, self.tree)
         (tmp_path / "gcs.py").write_text(FAKE_GCS)
         assert run_helper(helper, "init", "--state", self.wb / "state.json").returncode == 0
+
+    def roots(self) -> dict:
+        """The disk guard's roots, by name, as workbench.sh gives them."""
+        return {"scratch": self.scratch, "HOME": self.home, "TMPDIR": self.tmpdir, "opam-root": self.opam}
 
     def object(self, url: str) -> Path:
         return self.bucket / url[len("gs://"):]
@@ -319,17 +335,22 @@ class Bench:
         target.write_bytes(data)
         return data
 
-    def run(self, body: str, *, names=("put", "wb_exists", "request", "loop"), env=None) -> subprocess.CompletedProcess:
+    def run(self, body: str, *, names=REQUEST, env=None, core=True) -> subprocess.CompletedProcess:
         program = (
             "set -uo pipefail\n"
             f"WB_GCS={self.tmp}/gcs.py WB_HELPER={self.helper} WB_DIR={self.wb} SRC={self.src} PRISTINE={self.pristine}\n"
             "WB_IN=gs://theorem-build-io/in/bet/bet2428/workbench "
             "WB_OUT=gs://theorem-build-io/results/BET-2428/bench/workbench\n"
             f"BET2428_INTENT={INTENT} WB_SECONDS=13500 WB_POLL=15 WB_CMD_SECONDS=10800 NOW=1000000 WB_T0=1000000\n"
+            f"WB_SCRATCH={self.scratch} WB_DISK_LIMIT={LIMIT} HOME={self.home} TMPDIR={self.tmpdir}\n"
             "date() { if [ \"${1:-}\" = +%s ]; then echo \"$NOW\"; else echo 2026-12-06T12:00:00Z; fi; }\n"
             # The Job's timeout, run here without it: no test makes a process group.
             "timeout() { echo \"timeout $1 s\"; shift; \"$@\"; }\n"
-            f"{functions(*names)}{body}\n"
+            # opam's answer to `opam var root`, the Job's opam root, here a small folder of the test's.
+            f"opam() {{ if [ \"$*\" = 'var root' ]; then echo {self.opam}; else return 9; fi; }}\n"
+            # work()'s core_zero, which runs before any request.
+            + ("ulimit -c 0\n" if core else "")
+            + f"{functions(*names)}{body}\n"
         )
         environ = {**os.environ, "FAKE_BUCKET": str(self.bucket), **(env or {})}
         return subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=120,
@@ -346,6 +367,35 @@ def bench(tmp_path, helper) -> Bench:
 
 
 CMD = "cat pcuic/theories/A.v\nmkdir -p out/sub && echo built > out/sub/result.txt\nexit 3\n"
+_DISK = re.compile(r"disk (before|after): (\{.*\})")
+_CORE = re.compile(r"workbench (?:[1-9][0-9]* )?core-file limit of a child: soft (\S+) hard (\S+)")
+
+
+def read_log(text: str) -> tuple[dict, list, list]:
+    """A request's log: its disk records by when (in their order), the core-file limits a child read, its other
+    lines."""
+    records, cores, rest = {}, [], []
+    for line in text.splitlines():
+        if match := _DISK.fullmatch(line):
+            assert match.group(1) not in records, line
+            records[match.group(1)] = json.loads(match.group(2))
+        elif match := _CORE.fullmatch(line):
+            cores.append(match.groups())
+        else:
+            rest.append(line)
+    return records, cores, rest
+
+
+def apparent(root: Path) -> int:
+    """``du -sb`` of ``root``, worked out here: the apparent sizes of the regular files and symbolic links below it,
+    none followed (with --apparent-size du counts a directory as 0: coreutils du.c's usable_st_size)."""
+    total = 0
+    for directory, dirs, names in os.walk(root):
+        for name in dirs + names:
+            st = os.lstat(os.path.join(directory, name))
+            if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                total += st.st_size
+    return total
 
 
 def test_request_runs_its_cmd_and_uploads_log_outputs_and_exit_json_last(bench):
@@ -353,9 +403,10 @@ def test_request_runs_its_cmd_and_uploads_log_outputs_and_exit_json_last(bench):
     sha = hashlib.sha256(data).hexdigest()
     done = bench.run('request 1 10800; echo "request rc $?"')
     assert done.returncode == 0, done.stderr
-    log = (f"sync: wrote {A}\nsync: 1 written, 0 removed, 0 unchanged of 1 paths\nworkbench 1 cmd, at most 10800 s\n"
-           "timeout 10800 s\nDefinition a := 10.\n")
-    assert bench.object(f"{OUT}1/log.txt").read_text() == log
+    records, cores, rest = read_log(bench.object(f"{OUT}1/log.txt").read_text())
+    assert rest == [f"sync: wrote {A}", "sync: 1 written, 0 removed, 0 unchanged of 1 paths",
+                    "workbench 1 cmd, at most 10800 s", "timeout 10800 s", "Definition a := 10."]
+    assert list(records) == ["before", "after"] and cores == [("0", "0")]
     assert json.loads(bench.object(f"{OUT}1/exit.json").read_bytes()) == {
         "n": 1, "exit": 3, "seconds": 0, "tarball_sha256": sha, "cmd": CMD}
     with tarfile.open(bench.object(f"{OUT}1/outputs.tar.gz")) as tar:
@@ -374,7 +425,9 @@ def test_request_refused_by_the_sync_runs_no_cmd_and_returns_no_outputs(bench):
     data = bench.put_request(1, files={A: "Definition a := 10.\n"}, deleted=[A], cmd="touch ran\n", outputs=["ran"])
     done = bench.run('request 1 10800; echo "request rc $?"')
     assert done.returncode == 0, done.stderr
-    assert bench.object(f"{OUT}1/log.txt").read_text() == f"sync: refused: the request both gives and deletes {A}\n"
+    records, cores, rest = read_log(bench.object(f"{OUT}1/log.txt").read_text())
+    assert rest == [f"sync: refused: the request both gives and deletes {A}"]
+    assert list(records) == ["before", "after"] and cores == [("0", "0")]
     assert json.loads(bench.object(f"{OUT}1/exit.json").read_bytes()) == {
         "n": 1, "exit": 1, "seconds": 0, "tarball_sha256": hashlib.sha256(data).hexdigest(), "cmd": "touch ran\n"}
     assert bench.puts() == [f"{OUT}1/log.txt", f"{OUT}1/exit.json"]
@@ -386,6 +439,216 @@ def test_request_whose_download_fails_does_nothing_else(bench):
     done = bench.run('request 1 10800; echo "request rc $?"')
     assert done.stdout.splitlines() == ["workbench 1: the download failed", "request rc 10"]
     assert bench.puts() == [] and list(bench.wb.iterdir()) == [bench.wb / "state.json"]
+
+
+def test_request_whose_tarball_does_not_extract_still_measures_the_disk(bench):
+    target = bench.object(f"{IN}1.tar.gz")
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"not a tarball\n")
+    done = bench.run('request 1 10800; echo "request rc $?"')
+    assert done.returncode == 0, done.stderr
+    doc = json.loads(bench.object(f"{OUT}1/exit.json").read_bytes())
+    assert (doc["exit"], doc["cmd"]) == (2, None)
+    records, cores, rest = read_log(bench.object(f"{OUT}1/log.txt").read_text())
+    assert list(records) == ["before", "after"] and cores == [] and records["before"]["error"] is None
+    assert rest[-1] == "workbench 1: the tarball does not extract (tar exit 2)"
+    assert bench.puts() == [f"{OUT}1/log.txt", f"{OUT}1/exit.json"]
+
+
+# --- the disk guard, the core-file limit and the removal of a request's files ----------------------------------------
+
+
+def measure(helper: Path, roots, *, limit: int, env=None) -> tuple[int, dict]:
+    """The helper's disk of ``roots`` (name and path pairs) against ``limit``: its exit and its one record."""
+    argv = ["python3", str(helper), "disk", "--when", "before", "--limit", str(limit)]
+    for name, path in roots:
+        argv += ["--root", f"{name}={path}"]
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, env=env)
+    assert done.stderr == ""
+    records, cores, rest = read_log(done.stdout)
+    assert (list(records), cores, rest) == (["before"], [], []), done.stdout
+    return done.returncode, records["before"]
+
+
+@pytest.fixture
+def roots(tmp_path) -> dict:
+    """Four small folders apart, as the Job's emptyDir, HOME, TMPDIR and opam root, by workbench.sh's names."""
+    found = {}
+    for name, files in (("scratch", {"wb/1.log": "x" * 1000, "src/metarocq/A.vo": "y" * 2345}),
+                        ("HOME", {".profile": "z" * 10}), ("TMPDIR", {}),
+                        ("opam-root", {"harness/lib/m.cma": "w" * 777})):
+        root = tmp_path / "roots" / name
+        root.mkdir(parents=True)
+        write_tree(root, files)
+        found[name] = root
+    return found
+
+
+def test_disk_gives_each_root_its_bytes_and_their_sum(helper, roots):
+    code, doc = measure(helper, roots.items(), limit=LIMIT)
+    assert (code, doc["error"], doc["limit"]) == (0, None, LIMIT)
+    assert doc["roots"] == [{"name": name, "path": os.path.realpath(path), "bytes": apparent(path)}
+                            for name, path in roots.items()]
+    assert doc["total"] == sum(apparent(path) for path in roots.values())
+
+
+def test_disk_counts_a_root_inside_another_or_the_same_once(helper, roots, tmp_path):
+    """A root below another, the same folder by a symbolic link, and the same path twice: each counted in the one
+    root that holds it, whatever the order of the roots."""
+    scratch = roots["scratch"]
+    link = tmp_path / "scratch-link"
+    link.symlink_to(scratch)
+    given = [("HOME", scratch / "src"), ("scratch", scratch), ("TMPDIR", link), ("opam-root", scratch / "wb"),
+             ("again", scratch)]
+    code, doc = measure(helper, given, limit=LIMIT)
+    assert (code, doc["error"]) == (0, None)
+    real = os.path.realpath
+    assert doc["roots"] == [
+        {"name": "HOME", "path": real(scratch / "src"), "within": "scratch"},
+        {"name": "scratch", "path": real(scratch), "bytes": apparent(scratch)},
+        {"name": "TMPDIR", "path": real(scratch), "within": "scratch"},
+        {"name": "opam-root", "path": real(scratch / "wb"), "within": "scratch"},
+        {"name": "again", "path": real(scratch), "within": "scratch"},
+    ]
+    assert doc["total"] == apparent(scratch)
+
+
+@pytest.mark.parametrize("offset, code", [(1, 0), (0, 0), (-1, 3)], ids=["below", "at", "above"])
+def test_disk_refuses_only_a_total_above_its_limit(helper, roots, offset, code):
+    total = sum(apparent(path) for path in roots.values())
+    found, doc = measure(helper, roots.items(), limit=total + offset)
+    assert (found, doc["total"], doc["limit"], doc["error"]) == (code, total, total + offset, None)
+
+
+#: A fake du's /bin/sh body (its path is $3, after -sbx and --) for each output the disk guard does not read as bytes.
+FAKE_DU = {
+    "du fails": "echo \"du: cannot read directory '$3/x': Permission denied\" >&2; exit 1",
+    "du prints another shape": "printf '12 %s\\n' \"$3\"",
+    "du prints a message": "printf '12\\t%s\\n' \"$3\"; echo 'du: warning' >&2",
+}
+
+
+@pytest.mark.parametrize("case", ["absent", "empty", "a file", *FAKE_DU])
+def test_disk_leaves_a_total_it_cannot_measure_unknown(helper, roots, tmp_path, case):
+    given, env = dict(roots), None
+    if case in FAKE_DU:
+        fake = tmp_path / "bin"
+        fake.mkdir()
+        (fake / "du").write_text(f"#!/bin/sh\n{FAKE_DU[case]}\n")
+        (fake / "du").chmod(0o755)
+        env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"}
+    else:
+        given["HOME"] = {"absent": tmp_path / "no-home", "empty": "", "a file": roots["HOME"] / ".profile"}[case]
+    code, doc = measure(helper, given.items(), limit=LIMIT, env=env)
+    assert (code, doc["total"]) == (2, None)
+    assert ("du -sbx --" if case in FAKE_DU else "HOME") in doc["error"]
+
+
+def test_request_records_the_disk_before_its_sync_and_after_its_cmd(bench):
+    bench.put_request(1, files={A: "Definition a := 10.\n"}, cmd="head -c 50000 /dev/zero > big.bin\n")
+    done = bench.run('request 1 10800; echo "request rc $?"')
+    assert done.returncode == 0, done.stderr
+    assert json.loads(bench.object(f"{OUT}1/exit.json").read_bytes())["exit"] == 0
+    text = bench.object(f"{OUT}1/log.txt").read_text()
+    records, _, rest = read_log(text)
+    assert text.splitlines()[0].startswith("disk before: ") and text.splitlines()[-1].startswith("disk after: ")
+    assert rest[0] == f"sync: wrote {A}"
+    roots, bytes_ = bench.roots(), {}
+    for when, doc in records.items():
+        assert (doc["error"], doc["limit"]) == (None, LIMIT)
+        assert [(root["name"], root["path"]) for root in doc["roots"]] == [
+            (name, os.path.realpath(path)) for name, path in roots.items()]
+        assert doc["total"] == sum(root["bytes"] for root in doc["roots"])
+        bytes_[when] = {root["name"]: root["bytes"] for root in doc["roots"]}
+    before, after = bytes_["before"], bytes_["after"]
+    assert after["scratch"] >= before["scratch"] + 50000
+    others = ("HOME", "TMPDIR", "opam-root")
+    assert [after[name] for name in others] == [before[name] for name in others] == [
+        apparent(roots[name]) for name in others]
+
+
+@pytest.mark.parametrize("case", ["above", "unknown"])
+def test_request_the_disk_guard_refuses_runs_no_sync_and_no_cmd(bench, case):
+    data = bench.put_request(1, files={A: "Definition a := 10.\n"}, cmd="touch ran\n", outputs=["ran"])
+    tree, state = snapshot(bench.tree), (bench.wb / "state.json").read_bytes()
+    # Above: a limit of 1 byte. Unknown: `opam var root` fails, so the opam root names no directory.
+    setup = {"above": "WB_DISK_LIMIT=1", "unknown": "opam() { return 1; }"}[case]
+    done = bench.run(f'{setup}\nrequest 1 10800; echo "request rc $?"')
+    assert done.returncode == 0, done.stderr
+    assert json.loads(bench.object(f"{OUT}1/exit.json").read_bytes()) == {
+        "n": 1, "exit": 1, "seconds": 0, "tarball_sha256": hashlib.sha256(data).hexdigest(), "cmd": "touch ran\n"}
+    assert bench.puts() == [f"{OUT}1/log.txt", f"{OUT}1/exit.json"]
+    assert (snapshot(bench.tree), (bench.wb / "state.json").read_bytes()) == (tree, state)
+    records, cores, rest = read_log(bench.object(f"{OUT}1/log.txt").read_text())
+    if case == "above":
+        assert records["before"]["error"] is None and records["before"]["total"] > records["before"]["limit"] == 1
+    else:
+        assert records["before"]["total"] is None and "opam-root" in records["before"]["error"]
+    # The reason alone, and the disk measured again: no core-file check, no sync, no cmd.
+    assert list(records) == ["before", "after"] and cores == []
+    assert len(rest) == 1 and rest[0].startswith("workbench 1: refused: ")
+    assert done.stdout.splitlines()[-2:] == ["workbench 1 exit 1 seconds 0", "request rc 0"]
+
+
+def test_core_zero_sets_the_core_file_limit_a_request_s_cmd_inherits(bench):
+    """work()'s core_zero, then a request whose cmd reads its own limit: a child that exits normally, no abort."""
+    bench.put_request(1, cmd='echo "cmd soft $(ulimit -Sc) hard $(ulimit -Hc)"\n')
+    done = bench.run('core_zero; echo "core_zero rc $?"; request 1 10800; echo "request rc $?"',
+                     names=("core_zero", *REQUEST), core=False)
+    assert done.returncode == 0, done.stderr
+    lines = done.stdout.splitlines()
+    assert _CORE.fullmatch(lines[0]).groups() == ("0", "0") and lines[1] == "core_zero rc 0"
+    assert json.loads(bench.object(f"{OUT}1/exit.json").read_bytes())["exit"] == 0
+    _, cores, rest = read_log(bench.object(f"{OUT}1/log.txt").read_text())
+    assert cores == [("0", "0")] and "cmd soft 0 hard 0" in rest
+
+
+def test_request_removes_only_its_own_files_once_its_archive_is_uploaded(bench):
+    (bench.wb / "7").mkdir()
+    (bench.wb / "7" / "cmd").write_text("true\n")
+    for name in ("7.tar.gz", "7.log"):
+        (bench.wb / name).write_text(f"request 7's {name}\n")
+    pristine = snapshot(bench.pristine)
+    data = bench.put_request(1, files={A: "Definition a := 10.\n"}, cmd=CMD, outputs=["out"])
+    done = bench.run('request 1 10800; echo "request rc $?"')
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines()[-2:] == ["workbench 1 exit 3 seconds 0", "request rc 0"]
+    # The archive is whole...
+    assert bench.puts() == [f"{OUT}1/log.txt", f"{OUT}1/outputs.tar.gz", f"{OUT}1/exit.json"]
+    assert json.loads(bench.object(f"{OUT}1/exit.json").read_bytes()) == {
+        "n": 1, "exit": 3, "seconds": 0, "tarball_sha256": hashlib.sha256(data).hexdigest(), "cmd": CMD}
+    with tarfile.open(bench.object(f"{OUT}1/outputs.tar.gz")) as tar:
+        assert tar.getnames() == ["out", "out/sub", "out/sub/result.txt", "missing"]
+        assert tar.extractfile("out/sub/result.txt").read() == b"built\n"
+    records, _, rest = read_log(bench.object(f"{OUT}1/log.txt").read_text())
+    assert list(records) == ["before", "after"] and "Definition a := 10." in rest
+    # ...and request 1's own files are gone; the state, the tree, the pristine copy and request 7's files stay.
+    assert sorted(path.name for path in bench.wb.iterdir()) == ["7", "7.log", "7.tar.gz", "state.json"]
+    assert [(bench.wb / name).read_text() for name in ("7/cmd", "7.tar.gz", "7.log")] == [
+        "true\n", "request 7's 7.tar.gz\n", "request 7's 7.log\n"]
+    assert json.loads((bench.wb / "state.json").read_text()) == {"paths": [A]}
+    assert snapshot(bench.pristine) == pristine
+    assert [(bench.tree / path).read_text() for path in (A, "out/sub/result.txt")] == ["Definition a := 10.\n", "built\n"]
+
+
+@pytest.mark.parametrize("failed", ["log.txt", "outputs.tar.gz", "exit.json"])
+def test_request_whose_upload_fails_keeps_its_files(bench, failed):
+    bench.put_request(1, files={A: "Definition a := 10.\n"}, cmd=CMD, outputs=["out"])
+    there = bench.object(f"{OUT}1/{failed}")  # an object there already: the create-only upload fails
+    there.parent.mkdir(parents=True)
+    there.write_bytes(b"there\n")
+    done = bench.run('request 1 10800; echo "request rc $?"')
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines()[-1] == "request rc 4" and wb.read_until(io.StringIO(done.stdout), 1)[0] is None
+    order = ["log.txt", "outputs.tar.gz", "exit.json"]
+    made = order[:order.index(failed) + 1]
+    assert bench.puts() == [f"{OUT}1/{name}" for name in made[:-1]]
+    local = {"log.txt": "1.log", "outputs.tar.gz": "1.outputs.tar.gz", "exit.json": "1.exit.json"}
+    assert sorted(path.name for path in bench.wb.iterdir()) == sorted(
+        ["1", "1.tar.gz", "state.json", *(local[name] for name in made)])
+    assert (bench.wb / "1" / "cmd").read_text() == CMD
+    records, _, rest = read_log((bench.wb / "1.log").read_text())
+    assert list(records) == ["before", "after"] and "Definition a := 10." in rest
 
 
 def test_loop_runs_each_request_in_order_until_stop(bench):

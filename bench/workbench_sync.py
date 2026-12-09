@@ -6,9 +6,12 @@
   exists GCS_PY URL                      gcs.py's exists: 0 there, 3 absent (gcs.py's 1), 2 failed, as is any exception
   base-record --exit RC --seconds S --commit C --out PATH
   request-record --n N --exit RC --seconds S --tarball-sha256 SHA --request DIR --out PATH
+  disk --when before|after --limit BYTES --root NAME=PATH [--root NAME=PATH]...
 
 Exit 0: done; 1: refused, nothing written (the reason printed); 2: a failure of the disk (for sync, after its writes
 began: the state then names every path of this request and the one before, so the next request puts each in place).
+disk, the workbench's disk guard, prints one line ``disk <when>: <JSON>`` and exits 0 when the total is known and at
+most BYTES, 3 when it is above BYTES, 2 when it is unknown (python3's own 1, an uncaught error, is no answer either).
 """
 import argparse
 import io
@@ -18,6 +21,7 @@ import re
 import runpy
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import time
@@ -26,6 +30,10 @@ MEMBERS = ("cmd", "files", "deleted", "outputs")
 MISSING = "missing"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
+#: The seconds one ``du`` of the disk guard has: a du that takes longer is a measurement that failed.
+DU_SECONDS = 600
+#: The disk guard's exits: the total known and at most the limit, above it, unknown.
+DISK_OK, DISK_ABOVE, DISK_UNKNOWN = 0, 3, 2
 
 
 class Refused(Exception):
@@ -337,6 +345,95 @@ def request_record(args):
     return _write_json(args.out, doc)
 
 
+def _named_root(text):
+    name, sep, path = text.partition("=")
+    if not sep or not name:
+        raise argparse.ArgumentTypeError(f"{text!r} is not NAME=PATH")
+    return name, path
+
+
+def _bytes(text):
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"{text} is not a number of bytes")
+    return value
+
+
+def _directory(name, given):
+    """The real path and device of the root ``name``, the directory ``given``; Refused for anything else."""
+    if not given:
+        raise Refused(f"{name} names no directory")
+    path = os.path.realpath(given)
+    try:
+        st = os.stat(path)
+    except OSError as error:
+        raise Refused(f"{name} {given}: {error.strerror or error}") from None
+    if not stat.S_ISDIR(st.st_mode):
+        raise Refused(f"{name} {given} is not a directory")
+    return path, st.st_dev
+
+
+def _counts(outer, inner):
+    """Whether ``du -sbx`` of ``outer`` counts ``inner`` (each a real path and its device): ``inner`` is ``outer`` or
+    below it, and each directory on the way down is on ``outer``'s file system (-x does not go into another)."""
+    (top, device), (path, _) = outer, inner
+    if path != top and not path.startswith(top.rstrip("/") + "/"):
+        return False
+    while path != top:
+        if os.stat(path).st_dev != device:
+            return False
+        path = os.path.dirname(path)
+    return True
+
+
+def _du(path):
+    """The bytes ``du -sbx`` gives ``path`` (apparent sizes, one file system); Refused for an exit other than 0, any
+    message, or an output other than its one line of the bytes, a tab and the path."""
+    argv = ["du", "-sbx", "--", path]
+    what = " ".join(argv)
+    try:
+        done = subprocess.run(argv, capture_output=True, timeout=DU_SECONDS, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Refused(f"{what} did not finish: {error}") from None
+    message = done.stderr.decode("utf-8", "replace").strip()
+    if done.returncode != 0 or message:
+        raise Refused(f"{what} exited {done.returncode}: {message.splitlines()[-1] if message else 'no message'}")
+    match = re.fullmatch(rb"([0-9]+)\t(.*)\n", done.stdout, re.S)
+    if match is None or match.group(2) != os.fsencode(path):
+        raise Refused(f"{what} printed {done.stdout[:200]!r}, not one line of the bytes, a tab and {path}")
+    return int(match.group(1))
+
+
+def disk(args):
+    """The disk guard: ``du -sbx`` of each root no other root counts (a root that another counts, the same directory
+    or one below it on its file system, names that one instead), and their total against ``--limit``."""
+    roots, total, error = [], None, None
+    try:
+        found = [(name, *_directory(name, given)) for name, given in args.root]
+        measured, within = [], {}
+        for i in sorted(range(len(found)), key=lambda i: len(found[i][1])):
+            by = next((j for j in measured if _counts(found[j][1:], found[i][1:])), None)
+            if by is None:
+                measured.append(i)
+            else:
+                within[i] = found[by][0]
+        roots = [{"name": name, "path": path, **({"within": within[i]} if i in within else {})}
+                 for i, (name, path, _) in enumerate(found)]
+        for root in roots:
+            if "within" not in root:
+                root["bytes"] = _du(root["path"])
+        total = sum(root.get("bytes", 0) for root in roots)
+    except Refused as refusal:
+        error = str(refusal)
+    except OSError as failure:
+        error = f"a read failed: {failure}"
+    doc = {"limit": args.limit, "total": total, "roots": roots, "error": error}
+    print(f"disk {args.when}: {json.dumps(doc)}", flush=True)
+    if error is not None:
+        return DISK_UNKNOWN
+    return DISK_ABOVE if total > args.limit else DISK_OK
+
+
 def parser():
     top = argparse.ArgumentParser(prog="wb-helper.py")
     commands = top.add_subparsers(dest="command", required=True)
@@ -358,6 +455,11 @@ def parser():
     command.set_defaults(run=exists)
     command.add_argument("gcs")
     command.add_argument("url")
+    command = commands.add_parser("disk")
+    command.set_defaults(run=disk)
+    command.add_argument("--when", choices=("before", "after"), required=True)
+    command.add_argument("--limit", type=_bytes, required=True)
+    command.add_argument("--root", type=_named_root, action="append", required=True)
     return top
 
 
