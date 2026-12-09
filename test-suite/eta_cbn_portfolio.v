@@ -682,6 +682,36 @@ Section schedule_rows.
     option_map conv_error_fuel (SafeTemplateCheckerEtaConv.eta_oracle_conv _ ignore_X [] pb
       r8_arg_l r8_harg_l r8_arg_r r8_harg_r) = Some None.
   Proof. destruct pb; vm_compute; reflexivity. Qed.
+  (* R8's applications are convertible, with no oracle computation: each side unfolds
+     [ignore_prop_kn] ([PCUICReduction.red_delta] under [PCUICReduction.app_red_l]) and
+     beta-reduces ([PCUICReduction.red_beta]) to [iv_False]. [iv_False] is closed, so the
+     substitution drops the argument, and both reductions end at [iv_False]. *)
+  Lemma R8_applications_convertible pb :
+    forall Σ (wfΣ : abstract_env_ext_rel ignore_X Σ),
+      squash (PCUICWellScopedCumulativityEta.ws_cumul_pbE pb Σ [] r8_t r8_u).
+  Proof.
+    intros Σ ->.
+    assert (hred : forall arg,
+      PCUICReduction.red ignore_Σ [] (tApp (tConst ignore_prop_kn []) arg) iv_False).
+    { intros arg.
+      exact (PCUICReduction.red_trans ignore_Σ [] (tApp (tConst ignore_prop_kn []) arg)
+        (tApp ignore_prop_body arg) iv_False
+        (PCUICReduction.red1_red ignore_Σ [] (tApp (tConst ignore_prop_kn []) arg)
+          (tApp ignore_prop_body arg)
+          (PCUICReduction.app_red_l ignore_Σ [] (tConst ignore_prop_kn []) ignore_prop_body arg
+            (PCUICReduction.red_delta ignore_Σ [] ignore_prop_kn ignore_cb ignore_prop_body
+              (or_introl eq_refl) [] eq_refl)))
+        (PCUICReduction.red1_red ignore_Σ [] (tApp ignore_prop_body arg) iv_False
+          (PCUICReduction.red_beta ignore_Σ [] si_na si_P iv_False arg))). }
+    apply sq. constructor.
+    - reflexivity.
+    - reflexivity.
+    - reflexivity.
+    - exact (PCUICEtaI5A2.BE_JoinE ignore_Σ [] pb r8_t r8_u iv_False iv_False
+        (PCUICWellScopedCumulativityEta.BE_red ignore_Σ [] r8_t iv_False (hred r8_arg_l))
+        (PCUICWellScopedCumulativityEta.BE_red ignore_Σ [] r8_u iv_False (hred r8_arg_r))
+        (PCUICEtaI5A2.RF_refl ignore_Σ pb 0 _)).
+  Qed.
 
   (* R9 after inner exhaustion: the argument comparison runs at [fuel_of_N 1275]
      ([r9_cfu_predecessor] with d = 3) and runs out of reduction fuel there. The real bounded
@@ -1602,6 +1632,7 @@ Print Assumptions R4b_direct_full_machine_only.
 Print Assumptions R4b_nested_full_machine_only.
 Print Assumptions R8_arg_exhausts_at_every_cfu.
 Print Assumptions R8_arguments_not_convertible.
+Print Assumptions R8_applications_convertible.
 Print Assumptions R9_arg_exhausts_near_root.
 Print Assumptions R9_short_machine_exhausts.
 Print Assumptions R9_full_machine_accepts.
