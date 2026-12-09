@@ -182,11 +182,46 @@ The archive URI names C's `extracted-src.tar.gz` under
 `gs://theorem-build-io/results/BET-2428/`; pin its SHA-256 and resolved immutable attempt.
 The renderer digest-stages the changed-path bytes for H1 verification. It selects
 `<commit>-p2-capture/`, compiles the eight required targets, performs the exact clean
-comparison, and runs portfolio/GC captures and their Python checks. It does not download
+comparison, and runs portfolio/GC/Timeout captures and their Python checks. It does not download
 P1's historical baseline or patch. `--p2-capture` cannot be combined with
 `--schedule-capture`, `--guard`, `--workbench`, `--test-build-end` or `--planted`.
 `--with-test-suite` remains the separate full k3 request, not a prerequisite for the
 eight targets.
+
+#### Timeout path capture and reader
+
+P2 runs optional `capture-timeout` last, after immutable core publication.
+Order: C at sizes 24 and 40, full-budget F at size 24, then law sizes 4–20.
+Core success never depends on optional capture or reader results.
+The existing H1 build supplies the upload prefix and immutable Job readback:
+
+```sh
+BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-timeout TIMEOUT_CAPTURE_DIR=/scratch/out/schedule-probe-timeout
+```
+
+Read downloaded evidence with the matching D/tooling checkout:
+
+```sh
+python3 bench/timeout_path.py read "$TIMEOUT_CAPTURE_DIR" --out "$NEW_REPORT_DIR"
+```
+
+The output directory must not exist. The reader creates `timeout-path.json`
+and `timeout-path.md`. Accepted paths require a hash-bound capture context,
+authoritative Job readback and exact per-row receipts. Missing or unknown
+provenance, unrun rows and incomplete receipts never establish eligibility.
+Contradictory records are refused.
+
+Size 40 at F remains unobserved. Its architect-accepted empirical extrapolation
+assumes measured growth continues. Finite samples prove neither that assumption
+nor a size-40 lower bound. `fcase_create_ready` is conditional procedure eligibility,
+not permission to create a Job. The parent decides.
+
+The machine-equivalence basis is the F `66799c56d6f73adcaef876c1328b96e2180c5837` versus C `140fd799a6ed1ed194a6ce773451bdb1ef4d2e07` diff of
+`PCUICCallByNeedEta.v` and `PCUICCallByNeedEtaSoundHookProof.v:124`,
+`cbn_run_budget_full_eq`, which rewrites to the same start state.
+[PROBE.md](PROBE.md#timeout-path-captures-and-conditional-fcase-eligibility)
+owns the full row, provenance, resource, decision and publication contract.
+These instructions and synthetic tests establish no native capture or calibration.
 
 Rendering does not submit a Job. The parent uses only the renderer's printed
 `ledger.py create` command after the plan's authorization and budget gates.

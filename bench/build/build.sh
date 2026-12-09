@@ -233,6 +233,8 @@ p1_checkpoint() (
 main() {
   phase start
   echo "pod=$HOSTNAME node=${NODE_NAME:-unknown} host=$HOST checker=$CHECKER commit=$COMMIT patch=$PATCH image_digest=$IMAGE_DIGEST jobs=$JOBS"
+  ulimit -c 0 || return 38
+  echo "effective core limit blocks=$(ulimit -c)"
   ulimit -s unlimited || echo "ulimit -s unlimited refused"
   echo "stack soft=$(ulimit -Ss) hard=$(ulimit -Hs)"
   echo "cgroup memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null) cpu.max=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null) nproc=$(nproc)"
@@ -539,6 +541,43 @@ main() {
 
 # The pod's work, which reports_run runs in the background beside the beat loop: BET-1402's done check, main and
 # uploads.
+# Optional evidence runs only after core publication; it cannot change core success.
+optional_timeout_capture() {
+  local capture="$OUT/schedule-probe-timeout" capture_rc check_rc f prefix
+  phase optional-timeout-capture
+  mkdir -p "$capture" || return 0
+  prefix="$DEST/timeout-captures/$HOSTNAME"
+  export BET2428_TIMEOUT_UPLOAD_PREFIX="$prefix"
+  export BET2428_TIMEOUT_CORE_REFERENCE="$DEST/complete.json"
+  export BET2428_TIMEOUT_READBACK_URI="gs://theorem-build-io/${BET2428_REPORTS}created/${BET2428_INTENT}.json"
+  timeout --foreground --kill-after=5 25 python3 /scratch/gcs.py get "$BET2428_TIMEOUT_READBACK_URI" "$capture/job-created.json" \
+    > "$capture/readback.log" 2>&1 || : > "$capture/job-created.json"
+  (
+    cd "$SRC/metarocq" || exit 38
+    BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-timeout TIMEOUT_CAPTURE_DIR=/scratch/out/schedule-probe-timeout
+  ) > "$capture/capture.log" 2>&1
+  capture_rc=$?
+  echo "$capture_rc" > "$capture/capture.exit"
+  (
+    cd "$SRC/metarocq" || exit 38
+    BET2428_TIMEOUT_CAPTURE="$capture" timeout --foreground --kill-after=5 115 uv run --with pytest --no-project pytest -p no:cacheprovider \
+      bench/test_timeout_path.py::test_timeout_capture
+  ) > "$capture/python-checks.log" 2>&1
+  check_rc=$?
+  echo "$check_rc" > "$capture/python-checks.exit"
+  for f in "$capture"/capture.{log,exit} "$capture"/python-checks.{log,exit} "$capture"/readback.log "$capture"/report/*; do
+    if [ -f "$f" ]; then sha256sum "$f"; fi
+  done > "$capture/post-sha256.txt"
+  for f in "$capture"/capture.{log,exit} "$capture"/python-checks.{log,exit} "$capture"/readback.log \
+    "$capture"/report/* "$capture"/post-sha256.txt; do
+    if [ -f "$f" ]; then
+      timeout --foreground --kill-after=5 25 python3 /scratch/gcs.py put "$f" "$prefix/${f#"$capture"/}" || echo "optional upload failed: $f"
+    fi
+  done
+  echo "optional Timeout target exit $capture_rc; reader test exit $check_rc; core already complete"
+  return 0
+}
+
 work() {
   # A final reference resolves one complete attempt; historical build.json still marks a direct-layout build.
   finished=$(python3 /scratch/publication.py resolve "$DEST" build.json "$COMMIT"); rc=$?
@@ -615,11 +654,16 @@ work() {
     if [ "${SCHEDULE_CAPTURE-}" = 1 ] || [ "${P2_CAPTURE-}" = 1 ]; then
       while IFS= read -r f; do artifacts+=("$f=$OUT/$f"); done < <(p1_artifacts)
     fi
+    if [ "${P2_CAPTURE-}" = 1 ]; then
+      for f in "${artifacts[@]}" "build.json=$OUT/build.json"; do sha256sum "${f#*=}" || return 38; done > "$OUT/core-sha256.txt"
+      artifacts+=("core-sha256.txt=$OUT/core-sha256.txt")
+    fi
     artifacts+=("build.json=$OUT/build.json")
     python3 /scratch/publication.py publish "$DEST" build.json "$COMMIT" "${artifacts[@]}" || {
       retain_failure "$DEST/failed/$HOSTNAME"
       exit 4
     }
+    if [ "${P2_CAPTURE-}" = 1 ]; then optional_timeout_capture; fi
     phase done
     exit 0
   fi

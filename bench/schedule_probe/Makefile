@@ -64,6 +64,10 @@ override GC_CAPTURE_DIR := $(abspath $(GC_CAPTURE_DIR))
 GC_RUNS = gc-short:31.6 gc-bounded-oracle:36 gc-full:33 gc-full-oracle:36
 GC_LIMIT = 120
 
+# Timeout path captures use only the installed plugin, never schedule_probe.exe.
+TIMEOUT_CAPTURE_DIR ?= /scratch/out/schedule-probe-timeout
+override TIMEOUT_CAPTURE_DIR := $(abspath $(TIMEOUT_CAPTURE_DIR))
+
 # Each recipe keeps its command text and expected-exit policy at the call site.
 # rc is the executed command's status; failed stays sticky across all rows.
 define CAPTURE_SHELL_HELPERS
@@ -82,7 +86,7 @@ capture_parity() { \
 }
 endef
 
-.PHONY: capture capture-gc fixture-export
+.PHONY: capture capture-gc capture-timeout fixture-export
 
 # Debug information belongs only to the capture harness's controlled exception origin.
 schedule_probe.exe: schedule_probe.ml Makefile ../../safechecker-plugin/src/metarocq_safechecker_plugin.cmxa fixture-export/export.ok $(FIXTURE_UNITS)
@@ -180,3 +184,9 @@ capture-gc: schedule_probe.exe
 	  "$(GC_CAPTURE_DIR)/commands.txt" "$(GC_CAPTURE_DIR)/source-sha256.txt" \
 	  > "$(GC_CAPTURE_DIR)/raw-sha256.txt"; hashes=$$?; \
 	test $$failed = 0 && test $$hashes = 0
+
+# H1 only, after immutable core publication. Missing clocks leave explicit unrun rows.
+# The runner uploads each row before considering the next; core completion is independent.
+capture-timeout:
+	@test "$$BET2428_PROBE" = 1 && test "$$BET2428_PROBE_ALL" = 1
+	@PYTHONPATH="$(abspath ..)" python3 -c 'import os; from pathlib import Path; from timeout_path import capture_timeout; raise SystemExit(capture_timeout(Path("$(abspath ../..)"), Path("$(TIMEOUT_CAPTURE_DIR)"), os.environ))'

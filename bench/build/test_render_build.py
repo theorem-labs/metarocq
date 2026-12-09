@@ -1360,6 +1360,7 @@ def test_p2_capture_stages_pinned_inputs_and_uses_its_own_destination(tmp_path, 
     assert store == expected
     for name, value in {
         "P2_CAPTURE": "1", "CLEAN_REF_ARCHIVE": P2_C_ARCHIVE, "CLEAN_REF_SHA256": P2_C_SHA256,
+        "BET2428_TIMEOUT_DEADLINE_SECONDS": str(rb.DEADLINES[rb.BUILD]),
         "CHANGED_FILES": host_ops.gs(changed_object), "CHANGED_FILES_SHA256": changed_sha,
         "GT_CHECKPOINT": host_ops.gs(checkpoint_object),
         "GT_CHECKPOINT_SHA256": hashlib.sha256(checkpoint_bytes).hexdigest(),
@@ -1570,6 +1571,7 @@ def test_p2_runs_exact_comparison_named_targets_both_captures_and_format6_checks
         "PROBE=1 ALL=1 make -C bench/schedule_probe capture CAPTURE_DIR=/scratch/out/schedule-probe",
         "PROBE=1 ALL=1 make -C bench/schedule_probe capture-gc GC_CAPTURE_DIR=/scratch/out/schedule-probe-gc",
     ]
+    assert not (tmp_path / "schedule-probe-timeout").exists()
     assert calls[7] == (
         "python-checks uv run --with pytest --no-project pytest -p no:cacheprovider "
         "bench/test_probe_read.py::test_portfolio_fuel_entry_rows "
@@ -1596,6 +1598,8 @@ def test_p2_publishes_full_capture_artifacts_or_retains_failure(tmp_path, main_r
     program = (
         "set -uo pipefail\nphase() { :; }\n"
         'python3() { echo "$*" >> "$OUT/calls"; [ "$2" = resolve ] && return 1; return 0; }\n'
+        'sha256sum() { printf "%064d  %s\\n" 0 "$1"; }\n'
+        'optional_timeout_capture() { echo "optional capture" >> "$OUT/calls"; }\n'
         "main() { " + ('touch "$OUT/ok"; ' if main_rc == 0 else "") + f"return {main_rc}; }}\n"
         f"{work}\n"
         f"OUT={shlex.quote(str(out))} SRC={shlex.quote(str(src))} DEST=gs://b/p2 PATCH=none HOSTNAME=pod "
@@ -1613,6 +1617,9 @@ def test_p2_publishes_full_capture_artifacts_or_retains_failure(tmp_path, main_r
         assert all(published[name] == f"{out}/{name}" for name in artifacts)
         assert published["metarocq.tar.gz"] == "/scratch/metarocq.tar.gz"
         assert publications[0][-1] == f"build.json={out}/build.json"
+        assert published["core-sha256.txt"] == f"{out}/core-sha256.txt"
+        assert not any(name.startswith("schedule-probe-timeout/") for name in published)
+        assert calls[-1] == ["optional", "capture"]
     else:
         assert publications == []
         retained = {call[3] for call in calls if call[1] == "put"}
@@ -1692,3 +1699,5 @@ def test_p2_checkpoint_preflight_retains_receipts_before_compilation(tmp_path, f
     assert (out / "gt-checkpoint/inputs.txt").is_file()
     assert (out / "gt-checkpoint/restore.log").is_file()
     assert (out / "compiled").exists() == (expected == 0)
+
+

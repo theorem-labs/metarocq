@@ -179,6 +179,7 @@ Only H1 build/tester Jobs run native capture commands, never the shared issue po
 ```sh
 BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture CAPTURE_DIR=/scratch/out/schedule-probe
 BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-gc GC_CAPTURE_DIR=/scratch/out/schedule-probe-gc
+BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-timeout TIMEOUT_CAPTURE_DIR=/scratch/out/schedule-probe-timeout
 ```
 
 The P2 capture Makefile runs `P2-R1`, `P2-R2`, `P2-R3`, `P2-R4a`,
@@ -230,6 +231,153 @@ D's build. It requires `--clean-ref-archive`, `--clean-ref-sha256` and `--change
 see [README.md](README.md) for the invocation and `p2_measure.py`'s retained report.
 This documentation defines the contract; it does not assert a successful build,
 capture, proof or independent replay.
+
+### Timeout path captures and conditional FCASE eligibility
+
+`capture-timeout` is optional, H1-only evidence, with no `schedule_probe.exe`
+prerequisite and no change to C. It runs **last**, after the core build/archive,
+portfolio/GC captures and core Python checks are uploaded, with
+`core-sha256.txt` and the ordinary immutable `complete.json` already kept.
+Optional failure never invalidates core completion.
+
+The build reads the immutable ledger Job readback from
+`gs://theorem-build-io/${BET2428_REPORTS}created/${BET2428_INTENT}.json`.
+`ledger.read_created` checks the issue and intent. The runner also checks the Job name
+and the renderer-provided P2 deadline of 14400 seconds. Keep `job-created.json`
+and `capture-context.json`. Creation time plus duration is a **conservative
+lower bound** on the deadline, not actual Job-start time: Job start cannot
+precede creation. Creation is rounded down and current readings up to whole
+seconds. Before every row, subtract elapsed time and a recorded **900-second
+upload margin**. Start only if the whole-process limit fits. Unknown, malformed
+or mismatched clocks leave rows unrun. Capture start never resets the clock.
+
+Rows run in this order, through the installed plugin, from the absolute
+`TIMEOUT_CAPTURE_DIR` (default `/scratch/out/schedule-probe-timeout`):
+
+| Rows | Source / Rocq command limit | Whole-process limit | Effective controls |
+| --- | --- | --- | --- |
+| `timeout_c_24`, `timeout_c_40` | Exact C files, including `Timeout 30` | 90 s each | Probe and ALL on. Capture/short override unset |
+| `timeout_fbudget_24` | Only the final line changes to `Time MetaRocq SafeCheck schedule_timeout_pair.` with inner `timeout --foreground 1800` | 1860 s | Probe and ALL on. Capture on, short budget 4000000000 |
+| `timeout_law_4` through `timeout_law_20` | Only size and final command lines change, with `Timeout 600` | 660 s each | Same full-budget capture controls |
+
+Budgets include load time and a five-second hard-stop allowance. All wrappers
+use `timeout --foreground` with `--kill-after=5`. No sessions or process groups
+are created. Each compiler runs `rocq compile -native-compiler no <row>.v`.
+Module names use underscores, not hyphens. Nonzero executed C/law exits fail
+the optional target, but later rows are still considered and hashed. Every
+size-24/F exit is evidence, never a target failure by itself.
+
+Each row sets `ulimit -c 0`, records its effective value in
+`<row>.core-limit.txt`, and checks zero before executing the compiler.
+The row record keeps that observed value, or null when unobserved.
+The core build also sets this limit before its first compiler, failing
+explicitly if it cannot. Its compiler and capture children inherit the limit. This is
+prevention, not evidence of what caused any earlier storage loss.
+
+Before size-24/F launch, `/sys/fs/cgroup/memory.current` must be readable,
+numeric and at most 30064771072 bytes (28 GiB). Add the 34359738368-byte
+(32 GiB) address-space cap (`ulimit -v 33554432`): the sum must leave at least
+4294967296 bytes (4 GiB) below the 68719476736-byte (64 GiB) Job limit.
+`timeout_fbudget_24.memory.json` records the reading, cap, sum, limit, margin,
+read error and decision. Unknown values never prove fit. Resource refusal
+launches no compiler, records exit 125 and leaves the path unobserved.
+
+Both C copies are verified before any compiler starts:
+
+- Size 24 SHA-256: `ee02c94abd23a5d2ea0f6ee31d94a27066a7ce027aa46d5cd3bc48cd0383647d`.
+- Size 40 SHA-256: `cca91952a3ab991f6987b1555f6b04efb888796d8f7bb679435596a6a471a16e`.
+
+`prepare_sources` checks every generated file's exact one- or two-line change.
+Keep every row's `.v`, `.stdout`, `.stderr`, `.exit`, `.record.json` and any
+observed core limit. Records name unrun rows and reasons, command argv,
+controls and deadline windows. Upload each row immediately, its
+`<row>.sha256.txt` last, before considering another compiler. An upload failure
+prevents later compilers from starting. `commands.txt` keeps command/control
+history. `source-sha256.txt` records both C sources and the Makefile.
+`raw-sha256.txt` hashes these files, row receipts, memory receipt and retained
+readback/context, using capture-relative paths.
+
+Read a downloaded capture with the matching D/tooling checkout:
+
+```sh
+python3 bench/timeout_path.py read "$TIMEOUT_CAPTURE_DIR" --out "$NEW_REPORT_DIR"
+```
+
+The output directory must not exist. The reader writes `timeout-path.json`
+and `timeout-path.md`. It checks raw digests, pinned C hashes, the Makefile
+against the reader checkout, generated sources and recorded deadline windows.
+Accepted paths require both the hash-bound capture context and authoritative
+Job readback. Every row clock must match that derived clock. A completed row
+also needs its exact per-row receipt, including F's memory receipt and any
+observed core-limit file. Missing provenance or receipts cannot establish a path.
+Full row records must agree with retained exits, probe controls, row identity
+and deadline windows. The reader refuses contradictions. Genuine unrun rows remain
+`unobserved`, including when the Job clock is unknown.
+Stderr uses `probe_read.read_native_capture`, the record-free entry to the
+same strict `_fold` as `read_probe`. No benchmark record is fabricated.
+Only format 6 is allowed. Faults, sequence gaps, malformed events and steps
+above budget refuse the capture.
+
+Select only syntactic-`different` conversions of the unique declaration
+`schedule_timeout_pair` or a name ending in `.schedule_timeout_pair`.
+Outside conversions are ignored. Zero selected conversions cannot succeed.
+Report exits, declaration endings, execution/deadline receipts and each
+ordered attempt's stage, answer, why, steps, budget and seconds.
+
+- `c_path`: every selected call is syntactic `different`, short-machine
+  `CbnFail` / `CbnWSteps` at steps=budget=1000000, then bounded-oracle
+  `accepted`, without a later stage. The header must use production settings.
+  The declaration must be accepted with exit 0. Other completed paths are `other_path`, with the first difference.
+  `CbnWSteps` is the actual reason emitted by the machine rewrite in
+  `safechecker-plugin/probe_patch.py`. Format-6 decoding checks steps=budget.
+- `machine_success`: every selected law-row call succeeds at budget
+  4000000000 in capture mode, with declaration acceptance and exit 0.
+  Report all selected counts and their maximum steps(n). Adjacent measured
+  ratios are exact `Fraction` strings. `doubling_holds` and
+  `exceeds_2_pow_n` require all 17 sizes and their respective integer
+  inequalities. Never fill missing or failed measurements.
+- `f_success_observed`: exit 0, declaration accepted, and every selected
+  size-24/F short-machine call is `CbnYes` at budget 4000000000 with
+  1000000 < steps <= 4000000000. Otherwise it is `unobserved`, retaining
+  timeout, explicit memory error, other exit, missing stream, resource or
+  deadline refusal and budget exhaustion. An unexplained exit is not
+  labelled a memory failure.
+
+Machine equivalence comes from
+`git diff 66799c56d6f73adcaef876c1328b96e2180c5837 140fd799a6ed1ed194a6ce773451bdb1ef4d2e07 -- safechecker/theories/PCUICCallByNeedEta.v`:
+`cbn_init`, `cbn_run`, `cbn_conv` and `cbn_steps` are preserved. C adds
+`cbn_set_steps`, `cbn_run_budget` and `cbn_conv_budget`.
+`safechecker/theories/PCUICCallByNeedEtaSoundHookProof.v:124`,
+`cbn_run_budget_full_eq`, rewrites to the same start state at `cbn_steps`.
+The hooks therefore count F's same machine step for step, not merely equal
+answers. Their times are not F timings.
+
+Size 40 at F is **not run or observed**. `inferred` requires all 17 law
+rows to satisfy both growth checks and `2**20 * steps(20) > 4000000000`.
+Otherwise it is `not_inferred`. This architect-accepted **empirical
+extrapolation** assumes growth continues through size 40. Finite samples
+prove neither that continuation nor a size-40 lower bound. JSON keeps the
+assumption, approval, measured basis and `size40_observed:false`.
+`fcase_create_ready` requires both C paths, direct size-24/F success and
+that conditional inference. It means the accepted capture procedure met,
+not measured/proved size 40 or Job authorization. The parent decides create.
+An unrun/missing row or size-24 timeout/cap/refusal leaves eligibility false
+and goes to the architect.
+
+After the optional target, the build explicitly runs
+`test_timeout_path.py::test_timeout_capture` with `BET2428_TIMEOUT_CAPTURE`.
+The node fails on an unset variable when explicitly selected and creates
+`report/timeout-path.{json,md}` without requiring a particular verdict.
+It is not a core-publication prerequisite. Unit streams and substituted
+executors test contracts, never native evidence.
+
+Optional evidence uses the existing GCS client's create-only uploads at
+`$DEST/timeout-captures/$HOSTNAME/`, separate from the completed core attempt.
+The final raw receipt, later `capture.{log,exit}`, reader-check logs/exits,
+reports and `post-sha256.txt` are kept there too. The post receipt hashes
+those later wrapper/check/report files. They are not raw-receipt inputs.
+No core marker is rewritten and no optional result creates a Job.
+These instructions establish no successful native capture or calibration.
 
 ## Historical formats 2–5 and P1: format-5 writer on `bet-2428/m2-shadow`
 

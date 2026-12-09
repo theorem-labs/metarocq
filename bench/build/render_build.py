@@ -406,6 +406,7 @@ def build_manifest(
         ] if schedule_capture or p2_capture else []),
         *([
             _value("P2_CAPTURE", "1"),
+            _value("BET2428_TIMEOUT_DEADLINE_SECONDS", str(DEADLINES[BUILD])),
             _value("CLEAN_REF_ARCHIVE", clean_ref_archive),
             _value("CLEAN_REF_SHA256", clean_ref_sha256),
             _value("CHANGED_FILES", host_ops.gs(host_ops.helper_object(changed_files_sha256, "changed-files.txt"))),
