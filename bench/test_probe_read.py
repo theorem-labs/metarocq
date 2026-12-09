@@ -2248,6 +2248,7 @@ def test_native_time_terms_are_derived_from_timeout_path(monkeypatch):
     assert (nc.UPLOAD_SECONDS, nc.KILL_AFTER, nc.ROW_LIMIT) == (30, 5, 600)
     assert nc.TIMEOUT_NEED == 30 + 60 + 3 * 30 + 90 + 7 * 30 + 90 + 900 + 1 == 1471
     assert nc.NATIVE_TAIL == 5 + (6 + 1 + 2 + 4) * 30 + 30 == 425
+    assert nc.NATIVE_LATEST_START == 14400 - nc.TIMEOUT_NEED - 15 * nc.UPLOAD_SECONDS - nc.NATIVE_LOCAL_SECONDS
     tp = nc.tp
     monkeypatch.setattr(tp, "ROW_LIMITS", {**tp.ROW_LIMITS, tp.C_ROWS[0]: 100, tp.C_ROWS[1]: 130, tp.F_ROW: 1,
                                            tp.LAW_ROWS[0]: 1})
@@ -2261,6 +2262,7 @@ def test_native_time_terms_are_derived_from_timeout_path(monkeypatch):
     copy = _native_copy(nc)
     assert copy.TIMEOUT_NEED == 1471 + 10 + 40 + 100 + 30 + 30
     assert copy.NATIVE_TAIL == nc.NATIVE_TAIL
+    assert copy.NATIVE_LATEST_START == nc.NATIVE_LATEST_START - (copy.TIMEOUT_NEED - nc.TIMEOUT_NEED)
     assert copy.command_window(NATIVE_CLOCK, now=1000, limit=600, tail=copy.NATIVE_TAIL,
                                need=copy.TIMEOUT_NEED)["allowed"] is True
     assert copy.command_window(NATIVE_CLOCK, now=1000, limit=600, tail=nc.NATIVE_TAIL,
@@ -2539,6 +2541,26 @@ def test_native_missing_core_reference_leaves_every_command_unrun(tmp_path, monk
     assert {r["classification"] for r in report["commands"]} == {"unrun"}
 
 
+@pytest.mark.parametrize("fault", [None, "another commit", "core hashes absent"])
+def test_native_reader_reports_verified_core_identity(tmp_path, monkeypatch, bucket, store, fault):
+    """Only a verified core receipt supplies the report's build identity; a reference or hash download failure
+    leaves both identity fields null and preserves the receipt's error."""
+    nc, capture, env, _, receipt = native_runner(tmp_path, monkeypatch, bucket, store)
+    error = None
+    if fault is not None:
+        change, reason = NATIVE_CORE_FAULTS[fault]
+        change(store, env)
+        error = "core reference not established: " + reason
+    monkeypatch.setattr(nc, "execute", lambda root, folder, stem, env, command:
+                        write_native_witness(folder, stem, env, command))
+    assert nc.capture_guarded(tmp_path, capture, env) == int(fault is not None)
+    report = nc.read_capture(capture)
+    assert {key: report[key] for key in ("core_commit", "core_attempt", "core_error")} == {
+        "core_commit": receipt["commit"] if error is None else None,
+        "core_attempt": receipt["attempt"] if error is None else None,
+        "core_error": error}
+
+
 @pytest.mark.parametrize("change,reason", [
     ("receipt archive hash", "core reference receipt differs from retained core reference"),
     ("retained core hashes", "core reference receipt differs from retained core reference"),
@@ -2772,9 +2794,8 @@ def test_native_phase_leaves_the_timeout_rows_their_need(tmp_path, monkeypatch, 
     elif case in ("early", "memory refused", "uploads failing"):
         start = 0
     elif case == "last second":
-        # No command starts: the head, the bundle, the final files and build.sh's uploads, then exactly TIMEOUT_NEED.
-        start = NATIVE_END - nc.TIMEOUT_NEED - (NATIVE_HEAD_TRANSFERS + 1 + len(nc.FINAL_FILES)
-                                                + nc.BUILD_UPLOADS) * transfer
+        # No command starts: fixed transfers and local work, then exactly TIMEOUT_NEED.
+        start = nc.NATIVE_LATEST_START
     else:
         # The last start check that admits a command, or the next second.
         start = NATIVE_END - nc.ROW_LIMIT - nc.NATIVE_TAIL - nc.TIMEOUT_NEED - head + (case == "refused at the edge")
@@ -2784,7 +2805,7 @@ def test_native_phase_leaves_the_timeout_rows_their_need(tmp_path, monkeypatch, 
     runner_end = now[0]
     assert runner_end + nc.tp.UPLOAD_MARGIN + sum(nc.tp.ROW_LIMITS[r] for r in nc.tp.C_ROWS) <= NATIVE_END, \
         f"the guarded runner from phase start {start} ended at second {runner_end} of {NATIVE_END}"
-    now[0] += nc.BUILD_UPLOADS * transfer  # p2_native_rows's uploads once the runner has ended
+    now[0] += nc.BUILD_UPLOADS * transfer + nc.NATIVE_LOCAL_SECONDS  # final uploads and the local-work allowance
     end = now[0]
     assert NATIVE_END - end >= nc.TIMEOUT_NEED
     records = json.loads((capture / "native-report.json").read_text())["commands"]
@@ -2818,6 +2839,35 @@ def test_native_phase_leaves_the_timeout_rows_their_need(tmp_path, monkeypatch, 
         for name in uploaded:
             (download / name).write_bytes((capture / name).read_bytes())
         assert nc.read_capture(download) == local
+
+
+@pytest.mark.parametrize("late", [0, 1])
+def test_native_latest_phase_start_preserves_both_c_timeout_windows(tmp_path, monkeypatch, bucket, store, late):
+    """Even without a started command the native phase spends fifteen full transfers and its local allowance.
+    Its derived latest start leaves TIMEOUT_NEED; with the reserved rounding second consumed, the last C row's
+    window has exactly its process limit left. Starting one second later refuses that row."""
+    from schedule_probe import native_capture as nc
+    fixed_transfers = NATIVE_HEAD_TRANSFERS + 1 + len(nc.FINAL_FILES) + nc.BUILD_UPLOADS
+    assert nc.NATIVE_FIXED_TRANSFERS == fixed_transfers == 15
+    assert nc.NATIVE_LATEST_START == (
+        nc.tp.P2_DEADLINE_SECONDS - nc.TIMEOUT_NEED
+        - fixed_transfers * nc.UPLOAD_SECONDS - nc.NATIVE_LOCAL_SECONDS) == 12449
+    start = nc.NATIVE_LATEST_START + late
+    nc, capture, now, uploaded = native_phase(tmp_path, monkeypatch, bucket, store, start=start,
+                                              transfer=nc.UPLOAD_SECONDS, run=nc.ROW_LIMIT + nc.KILL_AFTER)
+    now[0] += nc.BUILD_UPLOADS * nc.UPLOAD_SECONDS + nc.NATIVE_LOCAL_SECONDS
+    assert now[0] - start == fixed_transfers * nc.UPLOAD_SECONDS + nc.NATIVE_LOCAL_SECONDS == 480
+    assert NATIVE_END - now[0] == nc.TIMEOUT_NEED - late
+    records = json.loads((capture / "native-report.json").read_text())["commands"]
+    assert len(records) == 60 and {r["state"] for r in records} == {"unrun"}
+    assert uploaded[-3:] == [nc.UNRUN_BUNDLE, *nc.FINAL_FILES]
+    # Read each Timeout check one nanosecond into its second to exercise row_window's ceiling.
+    monkeypatch.setattr(nc.time, "time_ns", lambda: now[0] * 10**9 + 1)
+    rows = timeout_rows(tmp_path, monkeypatch, nc, now, transfer=nc.UPLOAD_SECONDS)
+    first, last = (rows[row] for row in nc.tp.C_ROWS)
+    assert (first["state"], first["window"]["allowed"]) == ("completed", True)
+    assert last["window"]["remaining_seconds"] == nc.tp.ROW_LIMITS[last["row"]] - late
+    assert (last["state"], last["window"]["allowed"]) == (("completed", True) if not late else ("unrun", False))
 
 
 def _bundle(path, members):

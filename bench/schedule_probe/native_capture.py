@@ -79,6 +79,13 @@ TIMEOUT_NEED = (UPLOAD_SECONDS + TIMEOUT_START_SECONDS
 # most its own uploads, less than a started command, so the same tail bounds what follows it.
 NATIVE_TAIL = (KILL_AFTER + (len(COMMAND_FILES) + 2 + 1 + len(FINAL_FILES) + BUILD_UPLOADS) * UPLOAD_SECONDS
                + NATIVE_LOCAL_SECONDS)
+# Even with no command started: build.sh's readback, the checkpoint's two downloads and three uploads, both context
+# uploads, the unrun bundle, FINAL_FILES and build.sh's final uploads still run (15 transfers, at most 450 s).
+# The latest phase start is relative to the floored Job creation timestamp and also allows the local work:
+# 14400 - TIMEOUT_NEED (1471) - 15 * UPLOAD_SECONDS (30) - NATIVE_LOCAL_SECONDS (30) = 12449 s.
+NATIVE_FIXED_TRANSFERS = 1 + 2 + 3 + 2 + 1 + len(FINAL_FILES) + BUILD_UPLOADS
+NATIVE_LATEST_START = (tp.P2_DEADLINE_SECONDS - TIMEOUT_NEED
+                       - NATIVE_FIXED_TRANSFERS * UPLOAD_SECONDS - NATIVE_LOCAL_SECONDS)
 
 
 def command_window(clock, *, now, limit, tail, need):
@@ -487,7 +494,8 @@ def _read_folder(capture):
                             "boundary K differs from native Conv search")
     reports = [r for _, r in reports]
     tp._require(reports, "missing native command records")
-    return {"commands": reports, "report_triggers": [t for r in reports for t in r["report_triggers"]]}
+    return {"core_commit": core.get("commit"), "core_attempt": core.get("attempt"), "core_error": core["error"],
+            "commands": reports, "report_triggers": [t for r in reports for t in r["report_triggers"]]}
 
 
 def main():

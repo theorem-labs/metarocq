@@ -229,6 +229,9 @@ command that starts, build.sh's uploads included, and `TIMEOUT_NEED` is what
 `native_capture.py` derives both from `timeout_path` and its 30 s transfer bound
 ([PROBE.md](PROBE.md#guarded-native-oracle-rows-plan-v66) gives the sums). An unknown
 reading, bound or term means **unrun**, with a retained reason.
+The whole native phase must start by second **12,449** after the floored creation
+timestamp (`NATIVE_LATEST_START`, allowing 15 fixed transfers and 30 s local work),
+or even a phase with no command started may leave too little time for both C Timeout rows.
 
 These rows run only after D's core publication. build.sh's `p2_native_rows` runs
 `capture-guarded` once `capture`, `capture-gc`, the core Python checks, the rest of the

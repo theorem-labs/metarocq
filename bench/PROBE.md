@@ -337,6 +337,11 @@ its readback download, 60 s for make start and source checks, the three uploads 
 the first row, `timeout_c_24`'s 90 s and its seven receipt uploads, `timeout_c_40`'s
 90 s, the 900 s upload margin and one rounding second. A missing bound or term, or a
 start that does not fit, means unrun.
+The whole native phase must start by second **12,449** after the floored creation
+timestamp (`NATIVE_LATEST_START`, allowing 15 fixed transfers and 30 s local work),
+or it may leave less than `TIMEOUT_NEED` for both C Timeout rows even if no native
+command starts.
+
 The executable command is:
 
 ```text
@@ -377,6 +382,9 @@ command's recorded window must pass the rule), effective limits, command invento
 native K and off parity before recomputing those classifications. Each member of
 `native-unrun.tar` reads as the file of its name, under the same raw digest and command
 inventory; a bundle that is not hash-bound or holds any other member is refused.
+The reader's report includes `core_commit` and `core_attempt` from that verified
+receipt, with `core_error: null`; if the core reference was not established, both
+identity fields are null and `core_error` holds the receipt's error.
 Exit 124/137 is a time cut; allocation failure at the address cap is a memory cut.
 Neither is a witness, even if earlier output
 looks successful. Any cut, unrun command, missing positive K or unexpected answer
