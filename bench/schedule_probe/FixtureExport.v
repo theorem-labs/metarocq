@@ -185,6 +185,12 @@ Definition native_budget_shared_u := eta_cbn_portfolio.budget_shared_u.
 Definition native_budget_shared_answers := eta_cbn_portfolio.budget_shared_answers.
 Definition native_budget_shared_K := eta_cbn_portfolio.budget_shared_K.
 
+(* typed_fixture's [hw : wf_extE Σ] is used only under [sq] (erased). Extracting it as an informative argument
+   fails in Rocq 9.2 ("The informative inductive type prod has a Prop instance"), for typed_fixture, every
+   fixture built with it and the wf_extE lemmas they pass (D workbench cfa8985f7cd3, requests 5 and 6).
+   Erasing the argument lets the whole Separate Extraction below succeed (request 7). *)
+Extraction Implicit eta_cbn_portfolio.typed_fixture [hw].
+
 (* Separate extraction emits dependencies too. Only eta_cbn_portfolio and this
    alias unit may be compiled; every shared implementation comes from the pack. *)
 Separate Extraction
