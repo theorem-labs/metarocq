@@ -3,13 +3,41 @@
 # installed plugin. The package names and template dependency are the plugin project's.
 export OCAMLPATH := $(abspath ../../template-rocq):$(abspath ../../safechecker-plugin/src):$(OCAMLPATH)
 OCAMLFIND ?= ocamlfind
+
+# Only these two fixture-side units may be compiled outside the production packs.
+FIXTURE_NATIVE_DIR := fixture-export/native
+FIXTURE_STEMS := eta_cbn_portfolio fixtureExport
+FIXTURE_UNITS := $(addprefix $(FIXTURE_NATIVE_DIR)/,$(addsuffix .cmx,$(FIXTURE_STEMS)))
+FIXTURE_OUTPUTS := fixture-export/export.ok fixture-export/source-sha256.txt \
+  fixture-export/raw-sha256.txt fixture-export/native-sha256.txt \
+  $(foreach unit,$(FIXTURE_STEMS),$(addprefix $(FIXTURE_NATIVE_DIR)/$(unit).,ml mli cmi cmx o))
+FIXTURE_THEORY_SOURCES := ../../safechecker-plugin/theories/Extraction.v \
+  ../../safechecker/theories/PCUICWfEnvImplEta.v \
+  ../../pcuic/theories/PCUICCumulativitySpecEtaClosureInstances.v \
+  ../../pcuic/theories/PCUICInversionEtaInstances.v \
+  ../../pcuic/theories/PCUICFirstorderEtaInstances.v \
+  ../../pcuic/theories/PCUICEtaPrimOpInstance.v
+FIXTURE_THEORY_OBJECTS := $(FIXTURE_THEORY_SOURCES:.v=.vo)
+# Native code must rebuild after either pack or a generated interface changes,
+# including an implementation-only mutation with an unchanged .mli.
+FIXTURE_PLUGIN_INPUTS := ../../template-rocq/META.rocq-metarocq-template-ocaml \
+  ../../safechecker-plugin/src/META.rocq-metarocq-safechecker \
+  $(addprefix ../../template-rocq/gen-src/metarocq_template_plugin.,cmi cmx cmxa a) \
+  $(addprefix ../../safechecker-plugin/src/metarocq_safechecker_plugin.,cmi cmx cmxa a) \
+  $(wildcard ../../template-rocq/gen-src/*.mli ../../safechecker-plugin/src/*.mli)
+FIXTURE_INPUTS := FixtureExport.v export_fixtures.sh Makefile \
+  ../../test-suite/eta_cbn_portfolio.v ../../test-suite/eta_cbn_portfolio.vo \
+  $(FIXTURE_THEORY_SOURCES) $(FIXTURE_THEORY_OBJECTS) $(FIXTURE_PLUGIN_INPUTS)
 CAPTURE_DIR ?= /scratch/out/schedule-probe
 override CAPTURE_DIR := $(abspath $(CAPTURE_DIR))
 ROWS = P2-R1 P2-R2 P2-R3 P2-R4a P2-R4b-direct P2-R4b-nested P2-R5 P2-R6 P2-R7-direct P2-R7-nested P2-R9
 # These rows call the real oracle_conv_bounded directly, not the convert schedule.
 BOUNDED_ENTRY_ROWS = P2-R8 B01 B02 B03 B04 B05 B06 B07 B08 B09 B10 B11 B12 B13 B14
 # The sources whose sha256 each capture records in source-sha256.txt.
-CAPTURE_SOURCES = schedule_probe.ml Makefile ../../safechecker-plugin/probe_patch.py \
+CAPTURE_SOURCES = schedule_probe.ml FixtureExport.v export_fixtures.sh Makefile \
+  ../../test-suite/eta_cbn_portfolio.v \
+  $(foreach unit,$(FIXTURE_STEMS),$(addprefix $(FIXTURE_NATIVE_DIR)/$(unit).,ml mli)) \
+  ../../safechecker-plugin/probe_patch.py \
   ../../safechecker/theories/PCUICTypeCheckerEta.v \
   ../../safechecker/theories/SafeTemplateCheckerEtaConv.v \
   ../../safechecker-plugin/src/pCUICTypeCheckerEta.ml ../../safechecker-plugin/src/pCUICTypeCheckerEta.mli \
@@ -54,11 +82,21 @@ capture_parity() { \
 }
 endef
 
-.PHONY: capture capture-gc
+.PHONY: capture capture-gc fixture-export
 
 # Debug information belongs only to the capture harness's controlled exception origin.
-schedule_probe.exe: schedule_probe.ml Makefile ../../safechecker-plugin/src/metarocq_safechecker_plugin.cmxa
-	$(OCAMLFIND) ocamlopt -g -thread -rectypes -linkpkg -package rocq-metarocq-safechecker.plugin,unix -o $@ $<
+schedule_probe.exe: schedule_probe.ml Makefile ../../safechecker-plugin/src/metarocq_safechecker_plugin.cmxa fixture-export/export.ok $(FIXTURE_UNITS)
+	$(OCAMLFIND) ocamlopt -g -thread -rectypes -linkpkg -package rocq-metarocq-template-ocaml.plugin,rocq-metarocq-safechecker.plugin,unix -I "$(FIXTURE_NATIVE_DIR)" -o $@ $(FIXTURE_UNITS) $<
+
+fixture-export: $(FIXTURE_OUTPUTS)
+
+# Grouped outputs prevent parallel extraction/compilation of the same fixture.
+# The receipt is written only after all four native compile commands succeed.
+$(FIXTURE_OUTPUTS) &: $(FIXTURE_INPUTS)
+	OCAMLFIND="$(OCAMLFIND)" bash export_fixtures.sh $^
+
+../../test-suite/eta_cbn_portfolio.vo: ../../test-suite/eta_cbn_portfolio.v $(FIXTURE_THEORY_OBJECTS)
+	$(MAKE) -C ../../test-suite -f Makefile.rocq eta_cbn_portfolio.vo
 
 capture: schedule_probe.exe
 	@test "$$BET2428_PROBE" = 1 && test "$$BET2428_PROBE_ALL" = 1

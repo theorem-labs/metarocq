@@ -1,0 +1,183 @@
+(* BET-2428 P2 native fixtures. Compile only in the authorized H1 build/workbench.
+   Import the plugin's extraction representations before adding fixture-only roots. *)
+From MetaRocq.SafeCheckerPlugin Require Import Extraction.
+From MetaRocq.TestSuite Require Import eta_cbn_portfolio.
+
+Set Extraction Output Directory "fixture-export/raw".
+
+#[local] Existing Instance config.default_checker_flags.
+#[local] Existing Instance PCUICWfEnvImplEta.real_guard_impl.
+#[local] Existing Instance eta_cbn_portfolio.schedule_normal.
+
+(* These constructors are not exported by the production pack. Inline their
+   construction, retaining the pack's environment type, graph/index builders and
+   canonical structure. Never inline the checker, conversion or reduction code. *)
+Extraction Inline
+  PCUICWfEnvImplEta.build_reference_impl_ext
+  PCUICWfEnvImplEta.canonical_abstract_env_impl.
+
+(* The test-instance modules are not production pack members. This is only their
+   computational fixture-construction closure; their typing witnesses erase. *)
+Extraction Inline
+  PCUICCumulativitySpecEtaClosureInstances.si_na
+  PCUICCumulativitySpecEtaClosureInstances.si_P
+  PCUICCumulativitySpecEtaClosureInstances.si_params
+  PCUICCumulativitySpecEtaClosureInstances.si_arity
+  PCUICCumulativitySpecEtaClosureInstances.si_Σ0
+  PCUICInversionEtaInstances.iv_PP
+  PCUICInversionEtaInstances.iv_False
+  PCUICInversionEtaInstances.iv_id
+  PCUICInversionEtaInstances.iv_kn
+  PCUICInversionEtaInstances.iv_ind
+  PCUICInversionEtaInstances.iv_fna
+  PCUICInversionEtaInstances.iv_cdecl
+  PCUICInversionEtaInstances.iv_pdecl
+  PCUICInversionEtaInstances.iv_idecl
+  PCUICInversionEtaInstances.iv_mdecl
+  PCUICInversionEtaInstances.iv_env
+  PCUICInversionEtaInstances.iv_R
+  PCUICInversionEtaInstances.iv_proj
+  PCUICFirstorderEtaInstances.fo_kn
+  PCUICFirstorderEtaInstances.fo_ind
+  PCUICFirstorderEtaInstances.fo_na
+  PCUICFirstorderEtaInstances.fo_T
+  PCUICFirstorderEtaInstances.fo_N
+  PCUICFirstorderEtaInstances.fo_cz
+  PCUICFirstorderEtaInstances.fo_cs
+  PCUICFirstorderEtaInstances.fo_idecl
+  PCUICFirstorderEtaInstances.fo_mdecl
+  PCUICFirstorderEtaInstances.fo_env
+  PCUICEtaPrimOpInstance.po_dp
+  PCUICEtaPrimOpInstance.po_int_kn
+  PCUICEtaPrimOpInstance.po_land_kn
+  PCUICEtaPrimOpInstance.po_int_body
+  PCUICEtaPrimOpInstance.po_land_ty
+  PCUICEtaPrimOpInstance.po_land_body
+  PCUICEtaPrimOpInstance.po_retro
+  PCUICEtaPrimOpInstance.po_univs
+  PCUICEtaPrimOpInstance.Σ_po0
+  PCUICEtaPrimOpInstance.Σ_po
+  List.seq.
+
+(* ASCII API: native callers read the generated fixtureExport.mli for arities.
+   normalizing_flags is Prop, so native_normal and all typing witnesses erase. *)
+Definition native_checker_flags := config.default_checker_flags.
+Definition native_normal := eta_cbn_portfolio.schedule_normal.
+Definition native_guard := PCUICWfEnvImplEta.real_guard_impl.
+Definition native_impl :=
+  @PCUICWfEnvImplEta.canonical_abstract_env_impl
+    config.default_checker_flags PCUICWfEnvImplEta.real_guard_impl.
+Definition native_schedule_X := eta_cbn_portfolio.schedule_X.
+Definition native_schedule_slow_X := eta_cbn_portfolio.schedule_slow_X.
+Definition native_shared_context := eta_cbn_portfolio.schedule_shared_Γ.
+Definition native_eta_context := eta_cbn_portfolio.schedule_eta_Γ.
+Definition native_false := PCUICInversionEtaInstances.iv_False.
+Definition native_pp := PCUICInversionEtaInstances.iv_PP.
+Definition native_rel0 := PCUICAst.tRel 0.
+Definition native_shared_beta := eta_cbn_portfolio.schedule_shared_beta.
+Definition native_prod_t := eta_cbn_portfolio.schedule_prod_t.
+Definition native_prod_u := eta_cbn_portfolio.schedule_prod_u.
+Definition native_eta := eta_cbn_portfolio.schedule_eta.
+Definition native_schedule_accepts := @eta_cbn_portfolio.schedule_accepts.
+
+Definition native_error_only_oracle := eta_cbn_portfolio.error_only_oracle.
+Definition native_bounded_error_real_full := eta_cbn_portfolio.bounded_error_real_full.
+Definition native_real_bounded_error_full := eta_cbn_portfolio.real_bounded_error_full.
+Definition native_real_oracle :=
+  @SafeTemplateCheckerEtaConv.eta_conv_oracle
+    config.default_checker_flags eta_cbn_portfolio.schedule_normal.
+Definition native_ordinary_error := eta_cbn_portfolio.schedule_ordinary_error.
+Definition native_full_error := eta_cbn_portfolio.schedule_full_error.
+Definition native_bounded_nested_fuel := eta_cbn_portfolio.schedule_bounded_nested_fuel.
+Definition native_full_nested_fuel := eta_cbn_portfolio.schedule_full_nested_fuel.
+(* The direct errors occur as expressions in R4b, R5 and R7, not named constants. *)
+Definition native_bounded_direct_error := PCUICErrorsEta.ConvNotEnoughFuel "bounded-direct-site".
+Definition native_bounded_error := PCUICErrorsEta.ConvNotEnoughFuel "bounded-site".
+Definition native_full_direct_error := PCUICErrorsEta.ConvNotEnoughFuel "full-direct-site".
+
+Definition native_ignore_X := eta_cbn_portfolio.ignore_X.
+Definition native_r8_arg_l := eta_cbn_portfolio.r8_arg_l.
+Definition native_r8_arg_r := eta_cbn_portfolio.r8_arg_r.
+Definition native_r8_t := eta_cbn_portfolio.r8_t.
+Definition native_r8_u := eta_cbn_portfolio.r8_u.
+Definition native_r8_cfu := eta_cbn_portfolio.r8_cfu.
+Definition native_r8_rfu := eta_cbn_portfolio.r8_rfu.
+(* Report the numeric bounds separately from the fuel thunk representations;
+   these are the literals in eta_cbn_portfolio.v's r8_cfu/r8_rfu definitions. *)
+Definition native_r8_cfu_N := 32%N.
+Definition native_r8_rfu_N := 5%N.
+Definition native_r8_arg_result pb :=
+  SafeTemplateCheckerEtaConv.eta_oracle_conv_bounded native_impl native_ignore_X
+    native_r8_cfu native_r8_rfu nil pb
+    native_r8_arg_l eta_cbn_portfolio.r8_harg_l
+    native_r8_arg_r eta_cbn_portfolio.r8_harg_r.
+Definition native_r8_result pb :=
+  SafeTemplateCheckerEtaConv.eta_oracle_conv_bounded native_impl native_ignore_X
+    native_r8_cfu native_r8_rfu nil pb
+    native_r8_t eta_cbn_portfolio.r8_ht native_r8_u eta_cbn_portfolio.r8_hu.
+
+Definition native_cfu_t := eta_cbn_portfolio.cfu_t.
+Definition native_rfu_t := eta_cbn_portfolio.rfu_t.
+Definition native_cfu_result := eta_cbn_portfolio.cfu_result.
+Definition native_rfu_result := eta_cbn_portfolio.rfu_result.
+Definition native_cfu_K := eta_cbn_portfolio.cfu_K.
+Definition native_rfu_K := eta_cbn_portfolio.rfu_K.
+(* The full-reference expressions use the very same individual typing witnesses
+   as cfu_full_default/rfu_full_default; they are not extracted proof statements. *)
+Definition native_cfu_full_result pb :=
+  SafeTemplateCheckerEtaConv.eta_oracle_conv native_impl native_schedule_X nil pb
+    native_cfu_t eta_cbn_portfolio.cfu_ht native_cfu_t eta_cbn_portfolio.cfu_ht.
+Definition native_rfu_full_result pb :=
+  SafeTemplateCheckerEtaConv.eta_oracle_conv native_impl native_schedule_X nil pb
+    native_rfu_t eta_cbn_portfolio.rfu_ht native_false eta_cbn_portfolio.schedule_hfalse.
+
+Definition native_all_reduction_sites := eta_cbn_portfolio.all_reduction_sites.
+Definition native_reduction_fixture_at := eta_cbn_portfolio.reduction_fixture_at.
+Definition native_reduction_site_name := eta_cbn_portfolio.reduction_site_name.
+Definition native_entry_result := eta_cbn_portfolio.entry_result.
+Definition native_entry_K := eta_cbn_portfolio.entry_K.
+Definition native_entry_X := eta_cbn_portfolio.entry_X.
+Definition native_entry_context := eta_cbn_portfolio.entry_Γ.
+Definition native_entry_t := eta_cbn_portfolio.entry_t.
+Definition native_entry_u := eta_cbn_portfolio.entry_u.
+Definition native_entry_full_result s pb :=
+  let f := eta_cbn_portfolio.reduction_fixture_at s in
+  SafeTemplateCheckerEtaConv.eta_oracle_conv native_impl (eta_cbn_portfolio.entry_X f)
+    (eta_cbn_portfolio.entry_Γ f) pb
+    (eta_cbn_portfolio.entry_t f) (eta_cbn_portfolio.entry_ht f)
+    (eta_cbn_portfolio.entry_u f) (eta_cbn_portfolio.entry_hu f).
+
+Definition native_cbn_why_name := eta_cbn_portfolio.cbn_why_name.
+Definition native_conversion_error_name := eta_cbn_portfolio.conversion_error_name.
+Definition native_beta_iota := eta_cbn_portfolio.schedule_beta_iota.
+Definition native_O := eta_cbn_portfolio.schedule_O.
+Definition native_budget_answers := eta_cbn_portfolio.budget_answers.
+Definition native_budget_K := eta_cbn_portfolio.budget_K.
+Definition native_budget_shared_context := eta_cbn_portfolio.budget_shared_Γ.
+Definition native_budget_shared_t := eta_cbn_portfolio.budget_shared_t.
+Definition native_budget_shared_u := eta_cbn_portfolio.budget_shared_u.
+Definition native_budget_shared_answers := eta_cbn_portfolio.budget_shared_answers.
+Definition native_budget_shared_K := eta_cbn_portfolio.budget_shared_K.
+
+(* Separate extraction emits dependencies too. Only eta_cbn_portfolio and this
+   alias unit may be compiled; every shared implementation comes from the pack. *)
+Separate Extraction
+  native_checker_flags native_guard native_impl
+  native_schedule_X native_schedule_slow_X native_shared_context native_eta_context
+  native_false native_pp native_rel0 native_shared_beta native_prod_t native_prod_u native_eta
+  native_schedule_accepts
+  native_error_only_oracle native_bounded_error_real_full native_real_bounded_error_full
+  native_real_oracle native_ordinary_error native_full_error
+  native_bounded_direct_error native_bounded_error native_full_direct_error
+  native_bounded_nested_fuel native_full_nested_fuel
+  native_ignore_X native_r8_arg_l native_r8_arg_r native_r8_t native_r8_u
+  native_r8_cfu native_r8_rfu native_r8_cfu_N native_r8_rfu_N
+  native_r8_arg_result native_r8_result
+  native_cfu_t native_rfu_t native_cfu_result native_rfu_result native_cfu_K native_rfu_K
+  native_cfu_full_result native_rfu_full_result
+  native_all_reduction_sites native_reduction_fixture_at native_reduction_site_name
+  native_entry_result native_entry_K native_entry_X native_entry_context native_entry_t native_entry_u
+  native_entry_full_result native_cbn_why_name native_conversion_error_name
+  native_beta_iota native_O native_budget_answers native_budget_K
+  native_budget_shared_context native_budget_shared_t native_budget_shared_u
+  native_budget_shared_answers native_budget_shared_K.
