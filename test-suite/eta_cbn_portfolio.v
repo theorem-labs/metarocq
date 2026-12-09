@@ -506,6 +506,9 @@ Section schedule_rows.
     PCUICTypeCheckerEta.bounded_oracle_conv_fuel_N = 1278%N /\
     PCUICTypeCheckerEta.bounded_oracle_red_fuel_N = 1760%N.
   Proof. repeat split; reflexivity. Qed.
+  (* R1-R3's whole-convert rows do not show which stage accepted. Attribution comes from
+     [R1_syntactic_test_true], [R2_syntactic_test_false], [short_shared_definition_succeeds],
+     [short_really_exhausts] and [real_bounded_oracle_accepts_prod]. *)
   Example R1_syntactic pb :
     schedule_accepts (PCUICTypeCheckerEta.convert _ schedule_X
       (CO := error_only_oracle (ConvNotEnoughFuel "R1-bounded-unreachable") (ConvNotEnoughFuel "R1-full-unreachable"))
@@ -537,7 +540,8 @@ Section schedule_rows.
       (CO := SafeTemplateCheckerEtaConv.eta_conv_oracle)
       pb [] schedule_prod_t schedule_prod_u schedule_hprod_t schedule_hprod_u) = true.
   Proof. destruct pb; vm_compute; reflexivity. Qed.
-  Example R3_bounded_oracle_without_full pb :
+  (* Stage attribution comes from [short_really_exhausts] and [real_bounded_oracle_accepts_prod]. *)
+  Example R3_prod_accepts_with_error_only_full_oracle pb :
     schedule_accepts (PCUICTypeCheckerEta.convert _ schedule_slow_X
       (CO := real_bounded_error_full (ConvNotEnoughFuel "R3-full-unreachable"))
       pb [] schedule_prod_t schedule_prod_u schedule_hprod_t schedule_hprod_u) = true.
@@ -613,12 +617,12 @@ Section schedule_rows.
     option_map conv_error_fuel (SafeTemplateCheckerEtaConv.eta_oracle_conv_bounded _ ignore_X
       r8_cfu r8_rfu [] pb r8_arg_l r8_harg_l r8_arg_r r8_harg_r) = Some (Some "isconv_red 1").
   Proof. destruct pb; vm_compute; reflexivity. Qed.
-  Example R9_ordinary_error_then_full_machine pb :
+  Example R4a_prod_ordinary_error_then_full_machine pb :
     schedule_accepts (PCUICTypeCheckerEta.convert _ schedule_slow_X
       (CO := bounded_error_real_full schedule_ordinary_error)
       pb [] schedule_prod_t schedule_prod_u schedule_hprod_t schedule_hprod_u) = true.
   Proof. exact (R4a_bounded_ordinary_full_machine pb). Qed.
-  Example R9_ordinary_error_then_full_oracle pb :
+  Example R5_eta_ordinary_error_then_full_oracle pb :
     schedule_accepts (PCUICTypeCheckerEta.convert _ schedule_X
       (CO := eta_witness_full schedule_ordinary_error)
       pb schedule_eta_Γ (tRel 0) schedule_eta schedule_heta_l schedule_heta_r) = true.
@@ -1449,7 +1453,11 @@ Section reduction_entry_rows.
     entry_result s pb (fuel_of_N (N.succ (entry_K s))) = None /\
     entry_result s pb default_fuel = None.
   (* These are fixture boundaries, not a monotonicity claim about arbitrary terms.
-     In particular every lower-bound answer names the actual physical site's error. *)
+     Each lower-bound answer names the site that reports the exhaustion. B03, B04, B11 and B12 all
+     answer ["reducible_head 1"]: [_isconv_fallback] reports a left [StepNoFuel] of [reducible_head]
+     under that one name, whichever of [unfold_one_fix], [unfold_one_prim], [unfold_one_case] or
+     [unfold_one_proj] ran out. For these four the physical site follows from the fixture's head
+     shape (B03 tFix, B04 tConst, B11 tCase, B12 tProj). *)
   Theorem reduction_entry_boundary s pb : rocq_computed_site s = true -> entry_boundary s pb.
   Proof. intros h; destruct s; try discriminate h; destruct pb; vm_compute; repeat split; reflexivity. Qed.
   Example B01_boundary pb : entry_boundary B01 pb.
@@ -1540,7 +1548,7 @@ Print Assumptions short_really_exhausts.
 Print Assumptions full_really_accepts.
 Print Assumptions real_bounded_oracle_accepts_prod.
 Print Assumptions R3_bounded_oracle_accepts.
-Print Assumptions R3_bounded_oracle_without_full.
+Print Assumptions R3_prod_accepts_with_error_only_full_oracle.
 Print Assumptions R4a_bounded_ordinary_full_machine.
 Print Assumptions R4b_bounded_direct_full_machine.
 Print Assumptions R4b_bounded_nested_full_machine.
@@ -1557,8 +1565,8 @@ Print Assumptions R6_full_error_preserved.
 Print Assumptions R7_full_direct_site.
 Print Assumptions R7_full_nested_site.
 Print Assumptions R8_arg_exhausts_fuel.
-Print Assumptions R9_ordinary_error_then_full_machine.
-Print Assumptions R9_ordinary_error_then_full_oracle.
+Print Assumptions R4a_prod_ordinary_error_then_full_machine.
+Print Assumptions R5_eta_ordinary_error_then_full_oracle.
 Print Assumptions R6_negative_machines_refuse.
 Print Assumptions R6_real_oracle_negative_is_ordinary.
 Print Assumptions cfu_0.
@@ -1596,6 +1604,7 @@ Print Assumptions PCUICSafeReduceEtaBridge.reduce_args_E_with_sound.
 Print Assumptions PCUICSafeConversionEta.isconv_fuel_sound.
 Print Assumptions PCUICSafeConversionEta.isconv_term_fuel_sound.
 Print Assumptions SafeTemplateCheckerEtaConv.eta_oracle_conv_bounded_sound.
+Print Assumptions PCUICCallByNeedSoundEta.cbn_conv_budget_soundE.
 Print Assumptions PCUICTypeCheckerEta.convert_eqb_sound.
 Print Assumptions PCUICTypeCheckerEta.convert.
 Print Assumptions SafeTemplateCheckerEtaConv.eta_conv_oracle.

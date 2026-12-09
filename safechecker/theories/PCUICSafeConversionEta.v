@@ -1033,8 +1033,8 @@ Section Conversion.
       a weak-head normal form under default flags: an axiom, or an unsaturated,
       inert, stuck or rigid operation; [StepNoFuel] when the machine ran out of fuel. *)
   Opaque reduce_args_E_with.
-  (* Reduction entry B04: [args := (decompose_stack π).1]. Called only from
-     the Const view of [_isconv_prog], under T1, which supplies [hna]. *)
+  (* Reduction entry B04: [args := (decompose_stack π).1]. Called from the Const view of
+     [_isconv_prog] under T1 and from [reducible_head]'s tConst arm; both supply [hna]. *)
   Equations unfold_one_prim (Γ : context) (c : kername) (u : Instance.t) (π : stack)
             (hna : no_Eta_arg π = true)
             (h : wtp Γ (tConst c u) π) : step_answer (term * stack) :=
