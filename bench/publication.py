@@ -54,6 +54,25 @@ def _marker_commit(raw, marker, commit):
         raise Refused(f"{marker}: completion record is not of commit {commit}")
 
 
+def check_reference(ref, key: str, marker: str, *, commit: str | None) -> dict:
+    """The one form of a final reference, which resolve applies and every reader of a retained copy shares: exactly
+    _KEYS, format 1, a 40-hex commit, ``marker`` (one of MARKERS), a safe attempt name and a sorted, duplicate-free
+    list of safe names holding REQUIRED[marker]. A supplied ``commit`` must be 40 lower-case hex and the reference's
+    own; None compares no commit. Every refusal names the reference ``key``."""
+    if commit is not None and not (isinstance(commit, str) and _COMMIT.fullmatch(commit)):
+        raise Refused(f"{key}: expected commit {commit!r} is not 40 lower-case hex")
+    valid = (isinstance(ref, dict) and set(ref) == _KEYS and type(ref["format"]) is int and ref["format"] == 1
+             and isinstance(ref["commit"], str) and _COMMIT.fullmatch(ref["commit"])
+             and ref["marker"] == marker and marker in MARKERS
+             and isinstance(ref["attempt"], str) and _ATTEMPT.fullmatch(ref["attempt"])
+             and isinstance(ref["files"], list) and all(_path(name) for name in ref["files"]))
+    if not valid or ref["files"] != sorted(set(ref["files"])) or not REQUIRED[marker].issubset(ref["files"]):
+        raise Refused(f"{key}: reference has another form")
+    if commit is not None and ref["commit"] != commit:
+        raise Refused(f"{key}: reference is of commit {ref['commit']}, not {commit}")
+    return ref
+
+
 def resolve(store, prefix: str, marker: str, *, commit: str | None = None) -> str | None:
     """One complete artifact prefix, the historical direct prefix, or None when not finished.
 
@@ -74,15 +93,7 @@ def resolve(store, prefix: str, marker: str, *, commit: str | None = None) -> st
         ref = json.loads(raw)
     except (ValueError, UnicodeDecodeError) as error:
         raise Refused(f"{key}: reference is not JSON: {error}") from None
-    valid = (isinstance(ref, dict) and set(ref) == _KEYS and type(ref["format"]) is int and ref["format"] == 1
-             and isinstance(ref["commit"], str) and _COMMIT.fullmatch(ref["commit"])
-             and ref["marker"] == marker and marker in MARKERS
-             and isinstance(ref["attempt"], str) and _ATTEMPT.fullmatch(ref["attempt"])
-             and isinstance(ref["files"], list) and all(_path(name) for name in ref["files"]))
-    if not valid or ref["files"] != sorted(set(ref["files"])) or not REQUIRED[marker].issubset(ref["files"]):
-        raise Refused(f"{key}: reference has another form")
-    if commit is not None and ref["commit"] != commit:
-        raise Refused(f"{key}: reference is of commit {ref['commit']}, not {commit}")
+    check_reference(ref, key, marker, commit=commit)
     folder = f"{prefix}/attempts/{ref['attempt']}"
     for name in ref["files"]:
         if not store.exists(f"{folder}/{name}"):

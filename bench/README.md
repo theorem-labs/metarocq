@@ -220,12 +220,15 @@ native captures, not from Rocq evaluation. `capture-guarded` retains:
 Every command, its `.off` twin and mutant rerun uses the same guarded runner:
 600 seconds under `timeout --foreground --kill-after=5`, core dumps disabled, and a
 24 GiB address-space cap. Before each start, `memory.current` must be readable,
-a nonnegative decimal integer and at most 32 GiB. The manager Job's creationTimestamp
-plus activeDeadlineSeconds, minus the current time and the recorded 1,140-second margin,
-must leave at least 600 seconds; that margin keeps the two C Timeout rows' 180 s plus
-60 s for readback download, make start and source checks beyond the 900 s upload margin
-so `optional_timeout_capture` can still run both C rows. An unknown reading, bound or margin
-means **unrun**, with a retained reason.
+a nonnegative decimal integer and at most 32 GiB. A command starts only when the current
+time plus `ROW_LIMIT` (600 s), `NATIVE_TAIL` (425 s) and `TIMEOUT_NEED` (1,471 s) is at
+most the manager Job's creationTimestamp plus activeDeadlineSeconds; `native-context.json`
+records the three terms. `NATIVE_TAIL` bounds the rest of the native phase after the last
+command that starts, build.sh's uploads included, and `TIMEOUT_NEED` is what
+`optional_timeout_capture` needs for both C Timeout rows to pass `row_window` and run;
+`native_capture.py` derives both from `timeout_path` and its 30 s transfer bound
+([PROBE.md](PROBE.md#guarded-native-oracle-rows-plan-v66) gives the sums). An unknown
+reading, bound or term means **unrun**, with a retained reason.
 
 These rows run only after D's core publication. build.sh's `p2_native_rows` runs
 `capture-guarded` once `capture`, `capture-gc`, the core Python checks, the rest of the
@@ -234,14 +237,21 @@ it. The reasons: a cut, unrun or unexpected row is a report trigger, not a build
 so it cannot stop D's build archive from being published, and the Job's deadline no longer
 has to hold up to 60 commands of 600 seconds ahead of the core's own remaining steps and
 archive upload. `capture`'s exit covers only its own rows, controls and raw hashes.
-Before R5, the runner records the published `complete.json`, the attempt it names and
-that attempt's `core-sha256.txt` values for `metarocq.tar.gz` and
-`schedule-probe/raw-sha256.txt`; it uploads no archive, and a missing or unreadable core
-reference leaves every command unrun. After each command, it uploads the output, record
-and receipt before considering the next start. Upload failure prevents subsequent starts.
+Before R5, the runner records the published `complete.json`, the attempt it names, its
+commit and that attempt's `core-sha256.txt` values for `metarocq.tar.gz` and
+`schedule-probe/raw-sha256.txt`; it uploads no archive. The reference must pass
+`publication.check_reference` (the rule `publication.resolve` applies) with the build's
+commit, which `p2_native_rows` passes as `BET2428_NATIVE_EXPECTED_COMMIT`, and list
+`core-sha256.txt` and both native artifacts; a missing, unreadable or malformed core
+reference, or one of another commit, leaves every command unrun. After each command, it
+uploads the output, record and receipt before considering the next start. Upload failure
+prevents subsequent starts. From the first command the time gate refuses on, no command
+uploads its own files: they go up once, in `native-unrun.tar`, which the reader accepts
+under the same raw hashes and inventory.
 The guarded target's exit is recorded and uploaded; it never changes the Job's exit.
-`build.sh` supplies the immutable native prefix, the core reference and the manager
-create readback; bare harness commands bypass the guards and are not the capture procedure.
+`build.sh` supplies the immutable native prefix, the core reference, the build's commit and
+the manager create readback; bare harness commands bypass the guards and are not the
+capture procedure.
 Use `capture-guarded` with fresh capture/upload directories for mutant reruns.
 The fourteen-site inventory and per-site default-fuel replacement mutants remain
 required; a direct-entry event alone does not establish a physical-site boundary.
@@ -480,6 +490,9 @@ check and diagnostic renderers. No renderer imports another renderer.
 `publication.publish(store, prefix, marker, commit, files, *, attempt=None)` streams local files into an immutable
 attempt and returns the completed winner's prefix. `publication.resolve(store, prefix, marker, *, commit=None)`
 returns one completed prefix or `None`; a present malformed or incomplete reference raises `publication.Refused`.
+`publication.check_reference(ref, key, marker, *, commit)` is that reference rule alone, which `resolve` applies and
+`schedule_probe/native_capture.py` applies to its retained `complete.json`; a supplied `commit` must be 40 lower-case
+hex and the reference's own.
 The store provides `read`, `exists`, `create` and `upload`; `GcsStore` uses build.sh's shared client in Jobs, while
 `host_ops.resolve_output` adapts the host bucket and checks the commit encoded by a bench output path.
 `publication.local_folder` resolves downloaded guard folders for `x4_record.compare_assumptions`, including k3's

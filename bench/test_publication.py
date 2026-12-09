@@ -175,6 +175,48 @@ def test_malformed_or_other_commit_reference_is_refused(tmp_path, bucket, store,
         pub.resolve(io, PREFIX, "build.json", commit=COMMIT)
 
 
+@pytest.mark.parametrize("mutate,expected", [
+    (lambda d: d, None),
+    (lambda d: {k: v for k, v in d.items() if k != "commit"}, "reference has another form"),
+    (lambda d: {**d, "extra": 1}, "reference has another form"),
+    (lambda d: {**d, "format": True}, "reference has another form"),
+    (lambda d: {**d, "commit": "2" * 40}, f"reference is of commit {'2' * 40}, not {COMMIT}"),
+    (lambda d: {**d, "commit": "A" * 40}, "reference has another form"),
+    (lambda d: {**d, "files": [f for f in d["files"] if f != "build.json"]}, "reference has another form"),
+    (lambda d: {**d, "files": sorted(d["files"], reverse=True)}, "reference has another form"),
+    (lambda d: {**d, "files": [*d["files"], d["files"][0]]}, "reference has another form"),
+    (lambda d: {**d, "marker": "plugin.json"}, "reference has another form"),
+])
+@pytest.mark.parametrize("commit", [COMMIT, "HEAD", None])
+def test_check_reference_is_resolve_s_one_reference_rule(tmp_path, bucket, store, mutate, expected, commit):
+    """check_reference is the reference contract resolve applies, exposed for readers of a retained complete.json:
+    over a reference publish wrote and each change of it, it refuses exactly where resolve refuses, with resolve's
+    message, and accepts a reference resolve accepts. A supplied expected commit that is not 40 lower-case hex is
+    refused before the reference is read; None compares no commit (resolve then still refuses the attempt's
+    build.json of another commit)."""
+    io = Store(bucket)
+    publish(io, files(tmp_path, "first"), "first")
+    key = f"{PREFIX}/complete.json"
+    reference = mutate(json.loads(store[key]))
+    store[key] = json.dumps(reference).encode()
+    if commit == "HEAD":
+        expected = "expected commit 'HEAD' is not 40 lower-case hex"
+    elif commit is None and expected is not None and expected.startswith("reference is of commit"):
+        assert pub.check_reference(reference, key, "build.json", commit=None) == reference
+        with pytest.raises(pub.Refused, match=r"^build\.json: completion record is not of commit 2{40}$"):
+            pub.resolve(io, PREFIX, "build.json", commit=None)
+        return
+    if expected is None:
+        assert pub.check_reference(reference, key, "build.json", commit=commit) == reference
+        assert pub.resolve(io, PREFIX, "build.json", commit=commit) == f"{PREFIX}/attempts/first"
+        return
+    for check in (lambda: pub.check_reference(reference, key, "build.json", commit=commit),
+                  lambda: pub.resolve(io, PREFIX, "build.json", commit=commit)):
+        with pytest.raises(pub.Refused) as refused:
+            check()
+        assert str(refused.value) == f"{key}: {expected}"
+
+
 @pytest.mark.parametrize("raw", [b"", b"not JSON", b"null", b"[]"])
 def test_unreadable_reference_never_falls_back_to_legacy(raw, bucket, store):
     io = Store(bucket)

@@ -301,12 +301,20 @@ the core's remaining steps and archive upload. That publication already holds
 `metarocq.tar.gz` and every earlier capture output, hashed in `core-sha256.txt`.
 Before R5, the runner's checkpoint downloads that `complete.json` and the attempt's
 `core-sha256.txt`, keeps them as `core-complete.json` and `core-sha256.txt`, and records
-in `before-native.json` the reference, the attempt it names and the `metarocq.tar.gz`
-and `schedule-probe/raw-sha256.txt` SHA-256 values; it uploads no archive. A missing,
-unreadable or malformed core reference leaves every guarded command unrun with that
-reason, as does a checkpoint upload failure. `p2_native_rows` sets
+in `before-native.json` the reference, the attempt it names, its commit and the
+`metarocq.tar.gz` and `schedule-probe/raw-sha256.txt` SHA-256 values; it uploads no archive.
+The retained reference must pass `publication.check_reference`, the one rule
+`publication.resolve` also applies (exact keys, format 1, a full commit, the `build.json`
+marker, a safe attempt and a sorted, duplicate-free file list holding `build.json`,
+`metarocq.tar.gz`, `metarocq.tar.gz.sha256` and `build.log`), with the build's commit
+(`BET2428_NATIVE_EXPECTED_COMMIT`, which `p2_native_rows` sets to `COMMIT` and
+`native-context.json` records), and must list `core-sha256.txt` and
+`schedule-probe/raw-sha256.txt`. A missing, unreadable or malformed core reference, a
+reference of another commit or a missing expected commit leaves every guarded command
+unrun with that reason, as does a checkpoint upload failure. `p2_native_rows` sets
 `BET2428_NATIVE_UPLOAD_PREFIX` (`<output>/native-captures/<pod>`),
-`BET2428_NATIVE_CORE_REFERENCE` (`<output>/complete.json`) and
+`BET2428_NATIVE_CORE_REFERENCE` (`<output>/complete.json`),
+`BET2428_NATIVE_EXPECTED_COMMIT` and
 `BET2428_NATIVE_READBACK_URI`, downloads the manager create readback into
 `schedule-probe-native/job-created.json`, and records and uploads the target's
 `capture.exit` and `capture.log`; that exit never changes the Job's exit. No native
@@ -315,12 +323,20 @@ command is allowed to use an unknown Job clock.
 Before **every** command the runner reads `/sys/fs/cgroup/memory.current`. A missing,
 empty, unreadable, malformed or greater-than-34359738368 value refuses the start;
 equality is allowed. The runner recomputes the conservative time left with
-`timeout_path.job_clock`/`row_window`: creationTimestamp (fractional second floored)
-+ activeDeadlineSeconds − current time (rounded up) − the recorded 1,140-second
-margin, which keeps the two C Timeout rows' 180 s plus 60 s for readback download,
-make start and source checks beyond the 900 s upload margin so
-`optional_timeout_capture` can still run both C rows. A missing bound/margin or less
-than 600 seconds available means unrun.
+`timeout_path.job_clock`/`row_window`: a command starts only when the current time
+(rounded up) + `ROW_LIMIT` + `NATIVE_TAIL` + `TIMEOUT_NEED` is at most
+creationTimestamp (fractional second floored) + activeDeadlineSeconds, and
+`native-context.json` records the three terms. `native_capture.py` derives the last two
+from `timeout_path` and its own bounds, where every transfer ends within 30 s (TERM at
+25 s, KILL 5 s later). `NATIVE_TAIL` (425 s) bounds the time from the TERM at `ROW_LIMIT`
+of the last command that starts to the end of `p2_native_rows`: that command's 5 s KILL
+grace, its six uploads, one bundle upload, the two final uploads and build.sh's four
+uploads, each 30 s, and 30 s of local work. `TIMEOUT_NEED` (1,471 s) is what
+`optional_timeout_capture` needs so that both C Timeout rows pass `row_window` and run:
+its readback download, 60 s for make start and source checks, the three uploads before
+the first row, `timeout_c_24`'s 90 s and its seven receipt uploads, `timeout_c_40`'s
+90 s, the 900 s upload margin and one rounding second. A missing bound or term, or a
+start that does not fit, means unrun.
 The executable command is:
 
 ```text
@@ -330,8 +346,13 @@ timeout --foreground --kill-after=5 600 prlimit --as=25769803776 bash -c 'ulimit
 The shell records effective `core_blocks=0` and `as_bytes=25769803776` in
 `LIMITS_FILE` before executing the checker. There is no sticky fuel override.
 The record, stdout, stderr, exit, effective-limit file and SHA-256 receipt are uploaded
-as soon as that command ends, before the next start is considered. Upload failure
-prevents later starts; their explicit unrun records are still written and uploads attempted.
+as soon as that command ends, before the next start is considered. From the first
+command the time gate refuses on, every command is written unrun (each later one with
+that refusal's reason unless a core-reference or upload-failure reason applies) and
+none uploads its own files: they go up once, in `native-unrun.tar`, before
+`native-report.json` and `native-raw-sha256.txt`. An upload failure prevents every later
+start and a memory refusal that one start; their unrun records are still written and
+uploaded while the time gate admits a start, so the same rule bounds them.
 Use `capture-guarded` for mutant reruns, with a fresh capture directory containing
 the same manager readback, the same core reference and a fresh immutable native upload
 prefix. Never run a mutant or its parity twin outside these guards. Retain all fourteen
@@ -339,7 +360,8 @@ physical-site default-fuel replacement mutants; this runner does not implement o
 
 Download the native prefix without changing file names. Retain `native-context.json`,
 `before-native.json`, `core-complete.json`, `core-sha256.txt`, `job-created.json`,
-every `.record.json`/`.sha256.txt` and `native-raw-sha256.txt`; the core attempt keeps
+every `.record.json`/`.sha256.txt`, `native-unrun.tar` when present and
+`native-raw-sha256.txt`; the core attempt keeps
 the earlier `schedule-probe/raw-sha256.txt`. Read with the matching D tooling:
 
 ```sh
@@ -348,9 +370,13 @@ PYTHONPATH=bench python3 -m schedule_probe.native_capture "$CAPTURE_DIR"
 
 `probe_read.classify_portfolio_row` classifies each command as `witness`, `cut`,
 `unrun` or `wrong answer`; `native_capture.read_capture` checks hashes, manager clock,
-the recorded core reference against the retained `core-complete.json` and
-`core-sha256.txt` (no command may start without it), start guards, effective limits,
-command inventory, native K and off parity before recomputing those classifications.
+the recorded time terms, the recorded core reference against the retained
+`core-complete.json` (with `publication.check_reference` and the recorded expected commit)
+and `core-sha256.txt` (no command may start without it), start guards (a completed
+command's recorded window must pass the rule), effective limits, command inventory,
+native K and off parity before recomputing those classifications. Each member of
+`native-unrun.tar` reads as the file of its name, under the same raw digest and command
+inventory; a bundle that is not hash-bound or holds any other member is refused.
 Exit 124/137 is a time cut; allocation failure at the address cap is a memory cut.
 Neither is a witness, even if earlier output
 looks successful. Any cut, unrun command, missing positive K or unexpected answer

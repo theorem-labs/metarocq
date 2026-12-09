@@ -551,6 +551,7 @@ p2_native_rows() {
   prefix="$DEST/native-captures/$HOSTNAME"
   export BET2428_NATIVE_UPLOAD_PREFIX="$prefix"
   export BET2428_NATIVE_CORE_REFERENCE="$DEST/complete.json"
+  export BET2428_NATIVE_EXPECTED_COMMIT="$COMMIT"
   export BET2428_NATIVE_READBACK_URI="gs://theorem-build-io/${BET2428_REPORTS}created/${BET2428_INTENT}.json"
   timeout --foreground --kill-after=5 25 python3 /scratch/gcs.py get "$BET2428_NATIVE_READBACK_URI" "$capture/job-created.json" \
     > "$capture/readback.log" 2>&1 || : > "$capture/job-created.json"

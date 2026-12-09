@@ -167,8 +167,10 @@ let gc_case mode =
     idle_until (!start +. gc_due +. hold);
     Some ordinary
   in
+  (* The record fields keep extraction's erased typing witnesses: ten arguments here, eight for
+     oracle_conv (pCUICTypeCheckerEta.mli's conv_oracle). Each pause starts only once all are given. *)
   let gc_error_oracle ~major ~hold =
-    { real_oracle with oracle_conv_bounded = (fun _ _ _ _ _ _ _ _ -> pause ~major ~hold ()) }
+    { real_oracle with oracle_conv_bounded = (fun _ _ _ _ _ _ _ _ _ _ -> pause ~major ~hold ()) }
   in
   let slow oracle = slow_ext, oracle, [], prod_t, prod_u, `Ok in
   match mode with
@@ -184,7 +186,7 @@ let gc_case mode =
           mark, slow (gc_error_oracle ~major:true ~hold:gc_hold))
   | "gc-full-oracle" ->
     let oracle = { (error_only ordinary) with
-      oracle_conv = (fun _ _ _ _ _ _ -> pause ~major:true ~hold:gc_hold ()) } in
+      oracle_conv = (fun _ _ _ _ _ _ _ _ -> pause ~major:true ~hold:gc_hold ()) } in
     Some ("GC-only, eta pair, real machine attempts and delayed error-only full field",
           mark, (FixtureExport.native_schedule_X, oracle, FixtureExport.native_eta_context,
                  FixtureExport.native_rel0, FixtureExport.native_eta, `Ordinary))

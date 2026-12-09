@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import resource
 import subprocess
+import tarfile
+import tempfile
 import time
 
 import probe_read as pr
@@ -25,20 +28,69 @@ CORE_HASHES = "core-sha256.txt"
 # writes to core-sha256.txt (OUT is /scratch/out).
 CORE_ARTIFACTS = {"metarocq.tar.gz": "/scratch/metarocq.tar.gz",
                   "schedule-probe/raw-sha256.txt": "/scratch/out/schedule-probe/raw-sha256.txt"}
-# Keep both C Timeout rows' limits, plus 60 s for readback download, make start and source checks,
-# beyond the upload margin for build.sh's optional_timeout_capture.
-TIMEOUT_RESERVE = sum(tp.ROW_LIMITS[r] for r in tp.C_ROWS) + 60
-COMMAND_MARGIN = tp.UPLOAD_MARGIN + TIMEOUT_RESERVE
+# timeout sends KILL KILL_AFTER seconds after its TERM: a guarded command (TERM at ROW_LIMIT) and each GCS transfer
+# (TERM at 25 s) end at most KILL_AFTER later. Every get and put of this runner, of build.sh's p2_native_rows and
+# optional_timeout_capture, and of timeout_path's row receipts runs under UPLOAD_TIMEOUT, so each ends within
+# UPLOAD_SECONDS.
+KILL_AFTER = 5
+UPLOAD_TIMEOUT = ["timeout", "--foreground", f"--kill-after={KILL_AFTER}", "25"]
+UPLOAD_SECONDS = int(UPLOAD_TIMEOUT[-1]) + KILL_AFTER
+# Every command writes these four files, a started one also LIMITS (row_command's effective limits), then RECEIPT.
+COMMAND_FILES = (".stdout", ".stderr", ".exit", ".record.json")
+LIMITS, RECEIPT = ".limits.txt", ".sha256.txt"
+# From the first command the time gate refuses on, every command is written here only; their files go up once, in
+# UNRUN_BUNDLE, before FINAL_FILES.
+UNRUN_BUNDLE = "native-unrun.tar"
+FINAL_FILES = ("native-report.json", "native-raw-sha256.txt")
+# build.sh's p2_native_rows uploads capture.log, capture.exit, readback.log and post-sha256.txt once this runner ends.
+BUILD_UPLOADS = 4
+# Named fixed overheads (no transfer): this runner's local record writes, classification, hashing and bundle, and the
+# Python and make exits; and capture-timeout's make start, Python start, source copies and checks and its local row
+# writes before the last C row's start check.
+NATIVE_LOCAL_SECONDS = 30
+TIMEOUT_START_SECONDS = 60
+# TIMEOUT_NEED: what optional_timeout_capture needs, from its start, so that timeout_path.capture_timeout's row_window
+# admits each row up to the last C row (tp.ROWS runs C_ROWS first) and that row runs:
+#     its readback download                                     UPLOAD_SECONDS                30
+#   + TIMEOUT_START_SECONDS                                                                   60
+#   + source-sha256.txt and AUTHORITY_FILES, before any row     3 x UPLOAD_SECONDS            90
+#   + timeout_c_24's whole process                              ROW_LIMITS                    90
+#   + its receipt: _row_files (core limit included) + .sha256   7 x UPLOAD_SECONDS           210
+#   + timeout_c_40's whole process, row_window's limit          ROW_LIMITS                    90
+#   + row_window's margin, which holds timeout_c_40's uploads   UPLOAD_MARGIN                900
+#   + 1: row_window reads now rounded up to the second                                         1
+#   = 1471 s
+_TIMEOUT_ROWS = tp.ROWS[:max(tp.ROWS.index(row) for row in tp.C_ROWS) + 1]
+TIMEOUT_NEED = (UPLOAD_SECONDS + TIMEOUT_START_SECONDS
+                + len(("source-sha256.txt", *tp.AUTHORITY_FILES)) * UPLOAD_SECONDS
+                + sum(tp.ROW_LIMITS[row] for row in _TIMEOUT_ROWS)
+                + sum(len(tp._row_files(row, True)) + 1 for row in _TIMEOUT_ROWS[:-1]) * UPLOAD_SECONDS
+                + tp.UPLOAD_MARGIN + 1)
+# NATIVE_TAIL: from the end of the last guarded command that starts (at most ROW_LIMIT after its start check) to the
+# end of p2_native_rows:
+#     its KILL after the TERM at ROW_LIMIT                      KILL_AFTER                     5
+#   + its own files and receipt                                 6 x UPLOAD_SECONDS           180
+#   + every later command, unrun, in the one UNRUN_BUNDLE       1 x UPLOAD_SECONDS            30
+#   + FINAL_FILES                                               2 x UPLOAD_SECONDS            60
+#   + build.sh's BUILD_UPLOADS                                  4 x UPLOAD_SECONDS           120
+#   + NATIVE_LOCAL_SECONDS                                                                    30
+#   = 425 s
+# A command the memory gate or an earlier upload failure leaves unrun passes the same start rule and then spends at
+# most its own uploads, less than a started command, so the same tail bounds what follows it.
+NATIVE_TAIL = (KILL_AFTER + (len(COMMAND_FILES) + 2 + 1 + len(FINAL_FILES) + BUILD_UPLOADS) * UPLOAD_SECONDS
+               + NATIVE_LOCAL_SECONDS)
 
 
-def command_window(clock, *, now, margin, reserve):
-    """Unknown bounds, margins or Timeout reserves leave commands unrun."""
+def command_window(clock, *, now, limit, tail, need):
+    """A guarded command starts only when now + limit + tail + need is within the conservative Job end; any term other
+    than ROW_LIMIT, NATIVE_TAIL and TIMEOUT_NEED, or an unknown bound, leaves it unrun."""
     try:
-        tp._require(type(margin) is int and margin == COMMAND_MARGIN, "missing or invalid upload margin")
-        tp._require(type(reserve) is int and reserve == TIMEOUT_RESERVE, "missing or invalid Timeout reserve")
-        return tp.row_window(clock, now=now, limit=ROW_LIMIT, margin=margin)
+        for value, expected, name in ((limit, ROW_LIMIT, "row limit"), (tail, NATIVE_TAIL, "native tail"),
+                                      (need, TIMEOUT_NEED, "Timeout need")):
+            tp._require(type(value) is int and value == expected, f"missing or invalid {name}")
+        return tp.row_window(clock, now=now, limit=limit, margin=tail + need)
     except (tp.Refused, KeyError, TypeError) as error:
-        return {"clock": clock, "checked_epoch_ceil": now, "upload_margin_seconds": margin,
+        return {"clock": clock, "checked_epoch_ceil": now, "upload_margin_seconds": None,
                 "whole_process_limit_seconds": ROW_LIMIT, "remaining_seconds": None, "allowed": False,
                 "elapsed_since_creation_upper_bound_seconds": None, "reason": "unrun: " + str(error)}
 
@@ -91,26 +143,25 @@ def stem_for(spec):
 
 
 def row_command(capture, spec):
-    limits = str(capture / (stem_for(spec) + ".limits.txt"))
+    limits = str(capture / (stem_for(spec) + LIMITS))
     # The shell and checker inherit the same cap. Record the effective limits, not just the request.
     wrapper = ('ulimit -c 0 && printf \'core_blocks=%s\\nas_bytes=%s\\n\' "$(ulimit -c)" '
                '"$(prlimit --pid $$ --as --noheadings --raw --output SOFT)" > "$1" && shift && exec "$@"')
     args = ["./schedule_probe.exe", spec["row"], spec["pb"], spec["sample"]]
     if spec["k"] is not None:
         args.append(str(spec["k"]))
-    return ["timeout", "--foreground", "--kill-after=5", str(ROW_LIMIT), "prlimit", f"--as={CAP_BYTES}",
+    return ["timeout", "--foreground", f"--kill-after={KILL_AFTER}", str(ROW_LIMIT), "prlimit", f"--as={CAP_BYTES}",
             "bash", "-c", wrapper, "native-capture", limits, *args]
 
 
 def upload_file(path, prefix):
-    done = subprocess.run(["timeout", "--foreground", "--kill-after=5", "25", "python3", "/scratch/gcs.py",
+    done = subprocess.run([*UPLOAD_TIMEOUT, "python3", "/scratch/gcs.py",
                            "put", str(path), prefix.rstrip("/") + "/" + path.name])
     tp._require(done.returncode == 0, f"native evidence upload failed: {path.name} (exit {done.returncode})")
 
 
 def download(uri, path):
-    done = subprocess.run(["timeout", "--foreground", "--kill-after=5", "25", "python3", "/scratch/gcs.py",
-                           "get", uri, str(path)])
+    done = subprocess.run([*UPLOAD_TIMEOUT, "python3", "/scratch/gcs.py", "get", uri, str(path)])
     tp._require(done.returncode == 0, f"download of {uri} failed (exit {done.returncode})")
 
 
@@ -120,19 +171,19 @@ def _core_base(reference):
     return reference.removesuffix(publication.COMPLETE)
 
 
-def _core_attempt(capture, reference):
-    """The attempt that the retained copy of complete.json names; it must list core-sha256.txt and both artifacts."""
+def _core_reference(capture, reference, commit):
+    """The retained copy of complete.json, in publication.check_reference's one form for D's build.json marker and
+    the build's own commit, listing core-sha256.txt and both native artifacts."""
     _core_base(reference)
+    tp._require(commit is not None, "missing expected build commit")
     ref = tp._read_json(capture / CORE_COMPLETE)
-    files = ref.get("files") if isinstance(ref, dict) else None
-    tp._require(isinstance(ref, dict) and type(ref.get("format")) is int and ref["format"] == 1
-                and ref.get("marker") == "build.json" and isinstance(ref.get("attempt"), str)
-                and publication._ATTEMPT.fullmatch(ref["attempt"]) is not None
-                and isinstance(files, list) and all(isinstance(name, str) for name in files),
-                f"{reference}: reference has another form")
-    missing = sorted({CORE_HASHES, *CORE_ARTIFACTS} - set(files))
+    try:
+        publication.check_reference(ref, reference, "build.json", commit=commit)
+    except publication.Refused as error:
+        raise tp.Refused(str(error)) from None
+    missing = sorted({CORE_HASHES, *CORE_ARTIFACTS} - set(ref["files"]))
     tp._require(not missing, f"{reference}: attempt {ref['attempt']} lists no {', '.join(missing)}")
-    return ref["attempt"]
+    return ref
 
 
 def core_hashes(text):
@@ -149,22 +200,22 @@ def core_hashes(text):
     return {name: values[path] for name, path in CORE_ARTIFACTS.items()}
 
 
-def core_receipt(capture, reference):
+def core_receipt(capture, reference, commit):
     """checkpoint's and read_capture's one reading of the retained complete.json and core-sha256.txt copies."""
-    attempt = _core_attempt(capture, reference)
-    return {"core_reference": reference, "attempt": attempt, "error": None,
+    ref = _core_reference(capture, reference, commit)
+    return {"core_reference": reference, "attempt": ref["attempt"], "commit": ref["commit"], "error": None,
             "sha256": core_hashes((capture / CORE_HASHES).read_text())}
 
 
-def checkpoint(capture, reference, prefix):
+def checkpoint(capture, reference, commit, prefix):
     """Before R5 can start, record D's published core attempt, which already holds the build archive and every
     earlier capture with their hashes. An unread core reference is the receipt's error, and no command starts."""
     try:
         base = _core_base(reference)
         download(reference, capture / CORE_COMPLETE)
-        attempt = _core_attempt(capture, reference)
+        attempt = _core_reference(capture, reference, commit)["attempt"]
         download(f"{base}attempts/{attempt}/{CORE_HASHES}", capture / CORE_HASHES)
-        receipt = core_receipt(capture, reference)
+        receipt = core_receipt(capture, reference, commit)
     except (OSError, ValueError) as error:
         receipt = {"core_reference": reference, "error": "core reference not established: " + str(error)}
     tp._write_json(capture / "before-native.json", receipt)
@@ -183,8 +234,16 @@ def execute(root, capture, stem, env, command):
         return 127
 
 
-def capture_command(root, capture, spec, environ, clock, prefix, *, block_reason=None):
-    """Evaluate both start guards afresh for every invocation, including parity/mutant invocations."""
+def _command_files(capture, stem):
+    """A command's files that exist, and the name of its receipt."""
+    names = {stem + suffix for suffix in (*COMMAND_FILES, LIMITS) if (capture / (stem + suffix)).is_file()}
+    return names, stem + RECEIPT
+
+
+def capture_command(root, capture, spec, environ, clock, prefix, *, block_reason=None, defer=False):
+    """Evaluate both start guards afresh for every invocation, including parity/mutant invocations. A command the
+    time gate refuses, or any command once ``defer`` is set, is written and hashed here but not uploaded:
+    capture_guarded uploads its files once, in UNRUN_BUNDLE."""
     stem = stem_for(spec)
     command = row_command(capture, spec)
     env = dict(environ)
@@ -193,7 +252,7 @@ def capture_command(root, capture, spec, environ, clock, prefix, *, block_reason
         env.pop("BET2428_PROBE", None)
         env.pop("BET2428_PROBE_ALL", None)
     now = (time.time_ns() + 999_999_999) // 1_000_000_000
-    window = command_window(clock, now=now, margin=COMMAND_MARGIN, reserve=TIMEOUT_RESERVE)
+    window = command_window(clock, now=now, limit=ROW_LIMIT, tail=NATIVE_TAIL, need=TIMEOUT_NEED)
     memory = memory_gate()
     reason = block_reason or window["reason"] or memory["reason"]
     state = "unrun" if reason else "completed"
@@ -209,7 +268,7 @@ def capture_command(root, capture, spec, environ, clock, prefix, *, block_reason
     wall = time.monotonic() - start
     end_cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
     (capture / (stem + ".exit")).write_text(str(code) + "\n")
-    limits_file = capture / (stem + ".limits.txt")
+    limits_file = capture / (stem + LIMITS)
     limits = limits_file.read_text() if limits_file.is_file() else None
     classification = _classify_saved(capture, spec, stem, code=code, state=state, reason=reason, limits=limits)
     record = {"spec": spec, "state": state, "reason": reason, "command": command,
@@ -218,11 +277,10 @@ def capture_command(root, capture, spec, environ, clock, prefix, *, block_reason
               "cpu_seconds": end_cpu.ru_utime + end_cpu.ru_stime - cpu.ru_utime - cpu.ru_stime,
               "effective_limits": limits, "classification": classification}
     tp._write_json(capture / (stem + ".record.json"), record)
-    names = {stem + suffix for suffix in (".stdout", ".stderr", ".exit", ".record.json")}
-    if limits_file.is_file():
-        names.add(limits_file.name)
-    receipt = stem + ".sha256.txt"
+    names, receipt = _command_files(capture, stem)
     tp._write_hashes(capture, names, receipt)
+    if defer or not window["allowed"]:
+        return record
     # An upload failure prevents the next start; keep recording subsequent commands as unrun.
     try:
         for name in sorted(names) + [receipt]:
@@ -241,21 +299,24 @@ def capture_guarded(root, capture, environ):
     clock = tp.job_clock(capture / "job-created.json", job_name=environ.get("BET2428_JOB_NAME"),
                          intent=environ.get("BET2428_INTENT"), expected_deadline=tp.P2_DEADLINE_SECONDS)
     reference = environ.get("BET2428_NATIVE_CORE_REFERENCE")
-    context = {"clock": clock, "upload_margin_seconds": COMMAND_MARGIN, "timeout_reserve_seconds": TIMEOUT_RESERVE,
-               "upload_prefix": prefix,
+    commit = environ.get("BET2428_NATIVE_EXPECTED_COMMIT")
+    context = {"clock": clock, "row_limit_seconds": ROW_LIMIT, "native_tail_seconds": NATIVE_TAIL,
+               "timeout_need_seconds": TIMEOUT_NEED, "upload_prefix": prefix,
                "readback_uri": environ.get("BET2428_NATIVE_READBACK_URI"), "core_reference": reference,
-               "rows": list(GUARDED_ROWS)}
+               "expected_commit": commit, "rows": list(GUARDED_ROWS)}
     tp._write_json(capture / "native-context.json", context)
     blocked = None
     try:
-        blocked = checkpoint(capture, reference, prefix)["error"]
+        blocked = checkpoint(capture, reference, commit, prefix)["error"]
         for name in ("native-context.json", "job-created.json"):
             upload_file(capture / name, prefix)
     except (OSError, tp.Refused) as error:
         blocked = blocked or "native checkpoint not uploaded: " + str(error)
         if not (capture / "before-native.json").is_file():
             tp._write_json(capture / "before-native.json", {"core_reference": reference, "error": blocked})
-    records = []
+    # The reason a command is unrun, first that applies: the core reference or an earlier upload failure (blocked),
+    # the first time refusal (deferred), a missing native K, then capture_command's own window and memory reasons.
+    records, deferred, bundled = [], None, set()
     for row in GUARDED_ROWS:
         k = None
         for pb in ("Conv", "Cumul"):
@@ -265,36 +326,87 @@ def capture_guarded(root, capture, environ):
                     spec = {"row": row, "pb": pb, "sample": sample, "k": None if sample == "search" else k, "off": off}
                     missing_k = row in ("B09", "B10") and sample != "search" and k is None
                     record = capture_command(root, capture, spec, environ, clock, prefix,
-                                             block_reason=blocked or ("native search did not establish K" if missing_k else None))
+                                             block_reason=blocked or deferred or (
+                                                 "native search did not establish K" if missing_k else None),
+                                             defer=deferred is not None)
                     records.append(record)
+                    if deferred is None and not record["window"]["allowed"]:
+                        deferred = record["window"]["reason"]
+                    if deferred is not None:
+                        names, receipt = _command_files(capture, stem_for(spec))
+                        bundled |= names | {receipt}
                     if record.get("upload_error"):
                         blocked = "earlier command upload failed: " + record["upload_error"]
                     if sample == "search" and not off and record["classification"]["classification"] == "witness":
                         k = record["classification"]["k"]
     tp._write_json(capture / "native-report.json", {"commands": records, "report_triggers": [
         reason for r in records for reason in r["classification"]["report_triggers"]]})
+    uploads = list(FINAL_FILES)
+    if bundled:
+        with tarfile.open(capture / UNRUN_BUNDLE, "w") as bundle:
+            for name in sorted(bundled):
+                bundle.add(capture / name, arcname=name, recursive=False)
+        uploads.insert(0, UNRUN_BUNDLE)
     names = {p.name for p in capture.iterdir() if p.name.startswith(("P2-R5", "P2-R8", "P2-R9", "B09", "B10"))}
     names |= {"before-native.json", "native-context.json", "job-created.json", "native-report.json",
-              CORE_COMPLETE, CORE_HASHES}
+              CORE_COMPLETE, CORE_HASHES, UNRUN_BUNDLE}
     tp._write_hashes(capture, {n for n in names if (capture / n).is_file()}, "native-raw-sha256.txt")
-    for name in ("native-report.json", "native-raw-sha256.txt"):
+    for name in uploads:
         upload_file(capture / name, prefix)
     return int(any(r.get("upload_error") or r["classification"]["classification"] != "witness" for r in records))
 
 
 def read_capture(capture):
-    """Recompute classifications from retained, hash-bound raw output; never trust the saved verdict."""
+    """Recompute classifications from retained, hash-bound raw output; never trust the saved verdict. A deferred
+    command's files may be only in UNRUN_BUNDLE: each member reads as the file of its name, under the same
+    native-raw-sha256.txt digest and the same command inventory."""
     capture = Path(capture)
+    if not (capture / UNRUN_BUNDLE).is_file():
+        return _read_folder(capture)
+    with tempfile.TemporaryDirectory(prefix="native-capture-") as folder:
+        return _read_folder(_unbundled(capture, Path(folder)))
+
+
+def _unbundled(capture, view):
+    """``view``: a link to each file of ``capture``, then each UNRUN_BUNDLE member that ``capture`` lacks. The bundle
+    must be hash-bound, and each member one plain top-level file whose bytes have its native-raw-sha256.txt digest."""
+    raw = tp._manifest(capture / "native-raw-sha256.txt")
+    tp._require(raw.get(UNRUN_BUNDLE) == tp._sha(capture / UNRUN_BUNDLE), "native unrun bundle is not hash-bound")
+    for path in capture.iterdir():
+        if path.is_file():
+            (view / path.name).symlink_to(path.resolve())
+    seen = set()
+    try:
+        with tarfile.open(capture / UNRUN_BUNDLE, "r:") as bundle:
+            for member in bundle.getmembers():
+                name = member.name
+                tp._require(member.isfile() and "/" not in name and name not in ("", ".", "..") and name not in seen,
+                            f"native unrun bundle member {name!r} is not one plain file")
+                seen.add(name)
+                data = bundle.extractfile(member).read()
+                tp._require(raw.get(name) == hashlib.sha256(data).hexdigest(),
+                            f"{name}: native unrun bundle differs from raw inventory")
+                if not (view / name).exists():
+                    (view / name).write_bytes(data)
+    except tarfile.TarError as error:
+        raise tp.Refused(f"native unrun bundle is unreadable: {error}") from None
+    return view
+
+
+def _read_folder(capture):
     raw = tp._manifest(capture / "native-raw-sha256.txt")
     for name, digest in raw.items():
+        tp._require((capture / name).is_file(), f"{name}: listed native raw file is absent")
         tp._require(tp._sha(capture / name) == digest, f"{name}: native raw SHA-256 mismatch")
     context = tp._read_json(capture / "native-context.json")
     clock = context["clock"]
     checked = tp.job_clock(capture / "job-created.json", job_name=clock.get("job"), intent=clock.get("intent"),
                            expected_deadline=tp.P2_DEADLINE_SECONDS)
     tp._require(tp._same(clock, checked), "native clock differs from manager Job creation readback")
-    tp._require(tp._same(context.get("upload_margin_seconds"), COMMAND_MARGIN), "missing or wrong upload margin")
-    tp._require(tp._same(context.get("timeout_reserve_seconds"), TIMEOUT_RESERVE), "missing or wrong Timeout reserve")
+    terms = {"row_limit_seconds": (ROW_LIMIT, "row limit"), "native_tail_seconds": (NATIVE_TAIL, "native tail"),
+             "timeout_need_seconds": (TIMEOUT_NEED, "Timeout need")}
+    for field, (value, name) in terms.items():
+        tp._require(tp._same(context.get(field), value), f"missing or wrong {name}")
     tp._require(context.get("rows") == list(GUARDED_ROWS), "native row inventory mismatch")
     required = {"before-native.json", "native-context.json", "job-created.json", "native-report.json"}
     expected_stems = set()
@@ -305,7 +417,7 @@ def read_capture(capture):
                 for off in (False, True):
                     expected_stems.add(stem_for({"row": row, "pb": pb, "sample": sample, "off": off}))
     for stem in expected_stems:
-        required.update(stem + suffix for suffix in (".stdout", ".stderr", ".exit", ".record.json", ".sha256.txt"))
+        required.update(stem + suffix for suffix in (*COMMAND_FILES, RECEIPT))
     tp._require(required <= set(raw), "missing native command inventory")
     tp._require({n.removesuffix(".record.json") for n in raw if n.endswith(".record.json")} == expected_stems,
                 "extra native command inventory")
@@ -314,7 +426,7 @@ def read_capture(capture):
                 "native core reference differs from capture context")
     if core.get("error") is None:
         tp._require({CORE_COMPLETE, CORE_HASHES} <= set(raw), "missing hash-bound core reference")
-        tp._require(tp._same(core, core_receipt(capture, context["core_reference"])),
+        tp._require(tp._same(core, core_receipt(capture, context["core_reference"], context.get("expected_commit"))),
                     "core reference receipt differs from retained core reference")
     else:
         tp._require(set(core) == {"core_reference", "error"} and isinstance(core["error"], str) and bool(core["error"]),
@@ -329,16 +441,15 @@ def read_capture(capture):
         actual = list(record["command"])
         actual[10] = expected[10]
         tp._require(actual == expected, "native command differs from guarded command")
-        receipt = tp._manifest(capture / (stem + ".sha256.txt"))
-        files = {stem + suffix for suffix in (".stdout", ".stderr", ".exit", ".record.json")}
-        if stem + ".limits.txt" in raw:
-            files.add(stem + ".limits.txt")
+        receipt = tp._manifest(capture / (stem + RECEIPT))
+        files = {stem + suffix for suffix in COMMAND_FILES} | ({stem + LIMITS} & set(raw))
         tp._require(set(receipt) == files and all(raw.get(n) == d for n, d in receipt.items()),
                     "native command hash receipt differs from raw inventory")
         window = record["window"]
         tp._require(tp._same(window, command_window(clock, now=window["checked_epoch_ceil"],
-                                                   margin=context["upload_margin_seconds"],
-                                                   reserve=context["timeout_reserve_seconds"])),
+                                                   limit=context["row_limit_seconds"],
+                                                   tail=context["native_tail_seconds"],
+                                                   need=context["timeout_need_seconds"])),
                     "native time-left receipt mismatch")
         gate = record["memory"]
         current = gate["memory_current_bytes"]
@@ -356,7 +467,7 @@ def read_capture(capture):
             tp._require(core["error"] is None, "native command started without core reference")
         code = int((capture / (stem + ".exit")).read_text())
         tp._require(code == record["exit"], "native exit receipt mismatch")
-        limits_file = capture / (stem + ".limits.txt")
+        limits_file = capture / (stem + LIMITS)
         limits = limits_file.read_text() if limits_file.is_file() else None
         if record["state"] == "completed":
             tp._require(record["effective_limits"] == limits, "native limits receipt mismatch")

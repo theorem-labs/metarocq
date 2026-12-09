@@ -1752,7 +1752,9 @@ def test_p2_native_upload_failure_stops_next_command(tmp_path, monkeypatch):
     monkeypatch.setattr(nc, "memory_gate", lambda: {"allowed": False, "reason": "unknown memory"})
     monkeypatch.setattr(nc.time, "time_ns", lambda: 1000_000_000_000)
     spec = {"row": "P2-R5", "pb": "Conv", "sample": "main", "k": None, "off": False}
-    record = nc.capture_command(tmp_path, capture, spec, {}, {"error": "no clock"}, "gs://b/native")
+    clock = {"error": None, "creation_epoch_floor": 0, "deadline_epoch_lower_bound": 14400}
+    record = nc.capture_command(tmp_path, capture, spec, {}, clock, "gs://b/native")
+    assert record["window"]["allowed"] is True
     assert record["upload_error"] == "upload failed"
     assert record["state"] == "unrun"
     assert (capture / "P2-R5-Conv.record.json").exists()
@@ -1773,10 +1775,11 @@ def _p2_work(tmp_path, main_body, *, publish_rc=0, native_rc=0):
         'phase() { echo "phase $1" >> "$OUT/events"; }\n'
         'python3() { echo "python3 $*" >> "$OUT/events"; [ "$2" = resolve ] && return 1; '
         f'[ "$2" = publish ] && return {publish_rc}; [ "$2" = get ] && printf "{{}}\\n" > "$4"; return 0; }}\n'
-        'timeout() { shift 3; "$@"; }\n'
+        'timeout() { echo "timeout $1 $2 $3" >> "$OUT/events"; shift 3; "$@"; }\n'
         'sha256sum() { printf "%064d  %s\\n" 0 "$1"; }\n'
         'make() { echo "make $* PROBE=${BET2428_PROBE-} ALL=${BET2428_PROBE_ALL-} '
-        'PREFIX=${BET2428_NATIVE_UPLOAD_PREFIX-} CORE=${BET2428_NATIVE_CORE_REFERENCE-} PWD=$PWD" >> "$OUT/events"; '
+        'PREFIX=${BET2428_NATIVE_UPLOAD_PREFIX-} CORE=${BET2428_NATIVE_CORE_REFERENCE-} '
+        'COMMIT=${BET2428_NATIVE_EXPECTED_COMMIT-} PWD=$PWD" >> "$OUT/events"; '
         f'[ "$3" = capture-guarded ] && return {native_rc}; return 0; }}\n'
         'uv() { echo "uv $*" >> "$OUT/events"; }\n'
         f"main() {{\n{main_body}\n}}\n{functions}\n"
@@ -1792,9 +1795,9 @@ def _p2_work(tmp_path, main_body, *, publish_rc=0, native_rc=0):
 @pytest.mark.parametrize("native_rc", [0, 1, 124, 137])
 def test_p2_guarded_rows_follow_core_publication_and_keep_its_exit(tmp_path, native_rc):
     """The guarded runner starts only after the core attempt is published: from the source tree, under observation,
-    with the native prefix and that attempt's complete.json, once the create readback is in its own capture folder.
-    Its exit (0 a witness, 1 a non-witness, 124 or 137 a cut) is recorded and uploaded at once, the Timeout rows still
-    follow, and the Job exits 0."""
+    with the native prefix, that attempt's complete.json and the build's commit, once the create readback is in its
+    own capture folder. Its exit (0 a witness, 1 a non-witness, 124 or 137 a cut) is recorded and uploaded at once,
+    the Timeout rows still follow, and the Job exits 0."""
     done, out, src, events = _p2_work(tmp_path, 'touch "$OUT/ok"; return 0', native_rc=native_rc)
     assert done.returncode == 0, done.stdout + done.stderr
     native = out / "schedule-probe-native"
@@ -1804,7 +1807,7 @@ def test_p2_guarded_rows_follow_core_publication_and_keep_its_exit(tmp_path, nat
                             f"created/{INTENT}.json {native}/job-created.json")
     guarded = events.index("make -C bench/schedule_probe capture-guarded CAPTURE_DIR=/scratch/out/schedule-probe-native "
                            "PROBE=1 ALL=1 PREFIX=gs://b/p2/native-captures/pod CORE=gs://b/p2/complete.json "
-                           f"PWD={src}/metarocq")
+                           f"COMMIT={F} PWD={src}/metarocq")
     timeout_rows = next(i for i, e in enumerate(events) if e.startswith("make -C bench/schedule_probe capture-timeout "))
     assert publish < readback < guarded < timeout_rows
     assert [i for i, e in enumerate(events) if e.startswith("make ")] == [guarded, timeout_rows]
@@ -1817,6 +1820,26 @@ def test_p2_guarded_rows_follow_core_publication_and_keep_its_exit(tmp_path, nat
     assert all(guarded < i < timeout_rows for i, _ in uploads)
     assert [e for e in events if e.startswith("phase ")][-4:] == [
         "phase upload", "phase native-rows", "phase optional-timeout-capture", "phase done"]
+
+
+def test_p2_native_rows_transfers_are_the_native_bounds(tmp_path):
+    """What native_capture's NATIVE_TAIL and TIMEOUT_NEED count of build.sh: after the guarded runner ends,
+    p2_native_rows makes exactly BUILD_UPLOADS uploads; and each download or upload of p2_native_rows and of
+    optional_timeout_capture's readback runs under native_capture.UPLOAD_TIMEOUT, so it ends within UPLOAD_SECONDS."""
+    from schedule_probe import native_capture as nc
+
+    done, out, _, events = _p2_work(tmp_path, 'touch "$OUT/ok"; return 0')
+    assert done.returncode == 0, done.stdout + done.stderr
+    guarded = next(i for i, e in enumerate(events) if e.startswith("make -C bench/schedule_probe capture-guarded "))
+    optional = events.index("phase optional-timeout-capture")
+    native_puts = [e for e in events[guarded:optional] if e.startswith("python3 /scratch/gcs.py put ")]
+    assert len(native_puts) == nc.BUILD_UPLOADS
+    start = events.index("phase native-rows")
+    transfers = [i for i, e in enumerate(events) if i > start and e.startswith(("python3 /scratch/gcs.py put ",
+                                                                                "python3 /scratch/gcs.py get "))]
+    # Both readback downloads, the native uploads, and optional_timeout_capture's six files (no report in this run).
+    assert len(transfers) == 1 + nc.BUILD_UPLOADS + 1 + 6
+    assert {events[i - 1] for i in transfers} == {" ".join(nc.UPLOAD_TIMEOUT)}
 
 
 def test_p2_failed_core_publication_runs_no_guarded_row(tmp_path):

@@ -2191,16 +2191,16 @@ NATIVE_CLOCK = {"error": None, "creation_epoch_floor": 0, "deadline_epoch_lower_
 
 @pytest.mark.parametrize("spare,allowed", [(1, True), (0, True), (-1, False)])
 def test_native_time_left_refuses_before_launch(tmp_path, monkeypatch, spare, allowed):
-    """capture_command's own start check: a guarded command starts when its 600 s, the 900 s upload margin and the
-    240 s Timeout reserve (the two C rows' 90 s each, plus 60 s) fit before the conservative deadline, exactly that
-    much left included; one second less leaves it unrun with the window's reason, and nothing runs."""
+    """capture_command's own start check: a guarded command starts when now + ROW_LIMIT + NATIVE_TAIL + TIMEOUT_NEED
+    is within the conservative deadline, exactly that much included; one second less leaves it unrun with the window's
+    reason, nothing runs, and none of its files is uploaded on its own (capture_guarded bundles them)."""
     from schedule_probe import native_capture as nc
     capture = tmp_path / "capture"
     capture.mkdir()
-    executed = []
+    executed, uploaded = [], []
     monkeypatch.setattr(nc, "memory_gate", lambda: dict(NATIVE_MEMORY_ALLOWED))
     monkeypatch.setattr(nc.time, "time_ns", lambda: 1_000_000_000_000)
-    monkeypatch.setattr(nc, "upload_file", lambda path, prefix: None)
+    monkeypatch.setattr(nc, "upload_file", lambda path, prefix: uploaded.append(path.name))
 
     def execute(root, folder, stem, env, command):
         executed.append(stem)
@@ -2210,39 +2210,91 @@ def test_native_time_left_refuses_before_launch(tmp_path, monkeypatch, spare, al
         (folder / (stem + ".limits.txt")).write_text("core_blocks=0\nas_bytes=25769803776\n")
         return 0
     monkeypatch.setattr(nc, "execute", execute)
-    # time_ns gives the start check's now = 1000; 1140 = 900 + 90 + 90 + 60.
-    clock = {"error": None, "creation_epoch_floor": 0, "deadline_epoch_lower_bound": 1000 + 600 + 1140 + spare}
+    # time_ns gives the start check's now = 1000.
+    clock = {"error": None, "creation_epoch_floor": 0,
+             "deadline_epoch_lower_bound": 1000 + 600 + nc.NATIVE_TAIL + nc.TIMEOUT_NEED + spare}
     spec = {"row": "P2-R5", "pb": "Conv", "sample": "main", "k": None, "off": False}
     record = nc.capture_command(tmp_path, capture, spec, {}, clock, "gs://bucket/native")
     window = record["window"]
-    assert (window["upload_margin_seconds"], window["remaining_seconds"]) == (1140, 600 + spare)
+    assert (window["whole_process_limit_seconds"], window["upload_margin_seconds"], window["remaining_seconds"]) == (
+        600, nc.NATIVE_TAIL + nc.TIMEOUT_NEED, 600 + spare)
     assert window["allowed"] is allowed
     assert executed == (["P2-R5-Conv"] if allowed else [])
     assert (record["state"], record["reason"]) == (("completed", None) if allowed else (
         "unrun", "unrun: whole-process limit does not fit before conservative deadline minus upload margin"))
+    assert uploaded == ([f"P2-R5-Conv{suffix}" for suffix in (".exit", ".limits.txt", ".record.json", ".stderr",
+                                                               ".stdout", ".sha256.txt")] if allowed else [])
 
 
-def test_native_timeout_reserve_is_the_c_rows_limits_plus_60(monkeypatch):
-    """The reserve is read from timeout_path, not copied: 240 s is its two C rows' 90 s limits plus 60 s, and a copy
-    of the module loaded while ROW_LIMITS gives the C rows other limits (and the F row another one) keeps exactly the
-    new C limits plus 60 s, and its command window then accepts that margin and refuses the old one."""
+def _native_copy(nc):
+    """native_capture executed again from its file into a module of its own, reading timeout_path as it is now."""
     import importlib.util
-    from schedule_probe import native_capture as nc
-    assert (nc.TIMEOUT_RESERVE, nc.COMMAND_MARGIN) == (240, 1140)
-    limits = {**nc.tp.ROW_LIMITS, nc.tp.C_ROWS[0]: 100, nc.tp.C_ROWS[1]: 130, nc.tp.F_ROW: 1}
-    monkeypatch.setattr(nc.tp, "ROW_LIMITS", limits)
-    spec = importlib.util.spec_from_file_location("native_capture_reserve_copy", nc.__file__)
+    spec = importlib.util.spec_from_file_location("native_capture_terms_copy", nc.__file__)
     copy = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(copy)
     assert copy.tp is nc.tp
-    assert (copy.TIMEOUT_RESERVE, copy.COMMAND_MARGIN) == (290, 1190)
-    assert copy.command_window(NATIVE_CLOCK, now=1000, margin=1190, reserve=290)["allowed"] is True
-    assert copy.command_window(NATIVE_CLOCK, now=1000, margin=1140, reserve=240)["reason"] == \
-        "unrun: missing or invalid upload margin"
+    return copy
+
+
+def test_native_time_terms_are_derived_from_timeout_path(monkeypatch):
+    """TIMEOUT_NEED and NATIVE_TAIL are computed, not copied. TIMEOUT_NEED = readback 30 + start 60 + three uploads
+    (source-sha256.txt and both AUTHORITY_FILES) of 30 + timeout_c_24's 90 + its seven receipt uploads of 30 +
+    timeout_c_40's 90 + the 900 s upload margin + 1 rounding second = 1471. NATIVE_TAIL = 5 KILL grace + (six own
+    uploads, one bundle, two final files, build.sh's four) of 30 + 30 local = 425. A copy of the module loaded while
+    timeout_path gives the C rows other limits, another margin, one more authority file or one more row file moves
+    TIMEOUT_NEED by exactly that much (the last C row's own uploads lie in the margin; the F and law rows not at all),
+    and its window accepts its own terms and refuses the module's."""
+    from schedule_probe import native_capture as nc
+    assert (nc.UPLOAD_SECONDS, nc.KILL_AFTER, nc.ROW_LIMIT) == (30, 5, 600)
+    assert nc.TIMEOUT_NEED == 30 + 60 + 3 * 30 + 90 + 7 * 30 + 90 + 900 + 1 == 1471
+    assert nc.NATIVE_TAIL == 5 + (6 + 1 + 2 + 4) * 30 + 30 == 425
+    tp = nc.tp
+    monkeypatch.setattr(tp, "ROW_LIMITS", {**tp.ROW_LIMITS, tp.C_ROWS[0]: 100, tp.C_ROWS[1]: 130, tp.F_ROW: 1,
+                                           tp.LAW_ROWS[0]: 1})
+    assert _native_copy(nc).TIMEOUT_NEED == 1471 + 10 + 40
+    monkeypatch.setattr(tp, "UPLOAD_MARGIN", 1000)
+    assert _native_copy(nc).TIMEOUT_NEED == 1471 + 10 + 40 + 100
+    monkeypatch.setattr(tp, "AUTHORITY_FILES", (*tp.AUTHORITY_FILES, "another-authority.json"))
+    assert _native_copy(nc).TIMEOUT_NEED == 1471 + 10 + 40 + 100 + 30
+    row_files = tp._row_files
+    monkeypatch.setattr(tp, "_row_files", lambda row, core_limit: row_files(row, core_limit) | {row + ".another"})
+    copy = _native_copy(nc)
+    assert copy.TIMEOUT_NEED == 1471 + 10 + 40 + 100 + 30 + 30
+    assert copy.NATIVE_TAIL == nc.NATIVE_TAIL
+    assert copy.command_window(NATIVE_CLOCK, now=1000, limit=600, tail=copy.NATIVE_TAIL,
+                               need=copy.TIMEOUT_NEED)["allowed"] is True
+    assert copy.command_window(NATIVE_CLOCK, now=1000, limit=600, tail=nc.NATIVE_TAIL,
+                               need=nc.TIMEOUT_NEED)["reason"] == "unrun: missing or invalid Timeout need"
+    # A row ordered before the last C row is waited for in full: the F row's 1 s and its nine receipt uploads (its
+    # seven row files, the added one and the receipt).
+    monkeypatch.setattr(tp, "ROWS", (tp.C_ROWS[0], tp.F_ROW, tp.C_ROWS[1], *tp.LAW_ROWS))
+    assert _native_copy(nc).TIMEOUT_NEED == copy.TIMEOUT_NEED + 1 + 9 * 30
+
+
+def test_native_transfer_bound_is_every_transfer_s(tmp_path, monkeypatch):
+    """UPLOAD_SECONDS is the bound of the command every native transfer and every C row receipt upload runs under:
+    timeout's TERM at 25 s and its KILL KILL_AFTER later; a guarded command is killed KILL_AFTER after ROW_LIMIT."""
+    import types
+    from schedule_probe import native_capture as nc
+    argv = []
+    fake = types.SimpleNamespace(run=lambda command, **kwargs: argv.append(command) or
+                                 types.SimpleNamespace(returncode=0))
+    monkeypatch.setattr(nc, "subprocess", fake)
+    monkeypatch.setattr(nc.tp, "subprocess", fake)
+    nc.upload_file(tmp_path / "a", "gs://b/native")
+    nc.download("gs://b/a", tmp_path / "a")
+    nc.tp._upload_file(tmp_path / "a", "gs://b/timeout")
+    assert [command[:4] for command in argv] == [nc.UPLOAD_TIMEOUT] * 3
+    assert nc.UPLOAD_TIMEOUT == ["timeout", "--foreground", f"--kill-after={nc.KILL_AFTER}",
+                                 str(nc.UPLOAD_SECONDS - nc.KILL_AFTER)]
+    command = nc.row_command(tmp_path, {"row": "P2-R5", "pb": "Conv", "sample": "main", "k": None, "off": False})
+    assert command[:4] == ["timeout", "--foreground", f"--kill-after={nc.KILL_AFTER}", str(nc.ROW_LIMIT)]
 
 
 @pytest.mark.parametrize("refusal", [None, "memory", "clock", "upload"])
 def test_native_command_guards_and_immediate_upload(tmp_path, monkeypatch, refusal):
+    """A started command, and one the memory gate or an earlier upload failure leaves unrun, uploads its own files and
+    receipt at once; one the time gate (here an unknown clock) refuses uploads nothing on its own."""
     from schedule_probe import native_capture as nc
     capture = tmp_path / "capture"
     capture.mkdir()
@@ -2268,9 +2320,13 @@ def test_native_command_guards_and_immediate_upload(tmp_path, monkeypatch, refus
                                 block_reason="earlier upload failed" if refusal == "upload" else None)
     assert result["state"] == ("completed" if refusal is None else "unrun")
     assert any(e == ("execute", "P2-R5-Conv") for e in events) == (refusal is None)
-    assert events[-1] == ("upload", "P2-R5-Conv.sha256.txt")
-    assert ("upload", "P2-R5-Conv.record.json") in events
-    assert ("upload", "P2-R5-Conv.stderr") in events
+    if refusal == "clock":
+        assert events == []
+        assert (capture / "P2-R5-Conv.sha256.txt").is_file()
+    else:
+        assert events[-1] == ("upload", "P2-R5-Conv.sha256.txt")
+        assert ("upload", "P2-R5-Conv.record.json") in events
+        assert ("upload", "P2-R5-Conv.stderr") in events
     command = result["command"]
     assert command[:5] == ["timeout", "--foreground", "--kill-after=5", "600", "prlimit"]
     assert "--as=25769803776" in command and "ulimit -c 0" in command[8]
@@ -2308,7 +2364,7 @@ def native_core(tmp_path, bucket, store, monkeypatch):
         nc.tp._require(name in store, f"download of {uri} failed (exit 1)")
         path.write_bytes(store[name])
     monkeypatch.setattr(nc, "download", download)
-    receipt = {"core_reference": NATIVE_CORE, "attempt": "core1", "error": None,
+    receipt = {"core_reference": NATIVE_CORE, "attempt": "core1", "commit": tpub.COMMIT, "error": None,
                "sha256": {"metarocq.tar.gz": hashlib.sha256(artifacts["metarocq.tar.gz"].read_bytes()).hexdigest(),
                           "schedule-probe/raw-sha256.txt": hashlib.sha256(raw.read_bytes()).hexdigest()}}
     return receipt, downloads
@@ -2316,7 +2372,8 @@ def native_core(tmp_path, bucket, store, monkeypatch):
 
 def native_runner(tmp_path, monkeypatch, bucket, store):
     """capture_guarded's H1 inputs: a create readback whose clock leaves time, memory under the start bound, D's
-    published core attempt and an upload log; returns (module, capture, environment, events, receipt)."""
+    published core attempt, its commit and an upload log; returns (module, capture, environment, events, receipt)."""
+    import test_publication as tpub
     from schedule_probe import native_capture as nc
     capture = tmp_path / "capture"
     capture.mkdir()
@@ -2332,7 +2389,7 @@ def native_runner(tmp_path, monkeypatch, bucket, store):
     events = []
     monkeypatch.setattr(nc, "upload_file", lambda path, prefix: events.append(("upload", path.name)))
     env = {"HOST": "H1", "P2_CAPTURE": "1", "BET2428_PROBE": "1", "BET2428_PROBE_ALL": "1",
-           "BET2428_NATIVE_CORE_REFERENCE": NATIVE_CORE,
+           "BET2428_NATIVE_CORE_REFERENCE": NATIVE_CORE, "BET2428_NATIVE_EXPECTED_COMMIT": tpub.COMMIT,
            "BET2428_NATIVE_UPLOAD_PREFIX": f"gs://theorem-build-io/{NATIVE_BUILD}/native-captures/pod"}
     return nc, capture, env, events, receipt
 
@@ -2367,13 +2424,14 @@ def write_native_witness(folder, stem, env, command, *, seconds=0.125):
 
 def test_native_checkpoint_records_the_published_core_attempt_and_uploads_no_archive(tmp_path, monkeypatch, bucket,
                                                                                      store):
+    import test_publication as tpub
     from schedule_probe import native_capture as nc
     capture = tmp_path / "capture"
     capture.mkdir()
     receipt, downloads = native_core(tmp_path, bucket, store, monkeypatch)
     events = []
     monkeypatch.setattr(nc, "upload_file", lambda path, prefix: events.append((path.name, prefix)))
-    assert nc.checkpoint(capture, NATIVE_CORE, "gs://b/native") == receipt
+    assert nc.checkpoint(capture, NATIVE_CORE, tpub.COMMIT, "gs://b/native") == receipt
     assert json.loads((capture / "before-native.json").read_text()) == receipt
     assert downloads == [NATIVE_CORE, NATIVE_HASHES]
     assert events == [(name, "gs://b/native") for name in ("core-complete.json", "core-sha256.txt", "before-native.json")]
@@ -2387,6 +2445,30 @@ def _complete_change(field, value):
         reference[field] = value(reference[field])
         store[key] = json.dumps(reference).encode()
     return change
+
+
+def _complete_edit(edit):
+    def change(store, env):
+        key = f"{NATIVE_BUILD}/complete.json"
+        reference = json.loads(store[key])
+        edit(reference)
+        store[key] = json.dumps(reference).encode()
+    return change
+
+
+#: Each way a complete.json can leave publication.check_reference's form for D's build.json and commit, as an edit of
+#: the reference publish wrote, with the refusal that names it.
+OTHER_COMMIT = "2" * 40
+REFERENCE_FORM_FAULTS = {
+    "no commit": (lambda ref: ref.pop("commit"), f"{NATIVE_CORE}: reference has another form"),
+    "another commit": (lambda ref: ref.update(commit=OTHER_COMMIT),
+                       f"{NATIVE_CORE}: reference is of commit {OTHER_COMMIT}, not {'1' * 40}"),
+    "build.json not listed": (lambda ref: ref.update(files=[f for f in ref["files"] if f != "build.json"]),
+                              f"{NATIVE_CORE}: reference has another form"),
+    "extra key": (lambda ref: ref.update(extra=1), f"{NATIVE_CORE}: reference has another form"),
+    "another format": (lambda ref: ref.update(format=2), f"{NATIVE_CORE}: reference has another form"),
+    "another marker": (lambda ref: ref.update(marker="plugin.json"), f"{NATIVE_CORE}: reference has another form"),
+}
 
 
 def _hashes_change(edit):
@@ -2405,7 +2487,16 @@ NATIVE_CORE_FAULTS = {
                          f"download of {NATIVE_CORE} failed (exit 1)"),
     "reference not JSON": (lambda store, env: store.update({f"{NATIVE_BUILD}/complete.json": b"not json\n"}),
                            "Expecting value: line 1 column 1 (char 0)"),
-    "another marker": (_complete_change("marker", lambda _: "plugin.json"), f"{NATIVE_CORE}: reference has another form"),
+    **{name: (_complete_edit(edit), reason) for name, (edit, reason) in REFERENCE_FORM_FAULTS.items()},
+    "expected commit unset": (lambda store, env: env.pop("BET2428_NATIVE_EXPECTED_COMMIT"),
+                              "missing expected build commit"),
+    "expected commit malformed": (lambda store, env: env.update(BET2428_NATIVE_EXPECTED_COMMIT="HEAD"),
+                                  f"{NATIVE_CORE}: expected commit 'HEAD' is not 40 lower-case hex"),
+    "archive not listed": (_complete_change("files", lambda files: [f for f in files if f != "metarocq.tar.gz"]),
+                           f"{NATIVE_CORE}: reference has another form"),
+    "raw hashes not listed": (_complete_change("files", lambda files: [
+        f for f in files if f != "schedule-probe/raw-sha256.txt"]),
+        f"{NATIVE_CORE}: attempt core1 lists no schedule-probe/raw-sha256.txt"),
     "unsafe attempt": (_complete_change("attempt", lambda _: "../core1"), f"{NATIVE_CORE}: reference has another form"),
     "core hashes not listed": (_complete_change("files", lambda files: [f for f in files if f != "core-sha256.txt"]),
                                f"{NATIVE_CORE}: attempt core1 lists no core-sha256.txt"),
@@ -2422,8 +2513,10 @@ NATIVE_CORE_FAULTS = {
 
 @pytest.mark.parametrize("fault", NATIVE_CORE_FAULTS)
 def test_native_missing_core_reference_leaves_every_command_unrun(tmp_path, monkeypatch, bucket, store, fault):
-    """A missing, unreadable or malformed core reference or core-sha256.txt blocks all 60 guarded commands as unrun
-    with that reason; none starts, before-native.json records the reason, and the reader accepts the unrun capture."""
+    """A missing, unreadable or malformed core reference or core-sha256.txt, or a reference that is not publication's
+    form of D's build.json and commit, blocks all 60 guarded commands as unrun with that reason; none starts,
+    before-native.json records the reason, the context records the expected commit, and the reader accepts the
+    unrun capture."""
     nc, capture, env, events, _ = native_runner(tmp_path, monkeypatch, bucket, store)
     change, reason = NATIVE_CORE_FAULTS[fault]
     change(store, env)
@@ -2439,6 +2532,8 @@ def test_native_missing_core_reference_leaves_every_command_unrun(tmp_path, monk
     assert len(records) == 60
     assert {(r["state"], r["reason"], r["exit"]) for r in records} == {("unrun", error, 125)}
     assert events.index(("upload", "before-native.json")) < events.index(("upload", "P2-R5-Conv.record.json"))
+    context = json.loads((capture / "native-context.json").read_text())
+    assert context["expected_commit"] == env.get("BET2428_NATIVE_EXPECTED_COMMIT")
     report = nc.read_capture(capture)
     assert len(report["commands"]) == 60
     assert {r["classification"] for r in report["commands"]} == {"unrun"}
@@ -2477,32 +2572,63 @@ def test_native_reader_verifies_the_recorded_core_reference(tmp_path, monkeypatc
         nc.read_capture(capture)
 
 
+@pytest.mark.parametrize("fault", [*REFERENCE_FORM_FAULTS, "context commit", "context commit absent"])
+def test_native_reader_refuses_a_receipt_made_from_a_malformed_reference(tmp_path, monkeypatch, bucket, store, fault):
+    """The reader applies publication.check_reference to the retained core-complete.json with the context's expected
+    commit: a hash-bound capture whose before-native.json receipt stands on a reference of another form, of another
+    commit, or on a context without the build's commit is refused with that reason."""
+    nc, capture, env, events, receipt = native_runner(tmp_path, monkeypatch, bucket, store)
+    monkeypatch.setattr(nc, "execute", lambda root, folder, stem, env, command:
+                        write_native_witness(folder, stem, env, command))
+    assert nc.capture_guarded(tmp_path, capture, env) == 0
+    assert nc.read_capture(capture)["report_triggers"] == []
+    assert json.loads((capture / "before-native.json").read_text()) == receipt
+    names = set(nc.tp._manifest(capture / "native-raw-sha256.txt"))
+    if fault.startswith("context"):
+        context = json.loads((capture / "native-context.json").read_text())
+        if fault == "context commit":
+            context["expected_commit"] = OTHER_COMMIT
+            reason = f"{NATIVE_CORE}: reference is of commit {'1' * 40}, not {OTHER_COMMIT}"
+        else:
+            del context["expected_commit"]
+            reason = "missing expected build commit"
+        (capture / "native-context.json").write_text(json.dumps(context))
+    else:
+        edit, reason = REFERENCE_FORM_FAULTS[fault]
+        retained = json.loads((capture / "core-complete.json").read_text())
+        edit(retained)
+        (capture / "core-complete.json").write_text(json.dumps(retained))
+    nc.tp._write_hashes(capture, names, "native-raw-sha256.txt")
+    with pytest.raises(nc.tp.Refused, match="^" + re.escape(reason) + "$"):
+        nc.read_capture(capture)
+
+
 ABSENT = object()
 
 
 @pytest.mark.parametrize("field,value,reason", [
-    ("upload_margin_seconds", 900, "missing or wrong upload margin"),
-    ("upload_margin_seconds", ABSENT, "missing or wrong upload margin"),
-    ("upload_margin_seconds", 1141, "missing or wrong upload margin"),
-    ("upload_margin_seconds", 1140.0, "missing or wrong upload margin"),
-    ("upload_margin_seconds", True, "missing or wrong upload margin"),
-    ("upload_margin_seconds", "1140", "missing or wrong upload margin"),
-    ("timeout_reserve_seconds", ABSENT, "missing or wrong Timeout reserve"),
-    ("timeout_reserve_seconds", 239, "missing or wrong Timeout reserve"),
-    ("timeout_reserve_seconds", True, "missing or wrong Timeout reserve"),
-    ("timeout_reserve_seconds", "240", "missing or wrong Timeout reserve"),
+    ("row_limit_seconds", ABSENT, "missing or wrong row limit"),
+    ("row_limit_seconds", 599, "missing or wrong row limit"),
+    ("row_limit_seconds", 600.0, "missing or wrong row limit"),
+    ("native_tail_seconds", ABSENT, "missing or wrong native tail"),
+    ("native_tail_seconds", 424, "missing or wrong native tail"),
+    ("native_tail_seconds", True, "missing or wrong native tail"),
+    ("timeout_need_seconds", ABSENT, "missing or wrong Timeout need"),
+    ("timeout_need_seconds", 240, "missing or wrong Timeout need"),
+    ("timeout_need_seconds", 1470, "missing or wrong Timeout need"),
+    ("timeout_need_seconds", "1471", "missing or wrong Timeout need"),
 ])
-def test_native_reader_requires_the_recorded_margin_and_timeout_reserve(tmp_path, monkeypatch, bucket, store, field,
-                                                                        value, reason):
-    """capture_guarded records the 1,140 s total margin and the 240 s Timeout reserve in native-context.json;
-    read_capture refuses a hash-bound context with the old 900 s margin, without the reserve, or with any other
-    value of either."""
+def test_native_reader_requires_the_recorded_time_terms(tmp_path, monkeypatch, bucket, store, field, value, reason):
+    """capture_guarded records the start rule's three terms in native-context.json: ROW_LIMIT 600, NATIVE_TAIL 425
+    and TIMEOUT_NEED 1471; read_capture refuses a hash-bound context without one of them, or with another value."""
     nc, capture, env, events, receipt = native_runner(tmp_path, monkeypatch, bucket, store)
     monkeypatch.setattr(nc, "execute", lambda root, folder, stem, env, command:
                         write_native_witness(folder, stem, env, command))
     assert nc.capture_guarded(tmp_path, capture, env) == 0
     context = json.loads((capture / "native-context.json").read_text())
-    assert (context["upload_margin_seconds"], context["timeout_reserve_seconds"]) == (1140, 240)
+    assert (context["row_limit_seconds"], context["native_tail_seconds"], context["timeout_need_seconds"]) == (
+        600, 425, 1471)
+    assert "upload_margin_seconds" not in context and "timeout_reserve_seconds" not in context
     assert nc.read_capture(capture)["report_triggers"] == []
     names = set(nc.tp._manifest(capture / "native-raw-sha256.txt"))
     if value is ABSENT:
@@ -2513,6 +2639,255 @@ def test_native_reader_requires_the_recorded_margin_and_timeout_reserve(tmp_path
     nc.tp._write_hashes(capture, names, "native-raw-sha256.txt")
     with pytest.raises(nc.tp.Refused, match="^" + re.escape(reason) + "$"):
         nc.read_capture(capture)
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("window of the 1,140 s margin", "native time-left receipt mismatch"),
+    ("refused window", "native command started without proved guards"),
+])
+def test_native_reader_refuses_a_completed_command_outside_the_rule(tmp_path, monkeypatch, bucket, store, case,
+                                                                     reason):
+    """A completed command whose recorded start check fails the rule is refused: one checked at second 12000 under
+    c8ed4542's 1,140 s margin (allowed there, refused by 600 + NATIVE_TAIL + TIMEOUT_NEED), or one whose recorded
+    window under the rule itself is refused, each with its record and receipts rehashed."""
+    nc, capture, env, events, receipt = native_runner(tmp_path, monkeypatch, bucket, store)
+    monkeypatch.setattr(nc, "execute", lambda root, folder, stem, env, command:
+                        write_native_witness(folder, stem, env, command))
+    assert nc.capture_guarded(tmp_path, capture, env) == 0
+    raw = set(nc.tp._manifest(capture / "native-raw-sha256.txt"))
+    stem = "P2-R5-Conv"
+    record = json.loads((capture / (stem + ".record.json")).read_text())
+    assert record["state"] == "completed"
+    clock = record["window"]["clock"]
+    if case == "refused window":
+        window = nc.command_window(clock, now=12000, limit=nc.ROW_LIMIT, tail=nc.NATIVE_TAIL, need=nc.TIMEOUT_NEED)
+        assert window["allowed"] is False
+    else:
+        window = nc.tp.row_window(clock, now=12000, limit=600, margin=1140)
+        assert window["allowed"] is True
+    record["window"] = window
+    nc.tp._write_json(capture / (stem + ".record.json"), record)
+    nc.tp._write_hashes(capture, {stem + suffix for suffix in (".stdout", ".stderr", ".exit", ".record.json",
+                                                                ".limits.txt")}, stem + ".sha256.txt")
+    nc.tp._write_hashes(capture, raw, "native-raw-sha256.txt")
+    with pytest.raises(nc.tp.Refused, match="^" + re.escape(reason) + "$"):
+        nc.read_capture(capture)
+
+
+#: The Job's conservative end in native_runner's clock (creation at second 0).
+NATIVE_END = NATIVE_CLOCK["deadline_epoch_lower_bound"]
+#: Transfers before the first start check: build.sh's readback download, the checkpoint's two downloads and three
+#: uploads, then native-context.json and job-created.json.
+NATIVE_HEAD_TRANSFERS = 8
+
+
+def native_phase(tmp_path, monkeypatch, bucket, store, *, start, transfer, run, memory=True, fail_from=None):
+    """D's native phase on an advancing clock from p2_native_rows's start at second ``start``: build.sh's readback
+    download, then capture_guarded with its own downloads, uploads and commands. Each transfer takes ``transfer`` s and
+    each started command ``run`` s; with ``memory`` False the memory gate refuses every start, and from second
+    ``fail_from`` each upload fails after its full time. Returns (module, capture, the clock's one-element list of
+    seconds, the names uploaded); the caller adds p2_native_rows's uploads after the runner."""
+    nc, capture, env, _, _ = native_runner(tmp_path, monkeypatch, bucket, store)
+    now, uploaded, bucket_download = [start], [], nc.download
+    monkeypatch.setattr(nc.time, "time_ns", lambda: now[0] * 10**9)
+
+    def download(uri, path):
+        now[0] += transfer
+        bucket_download(uri, path)
+
+    def upload(path, prefix):
+        now[0] += transfer
+        nc.tp._require(fail_from is None or now[0] < fail_from, f"native evidence upload failed: {path.name} (exit 124)")
+        uploaded.append(path.name)
+
+    def execute(root, folder, stem, env, command):
+        now[0] += run
+        return write_native_witness(folder, stem, env, command)
+    monkeypatch.setattr(nc, "download", download)
+    monkeypatch.setattr(nc, "upload_file", upload)
+    monkeypatch.setattr(nc, "execute", execute)
+    if not memory:
+        monkeypatch.setattr(nc, "memory_gate", lambda: {
+            "source": "/sys/fs/cgroup/memory.current", "memory_current_bytes": 40 * 2**30, "read_error": None,
+            "cap_bytes": nc.CAP_BYTES, "max_current_bytes": nc.MAX_CURRENT, "allowed": False,
+            "reason": "memory start refused: memory.current exceeds 32 GiB"})
+    now[0] += transfer
+    if fail_from is None:
+        nc.capture_guarded(tmp_path, capture, env)
+    else:
+        with pytest.raises(nc.tp.Refused, match="^native evidence upload failed: "):
+            nc.capture_guarded(tmp_path, capture, env)
+    return nc, capture, now, uploaded
+
+
+def timeout_rows(tmp_path, monkeypatch, nc, now, *, transfer):
+    """optional_timeout_capture right after the native phase: its readback download and TIMEOUT_START_SECONDS, then
+    timeout_path.capture_timeout itself on the same clock, each receipt upload taking ``transfer`` s and each row
+    that starts its whole ROW_LIMITS (with its core-limit file, so its receipt has the most files). Returns every
+    row's record."""
+    tp = nc.tp
+    capture = tmp_path / "timeout"
+    capture.mkdir()
+    (capture / "job-created.json").write_text("{}\n")  # build.sh's readback download, which capture_timeout uploads
+    (tmp_path / "memory.current").write_text("0\n")
+    gate = tp.memory_gate(tmp_path / "memory.current")
+
+    def upload(path, prefix):
+        now[0] += transfer
+
+    def execute(folder, row, env, command):
+        now[0] += tp.ROW_LIMITS[row]
+        for suffix, text in ((".stdout", ""), (".stderr", ""), (".core-limit.txt", "0\n")):
+            (folder / (row + suffix)).write_text(text)
+        return 0
+    monkeypatch.setattr(tp, "_upload_file", upload)
+    monkeypatch.setattr(tp, "_execute_row", execute)
+    monkeypatch.setattr(tp, "memory_gate", lambda: dict(gate))
+    now[0] += transfer + nc.TIMEOUT_START_SECONDS
+    tp.capture_timeout(Path(__file__).resolve().parents[1], capture, {
+        "BET2428_PROBE": "1", "BET2428_PROBE_ALL": "1", "BET2428_TIMEOUT_UPLOAD_PREFIX": "gs://b/timeout-captures/pod",
+        "BET2428_TIMEOUT_DEADLINE_SECONDS": "14400", "BET2428_JOB_NAME": "job", "BET2428_INTENT": "0123456789ab"})
+    return {row: json.loads((capture / (row + ".record.json")).read_text()) for row in tp.ROWS}
+
+
+@pytest.mark.parametrize("case", ["early", "admitted at the edge", "refused at the edge", "last second", "review",
+                                  "review at the edge", "memory refused", "uploads failing"])
+def test_native_phase_leaves_the_timeout_rows_their_need(tmp_path, monkeypatch, bucket, store, case):
+    """The whole native phase on an advancing clock, uploads at their full bound (30 s) and each started command at
+    its full bound (600 s and the 5 s KILL grace), ends with at least TIMEOUT_NEED of the Job left, and then both C
+    rows pass timeout_path.row_window and run in the actual capture_timeout. Start times: the Job's start, the last
+    second at which the first command is admitted and the next one, and the last second at which the phase can still
+    leave TIMEOUT_NEED (no command starts; it leaves exactly that). The review's case: the phase starts at 12,630 s,
+    uploads take 10 s and a started command (P2-R5-Conv) its full 600 s; also at the second that admits P2-R5-Conv.
+    A memory gate that refuses every start, and uploads that fail from second 3000, stay inside the same bound. Every
+    command from the first time refusal on uploads nothing on its own, and the reader gives the same result from
+    exactly the uploaded files (the bundle in place of their per-command files) as from the capture folder."""
+    from schedule_probe import native_capture as nc
+    review = case.startswith("review")
+    transfer = 10 if review else nc.UPLOAD_SECONDS
+    run = nc.ROW_LIMIT if review else nc.ROW_LIMIT + nc.KILL_AFTER
+    head = NATIVE_HEAD_TRANSFERS * transfer
+    if case == "review":
+        start = 12630
+    elif case in ("early", "memory refused", "uploads failing"):
+        start = 0
+    elif case == "last second":
+        # No command starts: the head, the bundle, the final files and build.sh's uploads, then exactly TIMEOUT_NEED.
+        start = NATIVE_END - nc.TIMEOUT_NEED - (NATIVE_HEAD_TRANSFERS + 1 + len(nc.FINAL_FILES)
+                                                + nc.BUILD_UPLOADS) * transfer
+    else:
+        # The last start check that admits a command, or the next second.
+        start = NATIVE_END - nc.ROW_LIMIT - nc.NATIVE_TAIL - nc.TIMEOUT_NEED - head + (case == "refused at the edge")
+    nc, capture, now, uploaded = native_phase(tmp_path, monkeypatch, bucket, store, start=start, transfer=transfer,
+                                              run=run, memory=case != "memory refused",
+                                              fail_from=3000 if case == "uploads failing" else None)
+    runner_end = now[0]
+    assert runner_end + nc.tp.UPLOAD_MARGIN + sum(nc.tp.ROW_LIMITS[r] for r in nc.tp.C_ROWS) <= NATIVE_END, \
+        f"the guarded runner from phase start {start} ended at second {runner_end} of {NATIVE_END}"
+    now[0] += nc.BUILD_UPLOADS * transfer  # p2_native_rows's uploads once the runner has ended
+    end = now[0]
+    assert NATIVE_END - end >= nc.TIMEOUT_NEED
+    records = json.loads((capture / "native-report.json").read_text())["commands"]
+    assert len(records) == 60 and records[0]["window"]["checked_epoch_ceil"] == start + head
+    started = [nc.stem_for(r["spec"]) for r in records if r["state"] == "completed"]
+    first_refused = next((i for i, r in enumerate(records) if not r["window"]["allowed"]), len(records))
+    deferred = [nc.stem_for(r["spec"]) for r in records[first_refused:]]
+    suffixes = (".stdout", ".stderr", ".exit", ".record.json", ".limits.txt", ".sha256.txt")
+    assert {stem + suffix for stem in deferred for suffix in suffixes} & set(uploaded) == set()
+    if case == "uploads failing":
+        assert started and not deferred and nc.UNRUN_BUNDLE not in uploaded
+    else:
+        assert (nc.UNRUN_BUNDLE in uploaded) == bool(deferred)
+    if case in ("admitted at the edge", "review at the edge"):
+        assert (started, len(deferred)) == (["P2-R5-Conv"], 59)
+    elif case in ("refused at the edge", "last second", "review"):
+        assert (started, len(deferred)) == ([], 60)
+    elif case == "memory refused":
+        assert (started, deferred) == ([], [])
+    elif case == "early":
+        assert started and deferred
+    if case == "last second":
+        assert NATIVE_END - end == nc.TIMEOUT_NEED
+    rows = timeout_rows(tmp_path, monkeypatch, nc, now, transfer=transfer)
+    for row in nc.tp.C_ROWS:
+        assert (rows[row]["state"], rows[row]["window"]["allowed"]) == ("completed", True), rows[row]["window"]
+    local = nc.read_capture(capture)
+    if case != "uploads failing":
+        download = tmp_path / "download"
+        download.mkdir()
+        for name in uploaded:
+            (download / name).write_bytes((capture / name).read_bytes())
+        assert nc.read_capture(download) == local
+
+
+def _bundle(path, members):
+    """A tar at ``path`` of (name, bytes or a symlink target given as ("link", target)) members, in order."""
+    import io
+    import tarfile
+    with tarfile.open(path, "w") as bundle:
+        for name, data in members:
+            info = tarfile.TarInfo(name)
+            if isinstance(data, tuple):
+                info.type, info.linkname = tarfile.SYMTYPE, data[1]
+                bundle.addfile(info)
+            else:
+                info.size = len(data)
+                bundle.addfile(info, io.BytesIO(data))
+
+
+@pytest.mark.parametrize("tamper", ["none", "bundle unbound", "member altered", "member unlisted", "member in a folder",
+                                    "member repeated", "member a link", "bundle absent"])
+def test_native_reader_reads_the_unrun_bundle_only_under_the_raw_inventory(tmp_path, monkeypatch, bucket, store,
+                                                                         tamper):
+    """With an unknown Job clock every command is deferred: the uploaded files hold no per-command file, only
+    native-unrun.tar, and the reader reads its members as the files of their names. Each member must be one plain
+    top-level file whose bytes have its native-raw-sha256.txt digest, and the bundle itself must be hash-bound and
+    present; each other bundle is refused with its reason."""
+    import tarfile
+    nc, capture, env, events, _ = native_runner(tmp_path, monkeypatch, bucket, store)
+    clock = {"error": "readback unavailable", "job": "job", "intent": "0123456789ab"}
+    monkeypatch.setattr(nc.tp, "job_clock", lambda *args, **kwargs: clock)
+    monkeypatch.setattr(nc, "execute", lambda *args: pytest.fail("a command started on an unknown clock"))
+    assert nc.capture_guarded(tmp_path, capture, env) == 1
+    uploaded = [name for _, name in events]
+    assert [name for name in uploaded if name.startswith(("P2-", "B09", "B10"))] == []
+    assert uploaded[-3:] == [nc.UNRUN_BUNDLE, *nc.FINAL_FILES]
+    download = tmp_path / "download"
+    download.mkdir()
+    for name in uploaded:
+        (download / name).write_bytes((capture / name).read_bytes())
+    local = nc.read_capture(capture)
+    assert {r["classification"] for r in local["commands"]} == {"unrun"} and len(local["commands"]) == 60
+    raw = nc.tp._manifest(download / "native-raw-sha256.txt")
+    with tarfile.open(download / nc.UNRUN_BUNDLE) as bundle:
+        members = [(m.name, bundle.extractfile(m).read()) for m in bundle.getmembers()]
+    assert sorted(name for name, _ in members) == sorted(n for n in raw if n.startswith(("P2-", "B09", "B10")))
+    stderr = "P2-R5-Conv.stderr"
+    changed = {"member altered": [(stderr, b"another reason\n") if n == stderr else (n, d) for n, d in members],
+               "member unlisted": [*members, ("extra.txt", b"x\n")],
+               "member in a folder": [("sub/" + n, d) if n == stderr else (n, d) for n, d in members],
+               "member repeated": [*members, (stderr, dict(members)[stderr])],
+               "member a link": [(n, ("link", "/etc/passwd")) if n == stderr else (n, d) for n, d in members],
+               "bundle unbound": members[::-1]}.get(tamper)
+    reason = {"member altered": f"{stderr}: native unrun bundle differs from raw inventory",
+              "member unlisted": "extra.txt: native unrun bundle differs from raw inventory",
+              "member in a folder": f"native unrun bundle member 'sub/{stderr}' is not one plain file",
+              "member repeated": f"native unrun bundle member '{stderr}' is not one plain file",
+              "member a link": f"native unrun bundle member '{stderr}' is not one plain file",
+              "bundle unbound": "native unrun bundle is not hash-bound"}.get(tamper)
+    if changed is not None:
+        _bundle(download / nc.UNRUN_BUNDLE, changed)
+        if tamper != "bundle unbound":
+            raw[nc.UNRUN_BUNDLE] = hashlib.sha256((download / nc.UNRUN_BUNDLE).read_bytes()).hexdigest()
+            (download / "native-raw-sha256.txt").write_text("".join(f"{d}  {n}\n" for n, d in sorted(raw.items())))
+    elif tamper == "bundle absent":
+        (download / nc.UNRUN_BUNDLE).unlink()
+        reason = next(n for n in raw if not (download / n).exists()) + ": listed native raw file is absent"
+    if reason is None:
+        assert nc.read_capture(download) == local
+    else:
+        with pytest.raises(nc.tp.Refused, match="^" + re.escape(reason) + "$"):
+            nc.read_capture(download)
 
 
 
@@ -2582,6 +2957,82 @@ def test_native_guarded_capture_manifest_and_fixture_inputs():
         assert removed not in fixtures and removed not in harness
 
 
+def _split_depth0(text, separator):
+    """``text`` cut at each ``separator`` that stands outside every parenthesis, bracket and brace."""
+    parts, depth, start, i = [], 0, 0, 0
+    while i < len(text):
+        if text[i] in "([{":
+            depth += 1
+        elif text[i] in ")]}":
+            depth -= 1
+        elif depth == 0 and text.startswith(separator, i):
+            parts.append(text[start:i])
+            i = start = i + len(separator)
+            continue
+        i += 1
+    return [*parts, text[start:]]
+
+
+def _unwrap(text):
+    """``text`` without one pair of parentheses that encloses all of it, or ``text`` itself."""
+    depth = 0
+    for i, char in enumerate(text):
+        depth += (char == "(") - (char == ")")
+        if depth == 0:
+            return text[1:-1] if i == len(text) - 1 and i > 0 else text
+    return text
+
+
+def _record_field_arities(interface, record):
+    """The argument count of each function-typed field of ``type record = { ... }`` in an extracted ``.mli``: the
+    arrows outside parentheses in the field's type, once its own outer parentheses are removed."""
+    match = re.search(rf"^type {re.escape(record)} = \{{(.*?)\}}", interface, re.M | re.S)
+    assert match, f"no record type {record}"
+    arities = {}
+    for field in filter(str.strip, _split_depth0(match.group(1), ";")):
+        name, type_text = (part.strip() for part in field.split(":", 1))
+        arities[name] = len(_split_depth0(_unwrap(type_text), "->")) - 1
+    return arities
+
+
+def _ocaml_code(text):
+    """``text`` with every (nested) OCaml comment blanked out, its newlines kept, so line numbers stay."""
+    out, depth, i = [], 0, 0
+    while i < len(text):
+        step = 2 if text.startswith("(*", i) or (depth and text.startswith("*)", i)) else 1
+        if step == 2:
+            depth += 1 if text[i] == "(" else -1
+        chunk = text[i:i + step]
+        out.append(chunk if step == 1 and not depth else re.sub(r"[^\n]", " ", chunk))
+        i += step
+    return "".join(out)
+
+
+def test_native_harness_oracle_lambdas_take_every_extracted_argument():
+    """C's real extracted ``conv_oracle`` (``pCUICTypeCheckerEta.mli``, pinned by ``test_probe_patch``) gives the
+    record field ``oracle_conv`` 8 arguments and ``oracle_conv_bounded`` 10, the erased typing witnesses included.
+    Every use of either field in a harness ``.ml`` under ``bench/schedule_probe`` must be ``FIELD = (fun P1 .. Pn ->``
+    with exactly that many parameters before the body; any other form of use is refused, not passed."""
+    import test_probe_patch as tpp
+    interface_path = tpp.CANDIDATE_SRC / "pCUICTypeCheckerEta.mli"
+    interface = interface_path.read_bytes()
+    assert hashlib.sha256(interface).hexdigest() == tpp.CANDIDATE_SHA256["pCUICTypeCheckerEta.mli"]
+    arities = _record_field_arities(interface.decode(), "conv_oracle")
+    assert arities == {"oracle_conv": 8, "oracle_conv_bounded": 10}
+    field = re.compile(r"\b(" + "|".join(sorted(arities, key=len, reverse=True)) + r")\b")
+    lam = re.compile(r"\s*=\s*\(fun((?:\s+[a-z_][A-Za-z0-9_']*)+)\s*->")
+    sites = {}
+    for path in sorted((Path(__file__).resolve().parent / "schedule_probe").glob("*.ml")):
+        text = _ocaml_code(path.read_text())
+        for use in field.finditer(text):
+            where = f"{path.name}:{text.count(chr(10), 0, use.start()) + 1}"
+            fun = lam.match(text, use.end())
+            assert fun, f"{where}: {use.group(1)} is used in a form other than `= (fun ... ->`"
+            sites[where] = (use.group(1), len(fun.group(1).split()))
+    assert sites, "no harness use of a conv_oracle field"
+    assert {where: arity for where, (name, arity) in sites.items() if arity != arities[name]} == {}
+
+
 @pytest.mark.parametrize("k", [None, 0, 128])
 def test_native_search_never_invents_positive_k(k):
     w = PortfolioLines(capture=True)
@@ -2623,25 +3074,28 @@ def test_native_runner_roundtrip_and_missing_receipt_refusal(tmp_path, monkeypat
         nc.read_capture(capture)
 
 
-@pytest.mark.parametrize("clock,margin,reserve,reason", [
-    (NATIVE_CLOCK, 1140, 240, None),
-    ({"error": "unreadable"}, 1140, 240, "unrun: unreadable"),
-    ({"error": None}, 1140, 240, "unrun: noninteger clock bound"),
-    (NATIVE_CLOCK, None, 240, "unrun: missing or invalid upload margin"),
-    (NATIVE_CLOCK, 900, 240, "unrun: missing or invalid upload margin"),
-    (NATIVE_CLOCK, 1141, 240, "unrun: missing or invalid upload margin"),
-    (NATIVE_CLOCK, True, 240, "unrun: missing or invalid upload margin"),
-    (NATIVE_CLOCK, "1140", 240, "unrun: missing or invalid upload margin"),
-    (NATIVE_CLOCK, 1140, None, "unrun: missing or invalid Timeout reserve"),
-    (NATIVE_CLOCK, 1140, 239, "unrun: missing or invalid Timeout reserve"),
-    (NATIVE_CLOCK, 1140, True, "unrun: missing or invalid Timeout reserve"),
-    (NATIVE_CLOCK, 1140, "240", "unrun: missing or invalid Timeout reserve"),
+@pytest.mark.parametrize("clock,terms,reason", [
+    (NATIVE_CLOCK, {}, None),
+    ({"error": "unreadable"}, {}, "unrun: unreadable"),
+    ({"error": None}, {}, "unrun: noninteger clock bound"),
+    (NATIVE_CLOCK, {"limit": None}, "unrun: missing or invalid row limit"),
+    (NATIVE_CLOCK, {"limit": 599}, "unrun: missing or invalid row limit"),
+    (NATIVE_CLOCK, {"limit": 600.0}, "unrun: missing or invalid row limit"),
+    (NATIVE_CLOCK, {"tail": None}, "unrun: missing or invalid native tail"),
+    (NATIVE_CLOCK, {"tail": 424}, "unrun: missing or invalid native tail"),
+    (NATIVE_CLOCK, {"tail": True}, "unrun: missing or invalid native tail"),
+    (NATIVE_CLOCK, {"tail": "425"}, "unrun: missing or invalid native tail"),
+    (NATIVE_CLOCK, {"need": None}, "unrun: missing or invalid Timeout need"),
+    (NATIVE_CLOCK, {"need": 240}, "unrun: missing or invalid Timeout need"),
+    (NATIVE_CLOCK, {"need": 1472}, "unrun: missing or invalid Timeout need"),
+    (NATIVE_CLOCK, {"need": "1471"}, "unrun: missing or invalid Timeout need"),
 ])
-def test_native_unknown_bound_or_margin_leaves_unrun(clock, margin, reserve, reason):
-    """Only the 1,140 s total margin with the 240 s reserve opens a window; any other margin or reserve (absent,
-    another int, a bool, a string) or an unknown bound leaves the command unrun with that reason."""
+def test_native_unknown_bound_or_term_leaves_unrun(clock, terms, reason):
+    """Only ROW_LIMIT 600, NATIVE_TAIL 425 and TIMEOUT_NEED 1471 open a window; any other value of one (absent,
+    another int, a float, a bool, a string, c8ed4542's 240 s reserve) or an unknown bound leaves the command unrun
+    with that reason."""
     from schedule_probe import native_capture as nc
-    window = nc.command_window(clock, now=1000, margin=margin, reserve=reserve)
+    window = nc.command_window(clock, now=1000, **{"limit": 600, "tail": 425, "need": 1471, **terms})
     assert (window["allowed"], window["reason"]) == (reason is None, reason)
 
 
