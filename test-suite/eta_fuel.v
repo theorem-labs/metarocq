@@ -12,7 +12,7 @@
    3. the printers print it as a refusal for lack of fuel, never as "Type error:" (the plugin's
       [print_env_error], used by [infer_and_print_template_program], and [string_of_env_error]);
    4. the conversion's fuel recursion at an empty fuel answers [ConvNotEnoughFuel "isconv_full"]
-      ([isconv_full_fuel FuelO], for any arguments).
+      ([isconv_full_fuel rfu FuelO], for any reduction fuel [rfu] and arguments).
    The default fuel is checked to be non-empty ([PCUICFuelEta.default_fuel_step]). The machine runs inside a
    section on an abstract environment and an abstract well-typedness proof: it never reads them on this
    term (no constant, no variable), so the computation does not depend on them. *)
@@ -119,14 +119,14 @@ Example eta_fuel_conv_message :
   = "The eta-conversion checker ran out of fuel in isconv_full (a refusal for lack of fuel, not a conversion failure).".
 Proof. reflexivity. Qed.
 
-(** 4. The conversion at an empty fuel: the out-of-fuel answer, for any arguments. *)
+(** 4. Empty conversion fuel: the out-of-fuel answer, for any reduction fuel and arguments. *)
 Section ConvFuel.
   Context {cf : checker_flags} {nor : normalizing_flags} (X_type : abstract_env_impl) (X : X_type.π2.π1)
     {reduce_factsE : PCUICSafeReduceEta.ReduceTypedFactsE}
     {conv_factsE : PCUICSafeConversionEtaFacts.ConvTypedFactsE}.
 
-  Lemma eta_fuel_conv_out cc wc Γ t1 π1 f1 h1 t2 π2 f2 h2 leq hx hv1 hv2 hwf1 hwf2 :
-    match PCUICSafeConversionEta.isconv_full_fuel X_type X cc wc FuelO PCUICSafeConversionEtaK4.Reduction
+  Lemma eta_fuel_conv_out cc wc rfu Γ t1 π1 f1 h1 t2 π2 f2 h2 leq hx hv1 hv2 hwf1 hwf2 :
+    match PCUICSafeConversionEta.isconv_full_fuel X_type X cc wc rfu FuelO PCUICSafeConversionEtaK4.Reduction
             Γ t1 π1 f1 h1 t2 π2 f2 h2 leq hx hv1 hv2 hwf1 hwf2 I I I with
     | PCUICSafeConversionEta.Error e => conv_error_fuel e
     | PCUICSafeConversionEta.Success _ => None

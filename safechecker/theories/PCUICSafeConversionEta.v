@@ -17,22 +17,22 @@
      ∥ ClosedBodies Σ ∥]; imported LAST. No normalisation premise (BET-64 FUEL): the
      conversion ([isconv_full_fuel]) and the machine terminate by fuel ([PCUICFuelEta]).
   - REDUCE (EtaReduce, entries 06:58Z and 07:35Z; BET-64 FUEL): the bridge PCUICSafeReduceEtaBridge
-     over PCUICSafeReduceEta (base PCUICPosition.stack, welltypedE): [reduce_args_E flags X_type X
-     Γ t args h : option (term × list term)] ([None]: the machine's fuel ran out) with [h : forall
+     over PCUICSafeReduceEta (base PCUICPosition.stack, welltypedE): [reduce_args_E_with flags X_type X
+     rfu Γ t args h : option (term × list term)] ([None]: the supplied fuel ran out) with [h : forall
      Σ, abstract_env_ext_rel X Σ -> welltypedE Σ Γ (PCUICPosition.zip (t, PCUICPosition.appstack
-     args []))]; facts [reduce_args_E_sound/_whnf/_isred/_Req/_spec] on an answer [Some (t', args')],
-     [reduce_stack_app_only], [app_only_zip], [stack_context_appstack_bridge],
-     [zipp_appstack_bridge], [reduce_stack_vass], [reduce_args_E_vass], and (07:35Z, statement
+     args []))]; facts [reduce_args_E_with_sound/_whnf/_isred/_Req/_spec] on an answer [Some (t', args')],
+     [reduce_stack_with_app_only], [app_only_zip], [stack_context_appstack_bridge],
+     [zipp_appstack_bridge], [reduce_stack_with_vass], [reduce_args_E_with_vass], and (07:35Z, statement
      change) [stack_position_appstack_bridge args args'] = an iff between the two positionR
      orders on [appstack args' []]/[appstack args []]; the named E-facts hypothesis is the class
      instance [reduce_factsE : ReduceTypedFactsE] (a Prop: the nine GENUINE fields of
      [ReduceTypedFacts] at [welltypedE]); the machine's [ReduceTypedFacts welltypedE wf_extE] is
      the bridge's instance [reduce_typed_facts_E], built from it and six proved fields;
      [reduce_env_facts_E : ReduceEnvFacts welltypedE wf_extE] is PROVED in the bridge. The
-     other E use of the machine is [reduce_termE] below = [PCUICSafeReduceEta.reduce_term
-     (wt := welltypedE) (wfP := wf_extE)] (an [option term]). The conversion calls reduction
-     ONLY through these (plan rev 14 "B3 conditions"); an empty fuel of the machine answers
-     [ConvNotEnoughFuel].
+     other E use of the machine is [reduce_termE] below = [PCUICSafeReduceEta.reduce_term_with
+     (wt := welltypedE) (wfP := wf_extE)] at the same supplied reduction fuel (an [option term]).
+     The conversion calls reduction ONLY through these (plan rev 14 "B3 conditions");
+     an empty fuel of the machine answers [ConvNotEnoughFuel].
    - POSITION (EtaPosK4, entries 06:48Z and 07:39Z, @ 240372c9): plan I7 rev 12-15 Coq text
      verbatim ([wf_stack], [eta_run], [drop_eta_run], [eta_virtuals], [eta_rename],
      [decompose_stack_eta], [zipp_eta], [stack_entry_context_eta se below], [stack_context_eta],
@@ -135,11 +135,11 @@ Qed.
 
 (** * Conversion for PCUIC with η, terminating by fuel
 
-  Following PCUICSafeReduce, the step function [_isconv] makes every recursive call on an
+  Following PCUICSafeReduce, the step function [_isconv_fuel] makes every recursive call on an
   [R]-smaller state (the [R] premise of [Aux]). The recursion itself, [isconv_full_fuel],
-  is structural on a [fuel] ([PCUICFuelEta], BET-64 FUEL); an empty fuel is the refusal
-  [ConvNotEnoughFuel], and every entry ([isconv_full]) starts from [default_fuel]
-  (2^62 units). No normalisation premise is needed.
+  is structural on a conversion [fuel] ([PCUICFuelEta], BET-64 FUEL); every reducer entry
+  restarts the supplied reduction fuel. Empty fuel is the refusal [ConvNotEnoughFuel].
+  The full entries specialize both fuels to [default_fuel] (2^62 units), without a normalisation premise.
 
  *)
 
@@ -191,22 +191,6 @@ Section Conversion.
 
   Local Definition hΣ Σ (wfΣ : abstract_env_ext_rel X Σ) :
     ∥ ClosedBodies Σ ∥ := abstract_env_ext_closed_bodies _ _ _ wfΣ.
-
-  (* REDUCE contract (CONTRACTS.md 07:35Z item 5): the abstract machine's [reduce_term] at
-     [wt := welltypedE], [wfP := wf_extE]; used at the two discriminant sites of the Case and
-     Proj views (sites 4/5 of the 11), whose results are only compared by [eqb_term]. [None]
-     when the fuel of the machine ran out ([PCUICFuelEta]). *)
-  Definition reduce_termE (flags : RedFlags.t) (Γ : context) (t : term)
-    (h : forall Σ, abstract_env_ext_rel X Σ -> welltypedE Σ Γ t) : option term :=
-    PCUICSafeReduceEta.reduce_term (wt := welltypedE) (wfP := wf_extE) flags X_type X Γ t h.
-  (* PERMANENT GUARD (BET-64 FUEL). A conversion of [reduce_termE …] against the machine's
-     [reduce_term …] must unfold [reduce_termE] first. Without this guard the kernel or the unifier
-     unfolds [reduce_term] first, reaches the fuel recursion on [default_fuel] ([PCUICFuelEta]) and
-     walks the machine's fuel step by step: the build grows to 44-50 GB and does not finish (measured:
-     FuelConv's dev builds c4/c5, 2026-10-30). The guard sets the unfolding order of this file's
-     conversion checks only; extraction does not read it (fuel-build.md: the extraction of the guarded
-     definitions is the same with and without the guard settings). *)
-  #[local] Strategy expand [reduce_termE].
 
   Set Equations Transparent.
   Set Equations With UIP.
@@ -314,18 +298,18 @@ Section Conversion.
     forall Σ, abstract_env_ext_rel X Σ ->
       ∥ whnf RedFlags.nodelta Σ (Γ ,,, stack_context_eta π) (zipp_eta t π) ∥.
 
-  (* E: reduction is called only through [reduce_args_E] (REDUCE contract); its four facts
+  (* E: reduction is called only through [reduce_args_E_with] (REDUCE contract); its four facts
      (used by slice C's fixpoint-unfolding obligations), on an answer of the machine. *)
   Ltac reduce_args_facts Σ wfΣ :=
     repeat
       match goal with
-      | [H: Some (?a, ?b) = reduce_args_E ?f ?XT ?X ?Γ ?t ?args ?h |- _] =>
+      | [H: Some (?a, ?b) = reduce_args_E_with ?f ?XT ?X ?rf ?Γ ?t ?args ?h |- _] =>
         let rid := fresh "r" in
         let whid := fresh "w" in
         let isr := fresh "isr" in
-        pose proof (reduce_args_E_sound f XT X Σ wfΣ Γ t args h a b H) as [rid];
-        pose proof (reduce_args_E_whnf f XT X Σ wfΣ Γ t args h a b H) as [whid];
-        pose proof (reduce_args_E_isred f XT X Γ t args h a b H) as isr;
+        pose proof (reduce_args_E_with_sound f XT X rf Σ wfΣ Γ t args h a b H) as [rid];
+        pose proof (reduce_args_E_with_whnf f XT X rf Σ wfΣ Γ t args h a b H) as [whid];
+        pose proof (reduce_args_E_with_isred f XT X rf Γ t args h a b H) as isr;
         cbn in rid, whid, isr;
         clear H
       end.
@@ -503,11 +487,30 @@ Section Conversion.
     intros e. rewrite (decompose_stack_eq _ _ _ (eq_sym e)) !stack_context_eta_appstack. reflexivity.
   Qed.
 
+  Section ConversionFuel.
+
+  Context (rfu : fuel).
+
+  (* Each of the fourteen physical reduction entries restarts [rfu]: ten argument-spine
+     calls and four term calls for the Case/Proj discriminants. *)
+  Definition reduce_termE (flags : RedFlags.t) (Γ : context) (t : term)
+    (h : forall Σ, abstract_env_ext_rel X Σ -> welltypedE Σ Γ t) : option term :=
+    PCUICSafeReduceEta.reduce_term_with (wt := welltypedE) (wfP := wf_extE)
+      flags X_type X Γ rfu t h.
+  (* PERMANENT GUARD (BET-64 FUEL). A conversion of [reduce_termE …] against the machine's
+     [reduce_term_with …] must unfold [reduce_termE] first. Without this guard the kernel or the unifier
+     unfolds [reduce_term_with] first, reaches the fuel recursion on [default_fuel] ([PCUICFuelEta]) and
+     walks the machine's fuel step by step: the build grows to 44-50 GB and does not finish (measured:
+     FuelConv's dev builds c4/c5, 2026-10-30). The guard sets the unfolding order of this file's
+     conversion checks only; extraction does not read it (fuel-build.md: the extraction of the guarded
+     definitions is the same with and without the guard settings). *)
+  #[local] Strategy expand [reduce_termE].
+
   (* One side of [_isconv_red]: either the side is real ([no_Eta_arg]), or it is a virtual
-     focus, a variable without body of the focus context, which reduce_args_E returns as is. *)
+     focus, a variable without body of the focus context, which reduce_args_E_with returns as is. *)
   Lemma A_side_cases flags Γ t π args ρ t' args' hr :
     virt_ok t π = true -> (args, ρ) = decompose_stack π ->
-    Some (t', args') = reduce_args_E flags X_type X (Γ ,,, focus_context π) t args hr ->
+    Some (t', args') = reduce_args_E_with flags X_type X rfu (Γ ,,, focus_context π) t args hr ->
     no_Eta_arg π = true \/ (no_Eta_arg π = false /\ t' = t /\ args' = [] /\ args = [] /\ ρ = π).
   Proof.
     intros hv e eq.
@@ -516,7 +519,7 @@ Section Conversion.
     rewrite <- e in hargs. cbn in hargs. subst args.
     assert (hnth' : nth_error (Γ ,,, focus_context π) k = Some decl).
     { unfold app_context. rewrite (nth_error_app_lt _ _ _ (nth_error_Some_length hnth)). exact hnth. }
-    pose proof (reduce_args_E_vass flags X_type X _ k decl hr _ hnth' hbody eq) as ev.
+    pose proof (reduce_args_E_with_vass flags X_type X rfu _ k decl hr _ hnth' hbody eq) as ev.
     injection ev as -> ->.
     pose proof (decompose_stack_eq _ _ _ (eq_sym e)) as eπ.
     split; [reflexivity|]. split; [reflexivity|]. split; [reflexivity|]. split; [reflexivity|].
@@ -544,13 +547,13 @@ Section Conversion.
   (* The new state is well typed (T1 through [wt_red]). *)
   Lemma A_side_wt Σ (wfΣ : abstract_env_ext_rel X Σ) flags Γ t π args ρ t' args' hr :
     virt_ok t π = true -> (args, ρ) = decompose_stack π ->
-    Some (t', args') = reduce_args_E flags X_type X (Γ ,,, focus_context π) t args hr ->
+    Some (t', args') = reduce_args_E_with flags X_type X rfu (Γ ,,, focus_context π) t args hr ->
     welltypedE Σ Γ (zipc t π) -> welltypedE Σ Γ (zipc t' (appstack args' ρ)).
   Proof.
     intros hv e eq h.
     destruct (A_side_cases flags Γ t π args ρ t' args' hr hv e eq) as [hna | (_ & -> & -> & _ & ->)].
     2: exact h.
-    pose proof (reduce_args_E_sound flags X_type X Σ wfΣ _ t args hr _ _ eq) as [r].
+    pose proof (reduce_args_E_with_sound flags X_type X rfu Σ wfΣ _ t args hr _ _ eq) as [r].
     rewrite (A_focus_context_real π hna) in r.
     pose proof (decompose_stack_eq _ _ _ (eq_sym e)) as eπ. subst π.
     rewrite stack_context_appstack in r.
@@ -567,7 +570,7 @@ Section Conversion.
 
   Lemma A_side_step flags Γ t π args ρ t' args' hr :
     virt_ok t π = true -> (args, ρ) = decompose_stack π ->
-    Some (t', args') = reduce_args_E flags X_type X (Γ ,,, focus_context π) t args hr ->
+    Some (t', args') = reduce_args_E_with flags X_type X rfu (Γ ,,, focus_context π) t args hr ->
     A_step Γ t π t' (appstack args' ρ).
   Proof.
     intros hv e eq.
@@ -575,7 +578,7 @@ Section Conversion.
     2: { left. split; reflexivity. }
     destruct (abstract_env_ext_exists X) as [[Σ wfΣ]].
     pose proof (decompose_stack_eq _ _ _ (eq_sym e)) as eπ.
-    destruct (reduce_args_E_Req flags X_type X Σ wfΣ _ t args hr _ _ eq) as [h | [h | [h1 h2]]].
+    destruct (reduce_args_E_with_Req flags X_type X rfu Σ wfΣ _ t args hr _ _ eq) as [h | [h | [h1 h2]]].
     - injection h as -> ->.
       left. split; [symmetry; exact eπ|reflexivity].
     - cbn [fst snd] in h.
@@ -609,7 +612,7 @@ Section Conversion.
 
   Lemma A_side_virt_ok flags Γ t π args ρ t' args' hr :
     virt_ok t π = true -> (args, ρ) = decompose_stack π ->
-    Some (t', args') = reduce_args_E flags X_type X (Γ ,,, focus_context π) t args hr ->
+    Some (t', args') = reduce_args_E_with flags X_type X rfu (Γ ,,, focus_context π) t args hr ->
     virt_ok t' (appstack args' ρ) = true.
   Proof.
     intros hv e eq.
@@ -646,16 +649,16 @@ Section Conversion.
   (* The Term state's [isred_full] (whnf of the η view) after reduction, under G2b. *)
   Lemma A_side_isred Γ t π args ρ t' args' hr :
     virt_ok t π = true -> (args, ρ) = decompose_stack π ->
-    Some (t', args') = reduce_args_E RedFlags.nodelta X_type X (Γ ,,, focus_context π) t args hr ->
+    Some (t', args') = reduce_args_E_with RedFlags.nodelta X_type X rfu (Γ ,,, focus_context π) t args hr ->
     eta_head_ok t' ρ = true ->
     isred_full Γ t' (appstack args' ρ).
   Proof.
     intros hv e eq hok. unfold isred_full.
     destruct (no_Eta_arg π) eqn:hna.
-    - pose proof (reduce_args_E_isred RedFlags.nodelta X_type X _ t args hr _ _ eq eq_refl) as [hia _].
+    - pose proof (reduce_args_E_with_isred RedFlags.nodelta X_type X rfu _ t args hr _ _ eq eq_refl) as [hia _].
       split; [exact hia|].
       intros Σ wfΣ.
-      pose proof (reduce_args_E_whnf RedFlags.nodelta X_type X Σ wfΣ _ t args hr _ _ eq) as [w].
+      pose proof (reduce_args_E_with_whnf RedFlags.nodelta X_type X rfu Σ wfΣ _ t args hr _ _ eq) as [w].
       rewrite (A_focus_context_real π hna) in w.
       pose proof (decompose_stack_twice _ _ _ (eq_sym e)) as hρ.
       pose proof (decompose_stack_eq _ _ _ (eq_sym e)) as eπ. subst π.
@@ -720,14 +723,14 @@ Section Conversion.
 
   Lemma A_side_red Σ (wfΣ : abstract_env_ext_rel X Σ) Γ t π args ρ t' args' hr :
     virt_ok t π = true -> (args, ρ) = decompose_stack π ->
-    Some (t', args') = reduce_args_E RedFlags.nodelta X_type X (Γ ,,, focus_context π) t args hr ->
+    Some (t', args') = reduce_args_E_with RedFlags.nodelta X_type X rfu (Γ ,,, focus_context π) t args hr ->
     welltypedE Σ Γ (zipc t π) -> is_closed_context (Γ ,,, stack_context_eta π) ->
     ∥ Σ ;;; Γ ,,, stack_context_eta π ⊢ zipp_eta t π ⇝ zipp_eta t' (appstack args' ρ) ∥.
   Proof.
     intros hv e eq h hcl.
     destruct (heΣ _ wfΣ) as [hwf]. destruct (hΣ _ wfΣ) as [cb].
     destruct (A_side_cases RedFlags.nodelta Γ t π args ρ t' args' hr hv e eq) as [hna | (_ & -> & -> & _ & ->)].
-    - pose proof (reduce_args_E_sound RedFlags.nodelta X_type X Σ wfΣ _ t args hr _ _ eq) as [r].
+    - pose proof (reduce_args_E_with_sound RedFlags.nodelta X_type X rfu Σ wfΣ _ t args hr _ _ eq) as [r].
       rewrite (A_focus_context_real π hna) in r.
       constructor.
       exact (A_red_eta_real Σ hwf cb Γ t π args ρ t' args' hna (eq_sym e) h hcl (clrel_rel r)).
@@ -789,19 +792,19 @@ Section Conversion.
           first [ exact (A_focus_wt _ w _ _ _ _ _ hv1 e1 (h1 _ w) (hwf1 _ w))
                 | exact (A_focus_wt _ w _ _ _ _ _ hv2 e2 (h2 _ w) (hwf2 _ w)) ] end
     | |- welltypedE _ _ _ =>
-        match goal with w : abstract_env_ext_rel X _, q : Some (_, _) = reduce_args_E _ _ _ _ _ _ _ |- _ =>
+        match goal with w : abstract_env_ext_rel X _, q : Some (_, _) = reduce_args_E_with _ _ _ _ _ _ _ _ |- _ =>
           first [ exact (A_side_wt _ w _ _ _ _ _ _ _ _ _ hv1 e1 q (h1 _ w))
                 | exact (A_side_wt _ w _ _ _ _ _ _ _ _ _ hv2 e2 q (h2 _ w)) ] end
     | |- R _ _ _ =>
-        match goal with q1 : Some (_, _) = reduce_args_E _ _ _ _ _ _ _,
-                        q2 : Some (_, _) = reduce_args_E _ _ _ _ _ _ _ |- _ =>
+        match goal with q1 : Some (_, _) = reduce_args_E_with _ _ _ _ _ _ _ _,
+                        q2 : Some (_, _) = reduce_args_E_with _ _ _ _ _ _ _ _ |- _ =>
           apply A_R_red; [constructor | exact (A_side_step _ _ _ _ _ _ _ _ _ hv1 e1 q1)
                          | exact (A_side_step _ _ _ _ _ _ _ _ _ hv2 e2 q2)] end
     | |- squash (ws_cumul_ctx_pbE _ _ _ _) =>
         match goal with w : abstract_env_ext_rel X _ |- _ =>
           rewrite (A_sce_appstack _ _ _ _ e1) (A_sce_appstack _ _ _ _ e2); exact (hx _ w) end
     | |- virt_ok _ _ = true =>
-        match goal with q : Some (_, _) = reduce_args_E _ _ _ _ _ _ _ |- _ =>
+        match goal with q : Some (_, _) = reduce_args_E_with _ _ _ _ _ _ _ _ |- _ =>
           first [ exact (A_side_virt_ok _ _ _ _ _ _ _ _ _ hv1 e1 q)
                 | exact (A_side_virt_ok _ _ _ _ _ _ _ _ _ hv2 e2 q) ] end
     | |- squash (wf_localE _ _) =>
@@ -809,14 +812,14 @@ Section Conversion.
           first [ rewrite (A_sce_appstack _ _ _ _ e1); exact (hwf1 _ w)
                 | rewrite (A_sce_appstack _ _ _ _ e2); exact (hwf2 _ w) ] end
     | |- isred_full _ _ _ =>
-        match goal with q : Some (_, _) = reduce_args_E _ _ _ _ _ _ _,
+        match goal with q : Some (_, _) = reduce_args_E_with _ _ _ _ _ _ _ _,
                         g : true = rebuilt_ok _ _ _ && rebuilt_ok _ _ _ |- _ =>
           first [ exact (A_side_isred _ _ _ _ _ _ _ _ hv1 e1 q (proj1 (A_g2 _ _ _ _ _ _ g)))
                 | exact (A_side_isred _ _ _ _ _ _ _ _ hv2 e2 q (proj2 (A_g2 _ _ _ _ _ _ g))) ] end
     | |- conv_cumE _ _ _ _ _ =>
         match goal with
-        | w : abstract_env_ext_rel X _, q1 : Some (_, _) = reduce_args_E _ _ _ _ _ _ _,
-          q2 : Some (_, _) = reduce_args_E _ _ _ _ _ _ _,
+        | w : abstract_env_ext_rel X _, q1 : Some (_, _) = reduce_args_E_with _ _ _ _ _ _ _ _,
+          q2 : Some (_, _) = reduce_args_E_with _ _ _ _ _ _ _ _,
           hc : forall S, abstract_env_ext_rel X S -> conv_cumE _ S _ _ _ |- _ =>
           let cb := fresh "cb" in let hx' := fresh "hx'" in let hh := fresh "hh" in
           let hcl1 := fresh "hcl1" in let hcl2 := fresh "hcl2" in
@@ -833,7 +836,7 @@ Section Conversion.
         end
     end.
 
-  (* rev 13 B3/F-9: reduction runs on the decomposed spine only, through reduce_args_E, in the
+  (* rev 13 B3/F-9: reduction runs on the decomposed spine only, through reduce_args_E_with, in the
      focus's own context (the η context on an Eta_arg side). An empty fuel of the machine on
      either side is a refusal for lack of fuel ([ConvNotEnoughFuel]). *)
   Equations(noeqns) _isconv_red (Γ : context) (leq : conv_pb)
@@ -850,10 +853,10 @@ Section Conversion.
     with inspect (decompose_stack π1) := {
     | @exist (args1, ρ1) e1 with inspect (decompose_stack π2) := {
       | @exist (args2, ρ2) e2
-        with inspect (reduce_args_E RedFlags.nodelta X_type X
+        with inspect (reduce_args_E_with RedFlags.nodelta X_type X rfu
                                     (Γ ,,, focus_context π1) t1 args1 _) := {
         | @exist (Some (t1', args1')) eq1
-          with inspect (reduce_args_E RedFlags.nodelta X_type X
+          with inspect (reduce_args_E_with RedFlags.nodelta X_type X rfu
                                       (Γ ,,, focus_context π2) t2 args2 _) := {
           | @exist (Some (t2', args2')) eq2
             with inspect (rebuilt_ok t1' args1' ρ1 && rebuilt_ok t2' args2' ρ2) := {
@@ -896,10 +899,10 @@ Section Conversion.
   Arguments StepNoFuel {A}.
   Derive NoConfusion NoConfusionHom for step_answer.
 
-  Opaque reduce_args_E.
+  Opaque reduce_args_E_with.
   (* T4 (rev 14 B4): the push [appstack l (App_l … :: θ)] needs a stack without Eta_arg; on
-     false the answer is [StepNone] (dead on reachable states: [virt_ok_not_head]). Site 3 of
-     the 11 reduce_stack sites: [args := []]. *)
+     false the answer is [StepNone] (dead on reachable states: [virt_ok_not_head]).
+     Reduction entry B03: [args := []]. *)
   Equations unfold_one_fix (Γ : context) (mfix : mfixpoint term)
             (idx : nat) (π : stack) (h : wtp Γ (tFix mfix idx) π)
     : step_answer (term * stack) :=
@@ -908,7 +911,7 @@ Section Conversion.
     | @exist false _ := StepNone ;
     | @exist true hna with inspect (unfold_fix mfix idx) := {
       | @exist (Some (arg, fn)) eq1 with inspect (decompose_stack_at π arg) := {
-        | @exist (Some (l, c, θ)) eq2 with inspect (reduce_args_E RedFlags.default X_type X
+        | @exist (Some (l, c, θ)) eq2 with inspect (reduce_args_E_with RedFlags.default X_type X rfu
                                                      (Γ ,,, stack_context θ) c [] _) := {
           | @exist (Some (cred, args')) eq3 with construct_viewc cred := {
             | view_construct ind n ui :=
@@ -931,7 +934,7 @@ Section Conversion.
     change (welltypedE Σ Γ (zipc c (App_r (mkApps (tFix mfix idx) l) :: θ))) in hh.
     exact (ctf_context Σ Γ c (App_r (mkApps (tFix mfix idx) l) :: θ) hwf (eq_sym hna') hh).
   Qed.
-  Transparent reduce_args_E.
+  Transparent reduce_args_E_with.
 
   Derive NoConfusion NoConfusionHom for option.
 
@@ -947,8 +950,8 @@ Section Conversion.
     pose proof (decompose_stack_at_length _ _ _ _ _ (eq_sym eq2)) as hl.
     pose proof (decompose_stack_at_eq _ _ _ _ _ (eq_sym eq2)) as eπ. subst.
     match type of eq3 with
-    | Some (_, _) = reduce_args_E ?flags ?XT ?X ?Γ ?t ?args ?hh =>
-      pose proof (reduce_args_E_sound flags XT X Σ wfΣ Γ t args hh _ _ eq3) as [r1]
+    | Some (_, _) = reduce_args_E_with ?flags ?XT ?X ?rf ?Γ ?t ?args ?hh =>
+      pose proof (reduce_args_E_with_sound flags XT X rf Σ wfΣ Γ t args hh _ _ eq3) as [r1]
     end.
     cbn [fst snd mkApps] in r1.
     unfold zipp. rewrite !decompose_stack_appstack.
@@ -974,8 +977,8 @@ Section Conversion.
     pose proof (decompose_stack_at_length _ _ _ _ _ (eq_sym eq2)) as hl.
     pose proof (decompose_stack_at_eq _ _ _ _ _ (eq_sym eq2)) as eπ. subst.
     match type of eq3 with
-    | Some (_, _) = reduce_args_E ?flags ?XT ?X ?Γ ?t ?args ?hh =>
-      pose proof (reduce_args_E_sound flags XT X Σ wfΣ Γ t args hh _ _ eq3) as [r1]
+    | Some (_, _) = reduce_args_E_with ?flags ?XT ?X ?rf ?Γ ?t ?args ?hh =>
+      pose proof (reduce_args_E_with_sound flags XT X rf Σ wfΣ Γ t args hh _ _ eq3) as [r1]
     end.
     cbn [fst snd mkApps] in r1.
     rewrite !zipc_appstack. cbn [zipc fill_hole].
@@ -997,8 +1000,8 @@ Section Conversion.
     pose proof (decompose_stack_at_length _ _ _ _ _ (eq_sym eq2)) as hl.
     pose proof (decompose_stack_at_eq _ _ _ _ _ (eq_sym eq2)) as eπ. subst.
     match type of eq3 with
-    | Some (_, _) = reduce_args_E ?flags ?XT ?X ?Γ ?t ?args ?hh =>
-      pose proof (reduce_args_E_sound flags XT X Σ wfΣ Γ t args hh _ _ eq3) as [r1]
+    | Some (_, _) = reduce_args_E_with ?flags ?XT ?X ?rf ?Γ ?t ?args ?hh =>
+      pose proof (reduce_args_E_with_sound flags XT X rf Σ wfΣ Γ t args hh _ _ eq3) as [r1]
     end.
     cbn [fst snd mkApps] in r1.
     rewrite !zipc_appstack. cbn [zipc fill_hole].
@@ -1024,20 +1027,20 @@ Section Conversion.
     reflexivity.
   Qed.
 
-  (** A full weak-head run of the default-flag machine ([reduce_stack]) on a
-      constant-headed state, in [zipp] form (design §7.3, steps 1 and 2).
+  (** A weak-head run of the default-flag machine at supplied reduction fuel
+      on a constant-headed state, in [zipp] form (design §7.3, steps 1 and 2).
       [StepNone] when it makes no progress, that is when the application is already
       a weak-head normal form under default flags: an axiom, or an unsaturated,
       inert, stuck or rigid operation; [StepNoFuel] when the machine ran out of fuel. *)
-  Opaque reduce_args_E.
-  (* Site 11 of the 11 reduce_stack sites: [args := (decompose_stack π).1]. Called only from
+  Opaque reduce_args_E_with.
+  (* Reduction entry B04: [args := (decompose_stack π).1]. Called only from
      the Const view of [_isconv_prog], under T1, which supplies [hna]. *)
   Equations unfold_one_prim (Γ : context) (c : kername) (u : Instance.t) (π : stack)
             (hna : no_Eta_arg π = true)
             (h : wtp Γ (tConst c u) π) : step_answer (term * stack) :=
     unfold_one_prim Γ c u π hna h with inspect (decompose_stack π) := {
     | @exist (args, ρ) eqd
-      with inspect (reduce_args_E RedFlags.default X_type X (Γ ,,, stack_context π)
+      with inspect (reduce_args_E_with RedFlags.default X_type X rfu (Γ ,,, stack_context π)
                      (tConst c u) args _) := {
       | @exist (Some (t', args')) eqr with inspect (eqb (mkApps t' args') (mkApps (tConst c u) args)) := {
         | @exist true _ := StepNone ;
@@ -1050,16 +1053,16 @@ Section Conversion.
     A_wfΣ. rewrite A_zip_appstack_nil. destruct (heΣ _ wfΣ) as [hwf].
     exact (wt_zipc_stack_context (wt := welltypedE) (wfP := wf_extE) Σ Γ _ π ρ args hwf hna (eq_sym eqd) (h _ wfΣ)).
   Qed.
-  Transparent reduce_args_E.
+  Transparent reduce_args_E_with.
 
   (** The machine's facts on the [zipp]-form run: its result reduces from the
-      application and is a weak-head normal form (reduce_args_E's facts). *)
+      application and is a weak-head normal form (reduce_args_E_with's facts). *)
   Ltac prim_step_facts Σ wfΣ eqr :=
     match type of eqr with
-    | Some (_, _) = reduce_args_E ?f ?XT ?X ?Γ ?t ?args ?hh =>
+    | Some (_, _) = reduce_args_E_with ?f ?XT ?X ?rf ?Γ ?t ?args ?hh =>
       let r := fresh "r" in let wh := fresh "wh" in
-      pose proof (reduce_args_E_sound f XT X Σ wfΣ Γ t args hh _ _ eqr) as [r];
-      pose proof (reduce_args_E_whnf f XT X Σ wfΣ Γ t args hh _ _ eqr) as [wh];
+      pose proof (reduce_args_E_with_sound f XT X rf Σ wfΣ Γ t args hh _ _ eqr) as [r];
+      pose proof (reduce_args_E_with_whnf f XT X rf Σ wfΣ Γ t args hh _ _ eqr) as [wh];
       cbn in r, wh
     end.
 
@@ -2805,7 +2808,7 @@ Equations (noeqns) isconv_array_values_aux
      Slice C of K3 (EtaSliceC). Untyped facts on the η stack and the η views, and the E steps
      the obligations of [_isconv_prog] take: openness and closedness from [welltypedE] and the
      η context's [wf_localE], a structural reduction read through the η view, the
-     discriminant reduction [reduce_termE], and whnf after [reduce_args_E]. The helpers and
+     discriminant reduction [reduce_termE], and whnf after [reduce_args_E_with]. The helpers and
      the obligations use only the section's hypotheses: [ConvTypedFacts] ([ctf_context],
      [ctf_wf_universes]), [ReduceTypedFacts] (through [red_wt]) and EtaPosK4's
      [welltypedE_context] (through [wf_localE_push_real], which uses the proved
@@ -2985,7 +2988,7 @@ Equations (noeqns) isconv_array_values_aux
     Some t' = reduce_termE f Γ t h -> ∥ red Σ Γ t t' ∥.
   Proof.
     intros e. unfold reduce_termE in e.
-    destruct (PCUICSafeReduceEta.reduce_term_sound _ _ _ _ _ _ _ wfΣ _ (eq_sym e)) as [r].
+    destruct (PCUICSafeReduceEta.reduce_term_with_sound f X_type X Γ rfu t h Σ wfΣ t' (eq_sym e)) as [r].
     exact (sq (clrel_rel r)).
   Qed.
 
@@ -3030,7 +3033,7 @@ Equations (noeqns) isconv_array_values_aux
                 pose proof (sliceC_reduce_termE_cored Σ wfΣ f Γ' t hh cr (eq_sym e) (eq_sym hneq)) as hc end ]
     end.
 
-  (* whnf of the η view after [reduce_args_E] (G2b: [eta_head_ok]). *)
+  (* whnf of the η view after [reduce_args_E_with] (G2b: [eta_head_ok]). *)
   Lemma sliceC_whnf_reduced (Σ : global_env_ext) Γ π fn' args' :
     no_Eta_arg (decompose_stack π).2 -> isApp fn' = false ->
     whnf RedFlags.nodelta Σ (Γ ,,, stack_context (decompose_stack π).2) (mkApps fn' args') ->
@@ -3064,13 +3067,13 @@ Equations (noeqns) isconv_array_values_aux
       first [discriminate e | assumption].
   Qed.
 
-  (* PERMANENT GUARD (BET-64 FUEL): [reduce_termE], like [reduce_args_E], is opaque to the
+  (* PERMANENT GUARD (BET-64 FUEL): [reduce_termE], like [reduce_args_E_with], is opaque to the
      elaboration and the obligations of the definitions below (made transparent again at the end of
      the section). Without it, a conversion check unfolds it down to the machine's fuel recursion on
      [default_fuel], and the kernel or the unifier walks the machine's fuel step by step: the build
      grows to 44-50 GB and does not finish (FuelConv's dev builds c4/c5). [Opaque] sets what tactics
      and the elaborator may unfold; extraction does not read it (fuel-build.md). *)
-  Opaque reduce_args_E.
+  Opaque reduce_args_E_with.
   Opaque reduce_termE.
   Equations(noeqns) _isconv_prog (Γ : context) (leq : conv_pb)
             (t1 : term) (π1 : stack) (f1 : wf_stack π1) (h1 : wtp Γ t1 π1)
@@ -3238,7 +3241,7 @@ Equations (noeqns) isconv_array_values_aux
       with inspect (unfold_one_fix Γ mfix idx π1 _) := {
       | @exist (StepSome (fn, θ)) eq1 with inspect (decompose_stack θ) := {
         | @exist (l', θ') eq2
-          with inspect (reduce_args_E RedFlags.nodelta X_type X (Γ ,,, stack_context θ') fn l' _) := {
+          with inspect (reduce_args_E_with RedFlags.nodelta X_type X rfu (Γ ,,, stack_context θ') fn l' _) := {
           | @exist None _ := no (ConvNotEnoughFuel "isconv_prog Fix 1") ;
           | @exist (Some (fn', args')) eq3 with inspect (rebuilt_ok fn' args' θ') := {
             | @exist true g3 := isconv_prog leq fn' (appstack args' θ') (tFix mfix' idx') π2 aux ;
@@ -3252,7 +3255,7 @@ Equations (noeqns) isconv_array_values_aux
         | @exist (StepSome (fn, θ)) eq1
           with inspect (decompose_stack θ) := {
           | @exist (l', θ') eq2
-            with inspect (reduce_args_E RedFlags.nodelta X_type X (Γ ,,, stack_context θ') fn l' _) := {
+            with inspect (reduce_args_E_with RedFlags.nodelta X_type X rfu (Γ ,,, stack_context θ') fn l' _) := {
             | @exist None _ := no (ConvNotEnoughFuel "isconv_prog Fix 2") ;
             | @exist (Some (fn', args')) eq3 with inspect (rebuilt_ok fn' args' θ') := {
               | @exist true g3 := isconv_prog leq (tFix mfix idx) π1 fn' (appstack args' θ') aux ;
@@ -3335,7 +3338,7 @@ Equations (noeqns) isconv_array_values_aux
   (* The obligations of [_isconv_prog] (slice C). The T1 equation [hg] gives [no_Eta_arg] on
      both stacks in every view but [prog_view_other]; it is read with
      [andb_prop _ _ (eq_sym hg)], never rewritten. The obligations that are arguments of an
-     [inspect]ed call ([reduce_termE]'s and [reduce_args_E]'s welltypedness) take [no_Eta_arg]
+     [inspect]ed call ([reduce_termE]'s and [reduce_args_E_with]'s welltypedness) take [no_Eta_arg]
      from [virt_ok_not_head] on [hv1]/[hv2] instead: an obligation's constant keeps the
      variables its proof uses, so a use of [hg] there makes the inspected equations depend on
      [hg], and [etak_hint] (whose [etak_pre] rewrites [hg]) then stops closing the later
@@ -3743,8 +3746,8 @@ Equations (noeqns) isconv_array_values_aux
     rewrite <- eq2 in d1. cbn [snd] in d1. subst θ'.
     pose proof (eq_sym g3) as g3'. unfold rebuilt_ok in g3'. apply andb_prop in g3' as [_ hok].
     match type of eq3 with
-    | Some (_, _) = reduce_args_E ?f ?XT ?XX ?Γ' ?t ?args ?hh =>
-        pose proof (reduce_args_E_isred f XT XX Γ' t args hh _ _ eq3 eq_refl) as [ha _]
+    | Some (_, _) = reduce_args_E_with ?f ?XT ?XX ?rf ?Γ' ?t ?args ?hh =>
+        pose proof (reduce_args_E_with_isred f XT XX rf Γ' t args hh _ _ eq3 eq_refl) as [ha _]
     end.
     cbn [fst] in ha.
     split; [exact ha|].
@@ -3841,8 +3844,8 @@ Equations (noeqns) isconv_array_values_aux
     rewrite <- eq2 in d1. cbn [snd] in d1. subst θ'.
     pose proof (eq_sym g3) as g3'. unfold rebuilt_ok in g3'. apply andb_prop in g3' as [_ hok].
     match type of eq3 with
-    | Some (_, _) = reduce_args_E ?f ?XT ?XX ?Γ' ?t ?args ?hh =>
-        pose proof (reduce_args_E_isred f XT XX Γ' t args hh _ _ eq3 eq_refl) as [ha _]
+    | Some (_, _) = reduce_args_E_with ?f ?XT ?XX ?rf ?Γ' ?t ?args ?hh =>
+        pose proof (reduce_args_E_with_isred f XT XX rf Γ' t args hh _ _ eq3 eq_refl) as [ha _]
     end.
     cbn [fst] in ha.
     split; [exact ha|].
@@ -4017,39 +4020,40 @@ Equations (noeqns) isconv_array_values_aux
 
   (* ---- Slice D helpers (EtaConv): views of the frames the argument machinery pushes, the
      virtual tail, and the invariant tactics of slice D's obligations. ---- *)
+  (* Preserve the former [Proof using All] premises without adding [rfu] to fuel-free helpers. *)
   Lemma zipp_eta_App_r u x π : zipp_eta u (App_r x :: π) = eta_rename π 0 u.
-  Proof using All. reflexivity. Qed.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context. reflexivity. Qed.
 
   Lemma stack_context_eta_App_r x π : stack_context_eta (App_r x :: π) = stack_context_eta π.
-  Proof using All. reflexivity. Qed.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context. reflexivity. Qed.
 
   Lemma zipp_eta_Eta_arg_nil t u π : zipp_eta t (Eta_arg u [] :: π) = t.
-  Proof using All. reflexivity. Qed.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context. reflexivity. Qed.
 
   Lemma zipc_App_r_mkApps t args u l θ :
     zipc u (App_r (mkApps t args) :: appstack l θ) = zipc t (appstack (args ++ u :: l) θ).
-  Proof using All. cbn [zipc fill_hole]. rewrite !zipc_appstack mkApps_app. reflexivity. Qed.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context. cbn [zipc fill_hole]. rewrite !zipc_appstack mkApps_app. reflexivity. Qed.
 
   Lemma zipc_tApp_mkApps t args u l θ :
     zipc (tApp (mkApps t args) u) (appstack l θ) = zipc t (appstack (args ++ u :: l) θ).
-  Proof using All. rewrite !zipc_appstack mkApps_app. reflexivity. Qed.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context. rewrite !zipc_appstack mkApps_app. reflexivity. Qed.
 
   Lemma decompose_stack_nostack θ : isStackApp θ = false -> decompose_stack θ = ([], θ).
-  Proof using All. destruct θ as [|[] θ]; cbn; first [reflexivity | discriminate]. Qed.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context. destruct θ as [|[] θ]; cbn; first [reflexivity | discriminate]. Qed.
 
   Lemma nth_error_skipn_cons {A} (l : list A) j x :
     nth_error l j = Some x -> skipn j l = x :: skipn (S j) l.
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     induction l as [|a l IH] in j |- *; destruct j as [|j]; cbn; intros h; try discriminate h.
     - now injection h as ->.
     - now apply IH.
   Qed.
 
   Lemma eta_virtuals_cons m : eta_virtuals (S m) = tRel m :: eta_virtuals m.
-  Proof using All. unfold eta_virtuals. rewrite seq_S rev_app_distr. reflexivity. Qed.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context. unfold eta_virtuals. rewrite seq_S rev_app_distr. reflexivity. Qed.
 
   Lemma skipn_eta_virtuals j m : skipn j (eta_virtuals m) = eta_virtuals (m - j).
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     induction j as [|j IH] in m |- *; [now rewrite Nat.sub_0_r|].
     destruct m as [|m]; [reflexivity|].
     rewrite eta_virtuals_cons. exact (IH m).
@@ -4057,11 +4061,11 @@ Equations (noeqns) isconv_array_values_aux
 
   Lemma skipn_eta_virtuals_focus j m : j < m ->
     skipn j (eta_virtuals m) = virtual_focus m j :: skipn (S j) (eta_virtuals m).
-  Proof using All. intros h. apply nth_error_skipn_cons, virtual_focus_nth, h. Qed.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context. intros h. apply nth_error_skipn_cons, virtual_focus_nth, h. Qed.
 
   Lemma eta_virtuals_open Γ π m : m <= eta_run π ->
     forallb (is_open_term (Γ ,,, stack_context_eta π)) (eta_virtuals m).
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     induction m as [|m IH]; [reflexivity|]. intros hm.
     rewrite eta_virtuals_cons. cbn [forallb]. rewrite (IH ltac:(lia)) andb_true_r.
     destruct (stack_context_eta_run_vass π m ltac:(lia)) as [decl [hn _]].
@@ -4071,32 +4075,32 @@ Equations (noeqns) isconv_array_values_aux
 
   Lemma zip_appstack_nil_base t args :
     PCUICPosition.zip (t, PCUICPosition.appstack args []) = mkApps t args.
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     unfold PCUICPosition.zip. cbn [fst snd]. rewrite PCUICPosition.zipc_appstack. reflexivity.
   Qed.
 
   Lemma decompose_stack_noStackApp_eta π l ρ : decompose_stack π = (l, ρ) -> isStackApp ρ = false.
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     induction π as [|[] π IH] in l, ρ |- *; cbn; intros e; try (now inversion e).
     destruct (decompose_stack π) as [l' ρ'] eqn:e'. inversion e; subst. now apply (IH l').
   Qed.
 
   Lemma stack_context_eta_decompose π : stack_context_eta π = stack_context_eta (decompose_stack π).2.
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     destruct (decompose_stack π) as [l ρ] eqn:e. cbn [snd].
     rewrite (decompose_stack_eq _ _ _ e). apply stack_context_eta_appstack.
   Qed.
 
   Lemma ws_cumul_ctx_pbE_length pb Σ Δ Δ' : ws_cumul_ctx_pbE pb Σ Δ Δ' -> #|Δ| = #|Δ'|.
-  Proof using All. induction 1; cbn; congruence. Qed.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context. induction 1; cbn; congruence. Qed.
 
   Lemma zipp_eta_Lambda_bd b na A π : zipp_eta b (Lambda_bd na A :: π) = eta_rename π 1 b.
-  Proof using All. reflexivity. Qed.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context. reflexivity. Qed.
 
   Lemma eta_lambda_open Γ na A b π :
     is_open_term (Γ ,,, stack_context_eta π) (zipp_eta (tLambda na A b) π) ->
     is_open_term (Γ ,,, stack_context_eta π) (eta_rename π 0 A).
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     unfold zipp_eta. rewrite on_free_vars_mkApps. move/andP => [h _].
     rewrite eta_rename_tLambda in h. cbn [on_free_vars] in h. now move/andP: h => [? _].
   Qed.
@@ -4105,7 +4109,7 @@ Equations (noeqns) isconv_array_values_aux
   Lemma zipp_eta_lambda_whnf Γ na A b π :
     isred_full Γ (tLambda na A b) π ->
     zipp_eta (tLambda na A b) π = tLambda na (eta_rename π 0 A) (eta_rename π 1 b).
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     intros [_ ir]. destruct (abstract_env_ext_exists X) as [[Σ wfΣ]].
     destruct (ir Σ wfΣ) as [ir'].
     destruct (whnf_zipp_eta_rigid _ _ _ _ ir' eq_refl) as [hargs hrun].
@@ -4114,12 +4118,12 @@ Equations (noeqns) isconv_array_values_aux
     apply eta_rename_tLambda.
   Qed.
 
-  (* A rebuilt state after reduce_args_E stays well typed (T1 through wt_red). *)
+  (* A rebuilt state after reduce_args_E_with stays well typed (T1 through wt_red). *)
   Lemma rebuilt_wt Σ (wfΣ : abstract_env_ext_rel X Σ) Γ fn l θ fn' l' :
     welltypedE Σ Γ (zipc fn (appstack l θ)) ->
     red Σ (Γ ,,, stack_context θ) (mkApps fn l) (mkApps fn' l') ->
     welltypedE Σ Γ (zipc fn' (appstack l' θ)).
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     intros hw r. destruct (heΣ _ wfΣ) as [hΣe]. rewrite zipc_appstack in hw. rewrite zipc_appstack.
     eapply (wt_red (wt := welltypedE) (wfP := wf_extE)); [exact hΣe|exact hw|].
     now apply red_context_zip_eta.
@@ -4131,7 +4135,7 @@ Equations (noeqns) isconv_array_values_aux
     (forall Σ, abstract_env_ext_rel X Σ ->
        ∥ whnf RedFlags.nodelta Σ (Γ ,,, stack_context θ) (mkApps t' l') ∥) ->
     isred_full Γ t' (appstack l' θ).
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     intros hna hθ hok hap hw. split; [exact hap|]. intros Σ wfΣ. destruct (hw Σ wfΣ) as [w].
     have e := zipp_eta_appstack_snd t' l' θ.
     rewrite (decompose_stack_nostack θ hθ) in e. cbn [snd] in e.
@@ -4162,19 +4166,19 @@ Equations (noeqns) isconv_array_values_aux
     rewrite ?stack_context_eta_App_r ?stack_context_eta_Eta_arg_appstack ?stack_context_eta_appstack in *.
 
   Ltac etakD_args_red_at Σ w := match goal with
-    | e : Some (?a, ?b) = reduce_args_E ?f ?XT ?X' ?Γ' ?t ?args ?hh |- _ =>
-      let rr := fresh "rr" in pose proof (reduce_args_E_sound f XT X' Σ w Γ' t args hh a b e) as [rr];
+    | e : Some (?a, ?b) = reduce_args_E_with ?f ?XT ?X' ?rf ?Γ' ?t ?args ?hh |- _ =>
+      let rr := fresh "rr" in pose proof (reduce_args_E_with_sound f XT X' rf Σ w Γ' t args hh a b e) as [rr];
       cbn [fst snd] in rr
     end.
   Ltac etakD_args_red := match goal with w : abstract_env_ext_rel X ?Σ |- _ => etakD_args_red_at Σ w end.
   Ltac etakD_args_whnf := match goal with
-    | e : Some (?a, ?b) = reduce_args_E ?f ?XT ?X' ?Γ' ?t ?args ?hh, w : abstract_env_ext_rel X ?Σ |- _ =>
-      let ww := fresh "ww" in pose proof (reduce_args_E_whnf f XT X' Σ w Γ' t args hh a b e) as [ww];
+    | e : Some (?a, ?b) = reduce_args_E_with ?f ?XT ?X' ?rf ?Γ' ?t ?args ?hh, w : abstract_env_ext_rel X ?Σ |- _ =>
+      let ww := fresh "ww" in pose proof (reduce_args_E_with_whnf f XT X' rf Σ w Γ' t args hh a b e) as [ww];
       cbn [fst snd] in ww
     end.
   Ltac etakD_args_isr := match goal with
-    | e : Some (?a, ?b) = reduce_args_E ?f ?XT ?X' ?Γ' ?t ?args ?hh |- _ =>
-      let ii := fresh "ii" in pose proof (reduce_args_E_isred f XT X' Γ' t args hh a b e) as ii;
+    | e : Some (?a, ?b) = reduce_args_E_with ?f ?XT ?X' ?rf ?Γ' ?t ?args ?hh |- _ =>
+      let ii := fresh "ii" in pose proof (reduce_args_E_with_isred f XT X' rf Γ' t args hh a b e) as ii;
       cbn [fst snd] in ii
     end.
   Ltac etakD_sce :=
@@ -4474,12 +4478,12 @@ Equations (noeqns) isconv_array_values_aux
     etakD_pre; rewrite (decompose_stack_eta_eq _ _ _ (eq_sym eq1)) (decompose_stack_eta_eq _ _ _ (eq_sym eq2)) (decompose_stack_eq _ _ _ (eq_sym eq1)) stack_context_eta_appstack; cbn [fst]; eauto.
   Qed.
 
-  (* Site 6 of the 11 reduce_stack sites: [args := []]. [StepNoFuel]: the machine ran out of fuel. *)
+  (* Reduction entry B11: [args := []]. [StepNoFuel]: the machine ran out of fuel. *)
   Equations unfold_one_case (Γ : context) (ci : case_info)
             (p : predicate term) (c : term) (brs : list (branch term))
             (h : forall Σ (wfΣ : abstract_env_ext_rel X Σ), welltypedE Σ Γ (tCase ci p c brs)) : step_answer term :=
     unfold_one_case Γ ci p c brs h
-    with inspect (reduce_args_E RedFlags.default X_type X Γ c [] _) := {
+    with inspect (reduce_args_E_with RedFlags.default X_type X rfu Γ c [] _) := {
     | @exist (Some (cred, args)) eq with cc_viewc cred := {
       | ccview_construct ind' n ui with inspect (nth_error brs n) := {
         | exist (Some br) eqbr := StepSome (iota_red ci.(ci_npar) p args br) ;
@@ -4533,12 +4537,12 @@ Equations (noeqns) isconv_array_values_aux
       + eapply red_case_c. exact (clrel_rel rr).
   Qed.
 
-  (* Site 7 of the 11 reduce_stack sites: [args := []]. [StepNoFuel]: the machine ran out of fuel. *)
+  (* Reduction entry B12: [args := []]. [StepNoFuel]: the machine ran out of fuel. *)
   Equations unfold_one_proj (Γ : context) (p : projection) (c : term)
             (h : forall Σ (wfΣ : abstract_env_ext_rel X Σ), welltypedE Σ Γ (tProj p c)) : step_answer term :=
 
     unfold_one_proj Γ p c h with p := {
-    | mkProjection i pars narg with inspect (reduce_args_E RedFlags.default X_type X Γ c [] _) := {
+    | mkProjection i pars narg with inspect (reduce_args_E_with RedFlags.default X_type X rfu Γ c [] _) := {
       | @exist (Some (cred, args)) eq with cc0_viewc cred := {
         | cc0view_construct ind' ui with inspect (nth_error args (pars + narg)) := {
           | @exist (Some arg) eq2 := StepSome arg ;
@@ -4773,7 +4777,7 @@ Equations (noeqns) isconv_array_values_aux
     ∥ wf_localE Σ (Γ ,,, stack_context_eta π) ∥ ->
     red Σ (Γ ,,, stack_context π) (zipp t π) (mkApps t' l') ->
     ∥ Σ ;;; Γ ,,, stack_context_eta π ⊢ zipp_eta t π ⇝ zipp_eta t' (appstack l' θ) ∥.
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     intros hd hna ht [w] hr.
     destruct (heΣ _ wfΣ) as [hΣe]. destruct (hΣ _ wfΣ) as [cb].
     unfold zipp in hr.
@@ -4789,7 +4793,7 @@ Equations (noeqns) isconv_array_values_aux
     (forall Σ, abstract_env_ext_rel X Σ -> ∥ wf_localE Σ (Γ ,,, stack_context_eta π) ∥) ->
     (forall Σ, abstract_env_ext_rel X Σ -> ∥ red Σ (Γ ,,, stack_context π) (zipp t π) (mkApps t' l') ∥) ->
     conv_term leq Γ t' (appstack l' θ) t2 π2 -> conv_term leq Γ t π t2 π2.
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     intros hd hna ht hwf hr hc Σ wfΣ.
     destruct (hΣ _ wfΣ) as [cb].
     destruct (hr Σ wfΣ) as [r]. destruct (hc Σ wfΣ) as [c].
@@ -4806,7 +4810,7 @@ Equations (noeqns) isconv_array_values_aux
     (forall Σ, abstract_env_ext_rel X Σ -> ∥ wf_localE Σ (Γ ,,, stack_context_eta π) ∥) ->
     (forall Σ, abstract_env_ext_rel X Σ -> ∥ red Σ (Γ ,,, stack_context π) (zipp t π) (mkApps t' l') ∥) ->
     conv_term leq Γ t1 π1 t' (appstack l' θ) -> conv_term leq Γ t1 π1 t π.
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     intros hd hna ht hx hwf hr hc Σ wfΣ.
     destruct (hΣ _ wfΣ) as [cb].
     destruct (hr Σ wfΣ) as [r]. destruct (hc Σ wfΣ) as [c]. destruct (hx Σ wfΣ) as [x].
@@ -4836,7 +4840,7 @@ Equations (noeqns) isconv_array_values_aux
     (forall Σ, abstract_env_ext_rel X Σ -> ∥ wf_localE Σ (Γ ,,, stack_context_eta π2) ∥) ->
     conv_term Conv Γ b (Lambda_bd na A :: π1) t2 (appstack args2 (Eta_app na (eta_rename π1 0 A) :: ρ2)) ->
     conv_term leq Γ (tLambda na A b) π1 t2 π2.
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     intros e2 ir ht1 hv1 ht2 hv2 hx hwf1 hwf2 hc Σ wfΣ.
     destruct (heΣ _ wfΣ) as [hΣe]. destruct (hΣ _ wfΣ) as [cb].
     destruct (hc Σ wfΣ) as [c]. destruct (hx Σ wfΣ) as [x].
@@ -4871,7 +4875,7 @@ Equations (noeqns) isconv_array_values_aux
     (forall Σ, abstract_env_ext_rel X Σ -> ∥ wf_localE Σ (Γ ,,, stack_context_eta π1) ∥) ->
     conv_term Conv Γ t1 (appstack args1 (Eta_app na (eta_rename π2 0 A) :: ρ1)) b (Lambda_bd na A :: π2) ->
     conv_term leq Γ t1 π1 (tLambda na A b) π2.
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     intros e1 ir ht1 hv1 hwf1 hc Σ wfΣ.
     destruct (heΣ _ wfΣ) as [hΣe]. destruct (hΣ _ wfΣ) as [cb].
     destruct (hc Σ wfΣ) as [c]. destruct (hwf1 Σ wfΣ) as [w1].
@@ -4895,7 +4899,7 @@ Equations (noeqns) isconv_array_values_aux
     wtp Γ t π -> virt_ok t π = true ->
     (forall Σ, abstract_env_ext_rel X Σ -> ∥ wf_localE Σ (Γ ,,, stack_context_eta π) ∥) ->
     wf_universes Σ (eta_rename π 0 t).
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     intros ht hv hwf. destruct (heΣ _ wfΣ) as [hΣe]. destruct (hwf Σ wfΣ) as [w].
     destruct (no_Eta_arg π) eqn:hna.
     - pose proof (ctf_context (wt := welltypedE) (wfP := wf_extE) Σ Γ t π hΣe hna (ht Σ wfΣ)) as [T hT].
@@ -4950,7 +4954,7 @@ Equations (noeqns) isconv_array_values_aux
     (forall Σ, abstract_env_ext_rel X Σ -> ∥ ws_cumul_pbE_terms Σ (Γ ,,, stack_context_eta π1)
         (decompose_stack_eta π1).1 (decompose_stack_eta π2).1 ∥) ->
     conv_term leq Γ t1 π1 t2 π2.
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     intros hap ht1 ht2 hv1 hv2 hx hwf1 hwf2 hc ha Σ wfΣ.
     destruct (heΣ _ wfΣ) as [hΣe]. destruct (hΣ _ wfΣ) as [cb].
     destruct (ha Σ wfΣ) as [a]. destruct (hx Σ wfΣ) as [x].
@@ -4978,7 +4982,7 @@ Equations (noeqns) isconv_array_values_aux
     (forall Σ, abstract_env_ext_rel X Σ -> ∥ ws_cumul_pbE_terms Σ (Γ ,,, stack_context_eta π1)
         (decompose_stack_eta π1).1 (decompose_stack_eta π2).1 ∥) ->
     conv_term leq Γ t1 π1 t2 π2.
-  Proof using All.
+  Proof using cf nor X_type X reduce_factsE conv_factsE closed_context_conversionE welltypedE_context.
     intros ht1 ht2 hv1 hv2 hwf1 hwf2 hk ha Σ wfΣ.
     destruct (heΣ _ wfΣ) as [hΣe]. destruct (hΣ _ wfΣ) as [cb].
     destruct (ha Σ wfΣ) as [a]. destruct (hwf1 Σ wfΣ) as [w1].
@@ -5020,8 +5024,8 @@ Equations (noeqns) isconv_array_values_aux
     with inspect (reducible_head Γ t1 π1 h1) := {
     | exist (StepSome (rt1, ρ1)) eq1 with inspect (decompose_stack ρ1) := {
       | exist (l1, θ1) eq2
-        (* site 8 of the 11 reduce_stack sites *)
-        with inspect (reduce_args_E RedFlags.nodelta X_type X (Γ ,,, stack_context ρ1) rt1 l1 _) := {
+        (* reduction entry B13 *)
+        with inspect (reduce_args_E_with RedFlags.nodelta X_type X rfu (Γ ,,, stack_context ρ1) rt1 l1 _) := {
         | exist (Some (rt1', l1')) eq3 with inspect (rebuilt_ok rt1' l1' θ1) := {
           | exist true g2 := isconv_prog leq rt1' (appstack l1' θ1) t2 π2 aux ;
           | exist false _ := no (EtaStackRefusal (Γ ,,, focus_context π1) t1 (Γ ,,, focus_context π2) t2)
@@ -5033,8 +5037,8 @@ Equations (noeqns) isconv_array_values_aux
     | exist StepNone nored1 with inspect (reducible_head Γ t2 π2 h2) := {
       | exist (StepSome (rt2, ρ2)) eq1 with inspect (decompose_stack ρ2) := {
         | exist (l2, θ2) eq2
-          (* site 9 of the 11 reduce_stack sites *)
-          with inspect (reduce_args_E RedFlags.nodelta X_type X (Γ ,,, stack_context ρ2) rt2 l2 _) := {
+          (* reduction entry B14 *)
+          with inspect (reduce_args_E_with RedFlags.nodelta X_type X rfu (Γ ,,, stack_context ρ2) rt2 l2 _) := {
           | exist (Some (rt2', l2')) eq3 with inspect (rebuilt_ok rt2' l2' θ2) := {
             | exist true g2 := isconv_prog leq t1 π1 rt2' (appstack l2' θ2) aux ;
             | exist false _ := no (EtaStackRefusal (Γ ,,, focus_context π1) t1 (Γ ,,, focus_context π2) t2)
@@ -5213,24 +5217,24 @@ Equations (noeqns) isconv_array_values_aux
     etakD_pre; eapply fallback_k1_sound; eassumption.
   Qed.
 
-  Equations _isconv (s : state) (Γ : context)
+  Equations _isconv_fuel (s : state) (Γ : context)
             (t1 : term) (π1 : stack) (f1 : wf_stack π1) (h1 : wtp Γ t1 π1)
             (t2 : term) (π2 : stack) (f2 : wf_stack π2) (h2 : wtp Γ t2 π2)
             (aux : Aux s Γ t1 π1 t2 π2 f1 f2 h2)
   : Ret s Γ t1 π1 t2 π2 :=
-    _isconv Reduction Γ t1 π1 f1 h1 t2 π2 f2 h2 aux :=
+    _isconv_fuel Reduction Γ t1 π1 f1 h1 t2 π2 f2 h2 aux :=
       λ { | leq | hx | hv1 | hv2 | hwf1 | hwf2 | _ | _ | _ :=
             _isconv_red Γ leq t1 π1 f1 h1 t2 π2 f2 h2 hx hv1 hv2 hwf1 hwf2 aux } ;
 
-    _isconv Term Γ t1 π1 f1 h1 t2 π2 f2 h2 aux :=
+    _isconv_fuel Term Γ t1 π1 f1 h1 t2 π2 f2 h2 aux :=
       λ { | leq | hx | hv1 | hv2 | hwf1 | hwf2 | r1 | r2 | _ :=
             _isconv_prog Γ leq t1 π1 f1 h1 t2 π2 f2 h2 hx hv1 hv2 hwf1 hwf2 r1 r2 aux } ;
 
-    _isconv Args Γ t1 π1 f1 h1 t2 π2 f2 h2 aux :=
+    _isconv_fuel Args Γ t1 π1 f1 h1 t2 π2 f2 h2 aux :=
       λ { | leq | hx | _ | _ | hwf1 | hwf2 | _ | _ | _ :=
             _isconv_args leq Γ t1 π1 f1 h1 t2 π2 f2 h2 hx hwf1 hwf2 aux } ;
 
-    _isconv Fallback Γ t1 π1 f1 h1 t2 π2 f2 h2 aux :=
+    _isconv_fuel Fallback Γ t1 π1 f1 h1 t2 π2 f2 h2 aux :=
       λ { | leq | hx | hv1 | hv2 | hwf1 | hwf2 | r1 | r2 | hd :=
             _isconv_fallback Γ leq t1 π1 f1 h1 t2 π2 f2 h2 r1 r2 hd hx hv1 hv2 hwf1 hwf2 aux }.
 
@@ -5250,7 +5254,7 @@ Equations (noeqns) isconv_array_values_aux
       | Reduction | Term | Fallback | Args => Error (ConvNotEnoughFuel "isconv_full")
       end.
 
-  (** The conversion: the step function [_isconv] iterated, one unit of fuel per step. Every
+  (** The conversion: the step function [_isconv_fuel] iterated, one unit of conversion fuel per step. Every
       recursive call is on an [R]-smaller state (the [R] premise of [Aux], discharged by the
       obligations of the step function); termination is structural on the fuel. *)
   Fixpoint isconv_full_fuel (fu : fuel) (s : state) (Γ : context)
@@ -5260,27 +5264,51 @@ Equations (noeqns) isconv_array_values_aux
     match fu with
     | FuelO => Ret_out_of_fuel s Γ t1 π1 t2 π2
     | FuelS k =>
-      _isconv s Γ t1 π1 f1 h1 t2 π2 f2 h2
+      _isconv_fuel s Γ t1 π1 f1 h1 t2 π2 f2 h2
         (fun s' t1' π1' t2' π2' f1' f2' h1' h2' _ _ =>
            isconv_full_fuel (k tt) s' Γ t1' π1' f1' h1' t2' π2' f2' h2')
     end.
 
-  (** Every entry starts from the default fuel (2^62 units). *)
+  Transparent reduce_args_E_with.
+  Transparent reduce_termE.
+
+  End ConversionFuel.
+
+  (** The original step API uses full reduction fuel. *)
+  Definition _isconv := _isconv_fuel default_fuel.
+
+  (** Full conversion and reduction fuel (2^62 units each). *)
   Definition isconv_full (s : state) (Γ : context)
              (t1 : term) (π1 : stack) (f1 : wf_stack π1) (h1 : wtp Γ t1 π1)
              (t2 : term) (π2 : stack) (f2 : wf_stack π2) (h2 : wtp Γ t2 π2)
     : Ret s Γ t1 π1 t2 π2 :=
-    isconv_full_fuel default_fuel s Γ t1 π1 f1 h1 t2 π2 f2 h2.
+    isconv_full_fuel default_fuel default_fuel s Γ t1 π1 f1 h1 t2 π2 f2 h2.
 
   Inductive ConversionResultSummary :=
   | ConvSuccess : ConversionResultSummary
   | ConvError : ConversionError -> ConversionResultSummary.
 
-  Definition isconv Γ leq t1 π1 f1 h1 t2 π2 f2 h2 hx hv1 hv2 hwf1 hwf2 :=
-    match isconv_full Reduction Γ t1 π1 f1 h1 t2 π2 f2 h2 leq hx hv1 hv2 hwf1 hwf2 I I I with
+  (** Conversion fuel comes first at the public bounded entries; the machine's internal
+      [isconv_full_fuel] instead abstracts its section parameter [rfu] before [cfu]. *)
+  Definition isconv_fuel (cfu rfu : fuel) Γ leq t1 π1 f1 h1 t2 π2 f2 h2 hx hv1 hv2 hwf1 hwf2 :=
+    match isconv_full_fuel rfu cfu Reduction Γ t1 π1 f1 h1 t2 π2 f2 h2 leq hx hv1 hv2 hwf1 hwf2 I I I with
     | Success _ => ConvSuccess
     | Error e => ConvError e
     end.
+
+  Theorem isconv_fuel_sound :
+    forall cfu rfu Σ (wfΣ : abstract_env_ext_rel X Σ) Γ leq t1 π1 f1 h1 t2 π2 f2 h2 hx hv1 hv2 hwf1 hwf2,
+      isconv_fuel cfu rfu Γ leq t1 π1 f1 h1 t2 π2 f2 h2 hx hv1 hv2 hwf1 hwf2 = ConvSuccess ->
+      conv_cumE leq Σ (Γ ,,, stack_context_eta π1) (zipp_eta t1 π1) (zipp_eta t2 π2).
+  Proof using Type.
+    unfold isconv_fuel.
+    intros cfu rfu Σ wfΣ Γ leq t1 π1 f1 h1 t2 π2 f2 h2 hx hv1 hv2 hwf1 hwf2.
+    destruct isconv_full_fuel as [].
+    - auto.
+    - discriminate.
+  Qed.
+
+  Definition isconv := isconv_fuel default_fuel default_fuel.
 
   (* I6: [isconv_sound] keeps its statement, over E (η views, ws_cumul_pbE). *)
   Theorem isconv_sound :
@@ -5288,17 +5316,13 @@ Equations (noeqns) isconv_array_values_aux
       isconv Γ leq t1 π1 f1 h1 t2 π2 f2 h2 hx hv1 hv2 hwf1 hwf2 = ConvSuccess ->
       conv_cumE leq Σ (Γ ,,, stack_context_eta π1) (zipp_eta t1 π1) (zipp_eta t2 π2).
   Proof using Type.
-    unfold isconv.
-    intros Σ wfΣ Γ leq t1 π1 f1 h1 t2 π2 f2 h2 hx hv1 hv2 hwf1 hwf2.
-    destruct isconv_full as [].
-    - auto.
-    - discriminate.
+    exact (isconv_fuel_sound default_fuel default_fuel).
   Qed.
 
-  Program Definition isconv_term Γ leq t1
+  Program Definition isconv_term_fuel (cfu rfu : fuel) Γ leq t1
     (h1 : forall Σ (wfΣ : abstract_env_ext_rel X Σ), welltypedE Σ Γ t1) t2
     (h2 : forall Σ (wfΣ : abstract_env_ext_rel X Σ), welltypedE Σ Γ t2) :=
-    isconv Γ leq t1 [] eq_refl h1 t2 [] eq_refl h2 _ eq_refl eq_refl _ _.
+    isconv_fuel cfu rfu Γ leq t1 [] eq_refl h1 t2 [] eq_refl h2 _ eq_refl eq_refl _ _.
 
   Next Obligation.
     intros; try unfold PCUICSafeConversionEtaK4.conv_stack_ctx_eta; intros.
@@ -5320,15 +5344,42 @@ Equations (noeqns) isconv_array_values_aux
     constructor. cbn. exact (typingE_wf_local ht).
   Qed.
 
+  Theorem isconv_term_fuel_sound :
+    forall cfu rfu Σ (wfΣ : abstract_env_ext_rel X Σ) Γ leq t1 h1 t2 h2,
+      isconv_term_fuel cfu rfu Γ leq t1 h1 t2 h2 = ConvSuccess ->
+      conv_cumE leq Σ Γ t1 t2.
+  Proof using Type.
+    intros cfu rfu Σ wfΣ Γ leq t1 h1 t2 h2.
+    unfold isconv_term_fuel. intro h.
+    eapply isconv_fuel_sound in h; eauto.
+  Qed.
+
+  Definition isconv_term Γ leq t1 h1 t2 h2 :=
+    isconv_term_fuel default_fuel default_fuel Γ leq t1 h1 t2 h2.
+
   Theorem isconv_term_sound :
     forall Σ (wfΣ : abstract_env_ext_rel X Σ) Γ leq t1 h1 t2 h2,
       isconv_term Γ leq t1 h1 t2 h2 = ConvSuccess ->
       conv_cumE leq Σ Γ t1 t2.
   Proof using Type.
-    intros Σ wfΣ Γ leq t1 h1 t2 h2.
-    unfold isconv_term. intro h.
-    eapply isconv_sound in h; eauto.
+    exact (isconv_term_fuel_sound default_fuel default_fuel).
   Qed.
+
+  Lemma isconv_full_default_eq s Γ t1 π1 f1 h1 t2 π2 f2 h2 :
+    isconv_full s Γ t1 π1 f1 h1 t2 π2 f2 h2 =
+    isconv_full_fuel default_fuel default_fuel s Γ t1 π1 f1 h1 t2 π2 f2 h2.
+  Proof using Type. reflexivity. Qed.
+
+  Lemma isconv_default_eq Γ leq t1 π1 f1 h1 t2 π2 f2 h2 hx hv1 hv2 hwf1 hwf2 :
+    isconv Γ leq t1 π1 f1 h1 t2 π2 f2 h2 hx hv1 hv2 hwf1 hwf2 =
+    isconv_fuel default_fuel default_fuel Γ leq t1 π1 f1 h1 t2 π2 f2 h2 hx hv1 hv2 hwf1 hwf2.
+  Proof using Type. reflexivity. Qed.
+
+  Lemma isconv_term_default_eq Γ leq t1 h1 t2 h2 :
+    isconv_term Γ leq t1 h1 t2 h2 =
+    isconv_term_fuel default_fuel default_fuel Γ leq t1 h1 t2 h2.
+  Proof using Type. reflexivity. Qed.
+
   (* K6 row / G7: base's [isconv_complete] and [isconv_term_complete] are deleted.
      Under decision (C) a refusal claims nothing, and [ConversionResult] carries no
      [~P] payload to prove them from. *)
@@ -5340,9 +5391,6 @@ Equations (noeqns) isconv_array_values_aux
     ∥ forall (Σ : global_env_ext), wf Σ.1 -> forall Γ t T Γ',
       Σ ;;; Γ |- t : T -> wf_local Σ Γ' -> Σ ⊢ Γ = Γ' -> Σ ;;; Γ' |- t : T ∥.
   Proof using Type. exact (sq closed_context_conversion_inst). Qed.
-
-  Transparent reduce_args_E.
-  Transparent reduce_termE.
 
 End Conversion.
 
