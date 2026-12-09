@@ -48,6 +48,12 @@ successful answer:
 4. Full call-by-need machine: the unchanged `cbn_conv` entry with 4,000,000,000 steps.
 5. Full oracle: `default_fuel` for both conversion and reduction.
 
+`convert` is an ordinary `Definition` with dependent matches and a separate
+`convert_eqb_sound` proof for syntactic success. Local opacity and strategy guards
+keep both machine entries folded during elaboration; they are made transparent
+again after `convert`. Retain the `reduce_stack_full` opacity barrier and do not
+unfold `cbn_depth` or `default_fuel` to check this definition.
+
 The benchmark constants and the two immutable finite-fuel roots are top-level
 definitions, not rebuilt per conversion or selected at runtime. Conversion fuel
 bounds recursion depth; siblings share the predecessor. Each reducer entry starts
