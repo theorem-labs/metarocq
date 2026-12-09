@@ -229,6 +229,24 @@ Definition schedule_heta_l : forall Σ, abstract_env_ext_rel schedule_X Σ -> we
 Definition schedule_heta_r : forall Σ, abstract_env_ext_rel schedule_X Σ -> welltypedE Σ schedule_eta_Γ schedule_eta :=
   fun Σ _ => iswelltypedE (schedule_eta_r_typed Σ).
 
+(* R5's conversion witness, at [Conv] and [Cumul]: [schedule_eta] is the eta expansion of
+   [tRel 0] ([PCUICEtaDefs.eta_red]), and the scoping of the context and both terms is computed.
+   It holds in every environment, so no oracle runs. *)
+Lemma schedule_eta_convertible (Σ : global_env_ext) pb :
+  squash (PCUICWellScopedCumulativityEta.ws_cumul_pbE pb Σ schedule_eta_Γ (tRel 0) schedule_eta).
+Proof.
+  apply sq. constructor.
+  - reflexivity.
+  - reflexivity.
+  - reflexivity.
+  - exact (PCUICWellScopedCumulativityEta.JoinE_eta1_r Σ schedule_eta_Γ pb (tRel 0) schedule_eta
+      (PCUICEtaDefs.eta_red si_na (tRel 0) si_P)).
+Qed.
+Lemma schedule_eta_witness pb :
+  forall Σ (wfΣ : abstract_env_ext_rel schedule_X Σ),
+    squash (PCUICWellScopedCumulativityEta.ws_cumul_pbE pb Σ schedule_eta_Γ (tRel 0) schedule_eta).
+Proof. intros Σ _. exact (schedule_eta_convertible Σ pb). Qed.
+
 (* Identities at a closed type, also used below at N, the record, and int. *)
 Fixpoint iter_at (A : term) (n : nat) (t : term) : term :=
   match n with 0 => t | S n => tApp (tLambda si_na A (tRel 0)) (iter_at A n t) end.
@@ -247,7 +265,7 @@ Proof.
   assert (hi : Σ ;;; Γ |-E tLambda si_na A (tRel 0) : tProd si_na A A).
   { apply typeE_Lambda; [exact (iv_vass Σ Γ si_na A s (hA Γ hΓ) hs)|].
     pose proof (typeE_Rel Σ _ 0 (vass si_na A) w eq_refl) as hr.
-    cbn [decl_type] in hr. now rewrite hlift in hr. }
+    change (Σ ;;; Γ ,, vass si_na A |-E tRel 0 : lift0 1 A) in hr. now rewrite hlift in hr. }
   pose proof (typeE_App Σ Γ _ si_na A A _ _ hp hi IHn) as ha.
   now rewrite hsubst in ha.
 Qed.
@@ -261,11 +279,12 @@ Proof.
   pose (wP := iv_wf_P Σ Γ hΓ).
   pose (hP := typeE_Rel Σ _ 0 (vass si_na si_P) wP eq_refl).
   pose (wPx := iv_wf_vass Σ _ si_na (tRel 0) sProp wP hP eq_refl).
-  unfold iv_True. apply typeE_Prod.
-  - exact (iv_vass_s Σ Γ si_na si_P _ (iv_P_typed Σ Γ hΓ) eq_refl).
-  - exact (typeE_Prod Σ _ si_na (tRel 0) (tRel 1) sProp sProp
-      (iv_vass_s Σ _ si_na (tRel 0) sProp hP eq_refl)
-      (typeE_Rel Σ _ 1 (vass si_na si_P) wPx eq_refl)).
+  unfold iv_True.
+  exact (typeE_Prod Σ Γ si_na si_P (tProd si_na (tRel 0) (tRel 1)) (Sort.super sProp) sProp
+    (iv_vass_s Σ Γ si_na si_P _ (iv_P_typed Σ Γ hΓ) eq_refl)
+    (typeE_Prod Σ (Γ ,, vass si_na si_P) si_na (tRel 0) (tRel 1) sProp sProp
+      (iv_vass_s Σ (Γ ,, vass si_na si_P) si_na (tRel 0) sProp hP eq_refl)
+      (typeE_Rel Σ ((Γ ,, vass si_na si_P) ,, vass si_na (tRel 0)) 1 (vass si_na si_P) wPx eq_refl))).
 Qed.
 
 Definition ignore_prop_kn : kername := (MPfile ["EtaCbnPortfolio"], "ignore_prop").
@@ -305,7 +324,7 @@ Proof. exact (iter_id_typed ignore_Σ 6 [] localenv_nil iv_False (iv_False_typed
 Lemma r8_arg_r_typed : ignore_Σ ;;; [] |-E r8_arg_r : si_P.
 Proof. exact (iv_True_typed ignore_Σ [] localenv_nil). Qed.
 Lemma ignore_const_typed : ignore_Σ ;;; [] |-E tConst ignore_prop_kn [] : iv_PP.
-Proof. exact (typeE_Const _ _ ignore_prop_kn [] ignore_cb localenv_nil (or_introl eq_refl) eq_refl). Qed.
+Proof. exact (typeE_Const ignore_Σ [] ignore_prop_kn [] ignore_cb localenv_nil (or_introl eq_refl) eq_refl). Qed.
 Lemma r8_t_typed : ignore_Σ ;;; [] |-E r8_t : si_P.
 Proof. exact (typeE_App _ _ _ si_na si_P si_P _ _ (iv_PP_typed _ [] localenv_nil) ignore_const_typed r8_arg_l_typed). Qed.
 Lemma r8_u_typed : ignore_Σ ;;; [] |-E r8_u : si_P.
@@ -320,6 +339,111 @@ Lemma r8_hu : forall Σ, abstract_env_ext_rel ignore_X Σ -> welltypedE Σ [] r8
 Proof. intros Σ ->. exact (iswelltypedE r8_u_typed). Qed.
 Definition r8_cfu := fuel_of_N 32%N.
 Definition r8_rfu := fuel_of_N 5%N.
+
+(* Each conversion step hands its sub-comparisons the predecessor of its own fuel
+   ([PCUICSafeConversionEta.isconv_full_fuel]); the reduction fuel is passed unchanged
+   to every reducer call. These lemmas name the predecessors of [fuel_of_N n]. *)
+Definition fuel_pred (f : fuel) : fuel := match f with FuelO => FuelO | FuelS k => k tt end.
+Fixpoint fuel_pred_iter (d : nat) (f : fuel) : fuel :=
+  match d with 0 => f | S d => fuel_pred_iter d (fuel_pred f) end.
+Lemma fuel_of_pos_shift p : forall f,
+  fuel_of_pos p (fun _ => FuelS (fun _ => f)) = FuelS (fun _ => fuel_of_pos p (fun _ => f)).
+Proof.
+  induction p as [p IH|p IH|]; intros f; [| |reflexivity].
+  - change (FuelS (fun _ => fuel_of_pos p (fun _ => fuel_of_pos p (fun _ => FuelS (fun _ => f)))) =
+            FuelS (fun _ => FuelS (fun _ => fuel_of_pos p (fun _ => fuel_of_pos p (fun _ => f))))).
+    rewrite IH, IH. reflexivity.
+  - change (fuel_of_pos p (fun _ => fuel_of_pos p (fun _ => FuelS (fun _ => f))) =
+            FuelS (fun _ => fuel_of_pos p (fun _ => fuel_of_pos p (fun _ => f)))).
+    rewrite IH, IH. reflexivity.
+Qed.
+Lemma fuel_of_pos_succ p : forall f,
+  fuel_of_pos (Pos.succ p) (fun _ => f) = FuelS (fun _ => fuel_of_pos p (fun _ => f)).
+Proof.
+  induction p as [p IH|p IH|]; intros f; [|reflexivity|reflexivity].
+  change (fuel_of_pos (Pos.succ p) (fun _ => fuel_of_pos (Pos.succ p) (fun _ => f)) =
+          FuelS (fun _ => FuelS (fun _ => fuel_of_pos p (fun _ => fuel_of_pos p (fun _ => f))))).
+  rewrite IH, IH, fuel_of_pos_shift. reflexivity.
+Qed.
+Lemma fuel_of_N_pred n : fuel_pred (fuel_of_N (N.succ n)) = fuel_of_N n.
+Proof.
+  destruct n as [|p]; [reflexivity|].
+  change (fuel_pred (fuel_of_pos (Pos.succ p) (fun _ => FuelO)) = fuel_of_pos p (fun _ => FuelO)).
+  rewrite fuel_of_pos_succ. reflexivity.
+Qed.
+Lemma fuel_pred_iter_of_N d m :
+  fuel_pred_iter d (fuel_of_N (N.of_nat (d + m))) = fuel_of_N (N.of_nat m).
+Proof.
+  induction d as [|d IH]; [reflexivity|].
+  change (fuel_pred_iter d (fuel_pred (fuel_of_N (N.of_nat (S (d + m))))) = fuel_of_N (N.of_nat m)).
+  assert (hs : N.of_nat (S (d + m)) = N.succ (N.of_nat (d + m))) by (destruct (d + m); reflexivity).
+  rewrite hs, fuel_of_N_pred. exact IH.
+Qed.
+(* The d-th conversion step under the R8 root runs at [fuel_of_N (32 - d)]. *)
+Lemma r8_cfu_predecessor d m : (d + m = 32)%nat ->
+  fuel_pred_iter d r8_cfu = fuel_of_N (N.of_nat m).
+Proof.
+  intros h. unfold r8_cfu. rewrite <- (fuel_pred_iter_of_N d m), h. reflexivity.
+Qed.
+(* The same for the shipping bounded conversion fuel, 1278. *)
+Lemma r9_cfu_predecessor d m : (d + m = 1278)%nat ->
+  fuel_pred_iter d PCUICTypeCheckerEta.bounded_oracle_conv_fuel = fuel_of_N (N.of_nat m).
+Proof.
+  intros h. unfold PCUICTypeCheckerEta.bounded_oracle_conv_fuel, PCUICTypeCheckerEta.bounded_oracle_conv_fuel_N.
+  rewrite <- (fuel_pred_iter_of_N d m), h. reflexivity.
+Qed.
+
+(* R9: a bodiless constant [r9_axiom : Prop -> Prop] applied to a 2^20-step identity chain.
+   Its argument needs more reduction fuel than the bounded 1760 units and more steps than
+   the short machine's 10^6. After the argument comparison runs out of fuel, the Const
+   view finds no body and [unfold_prims_args] finds no primitive step, so the answer is the
+   ordinary [NotFoundConstant], although the two applications are convertible. *)
+Definition r9_ax_kn : kername := (MPfile ["EtaCbnPortfolio"], "r9_axiom").
+Definition r9_ax_cb : constant_body :=
+  {| cst_type := iv_PP; cst_body := None;
+     cst_universes := Monomorphic_ctx; cst_relevance := Relevant |}.
+Definition r9_env : global_env :=
+  mk_global_env ContextSet.empty [(r9_ax_kn, ConstantDecl r9_ax_cb)] Retroknowledge.empty.
+Definition r9_Σ : global_env_ext := (r9_env, Monomorphic_ctx).
+Lemma r9_wfE : wfE r9_env.
+Proof.
+  destruct si_wfE as [hu [hr _]]. split; [exact hu|]. split; [exact hr|].
+  apply globenv_decl; [constructor|]. constructor.
+  - constructor.
+  - exact si_on_udecl.
+  - exact (iv_vass si_Σ0 [] si_na iv_PP iv_sPP (iv_PP_typed si_Σ0 [] localenv_nil) eq_refl).
+  - cbn. intros op h; discriminate h.
+Qed.
+Lemma r9_wf_extE : wf_extE r9_Σ.
+Proof. split; [exact r9_wfE|exact si_on_udecl]. Qed.
+Definition r9_X : canonical_abstract_env_impl.π2.π1 :=
+  build_reference_impl_ext r9_Σ (sq r9_wf_extE).
+Definition r9_arg_l : term := tApp (schedule_iter 20) iv_False.
+Definition r9_t : term := tApp (tConst r9_ax_kn []) r9_arg_l.
+Definition r9_u : term := tApp (tConst r9_ax_kn []) iv_False.
+Lemma r9_arg_l_typed : r9_Σ ;;; [] |-E r9_arg_l : si_P.
+Proof.
+  exact (typeE_App r9_Σ [] (schedule_iter 20) si_na si_P si_P iv_sPP iv_False
+    (iv_PP_typed r9_Σ [] localenv_nil) (schedule_iter_typed r9_Σ 20 [] localenv_nil)
+    (iv_False_typed r9_Σ [] localenv_nil)).
+Qed.
+Lemma r9_ax_typed : r9_Σ ;;; [] |-E tConst r9_ax_kn [] : iv_PP.
+Proof. exact (typeE_Const r9_Σ [] r9_ax_kn [] r9_ax_cb localenv_nil (or_introl eq_refl) eq_refl). Qed.
+Lemma r9_t_typed : r9_Σ ;;; [] |-E r9_t : si_P.
+Proof. exact (typeE_App _ _ _ si_na si_P si_P _ _ (iv_PP_typed _ [] localenv_nil) r9_ax_typed r9_arg_l_typed). Qed.
+Lemma r9_u_typed : r9_Σ ;;; [] |-E r9_u : si_P.
+Proof.
+  exact (typeE_App _ _ _ si_na si_P si_P _ _ (iv_PP_typed _ [] localenv_nil) r9_ax_typed
+    (iv_False_typed r9_Σ [] localenv_nil)).
+Qed.
+Lemma r9_harg_l : forall Σ, abstract_env_ext_rel r9_X Σ -> welltypedE Σ [] r9_arg_l.
+Proof. intros Σ ->. exact (iswelltypedE r9_arg_l_typed). Qed.
+Lemma r9_ht : forall Σ, abstract_env_ext_rel r9_X Σ -> welltypedE Σ [] r9_t.
+Proof. intros Σ ->. exact (iswelltypedE r9_t_typed). Qed.
+Lemma r9_hu : forall Σ, abstract_env_ext_rel r9_X Σ -> welltypedE Σ [] r9_u.
+Proof. intros Σ ->. exact (iswelltypedE r9_u_typed). Qed.
+Definition r9_hfalse : forall Σ, abstract_env_ext_rel r9_X Σ -> welltypedE Σ [] iv_False :=
+  fun Σ _ => iswelltypedE (iv_False_typed Σ [] localenv_nil).
 
 Definition schedule_ordinary_error : ConversionError := HeadMismatch Conv [] iv_False [] iv_PP.
 Definition schedule_full_error : ConversionError := HeadMismatch Cumul [] iv_PP [] iv_False.
@@ -349,6 +473,30 @@ Section schedule_rows.
     refine (make_oracle (fun _ _ _ _ _ _ _ _ => Some ef) _
       SafeTemplateCheckerEtaConv.eta_oracle_conv_bounded
       SafeTemplateCheckerEtaConv.eta_oracle_conv_bounded_sound); intros; discriminate.
+  Defined.
+  (* R5's oracle: the bounded field is error-only, and the full field accepts exactly the eta
+     pair [tRel 0], [schedule_eta] in [schedule_eta_Γ], by the syntactic test [eta_pair_test].
+     Its soundness is [schedule_eta_convertible]; no real oracle runs. *)
+  Definition eta_pair_test (Γ : context) (t u : term) : bool :=
+    ReflectEq.eqb Γ schedule_eta_Γ && ReflectEq.eqb t (tRel 0) && ReflectEq.eqb u schedule_eta.
+  Lemma eta_pair_test_sound Γ t u :
+    eta_pair_test Γ t u = true -> Γ = schedule_eta_Γ /\ t = tRel 0 /\ u = schedule_eta.
+  Proof.
+    unfold eta_pair_test. intros h.
+    apply andb_prop in h as [hΓt hu]. apply andb_prop in hΓt as [hΓ ht].
+    exact (conj (ReflectEq.eqb_eq _ _ hΓ) (conj (ReflectEq.eqb_eq _ _ ht) (ReflectEq.eqb_eq _ _ hu))).
+  Qed.
+  Definition eta_witness_full (eb : ConversionError) : PCUICTypeCheckerEta.conv_oracle.
+  Proof.
+    refine (make_oracle
+      (fun _ _ Γ _ t _ u _ =>
+        if eta_pair_test Γ t u then None else Some (ConvNotEnoughFuel "eta-witness-other-pair"))
+      _ (fun _ _ _ _ _ _ _ _ _ _ => Some eb) _).
+    - intros X_type X Γ pb t ht u hu. cbv beta.
+      destruct (eta_pair_test Γ t u) eqn:e; intros h Σ wfΣ; [|discriminate h].
+      destruct (eta_pair_test_sound Γ t u e) as [-> [-> ->]].
+      exact (schedule_eta_convertible Σ pb).
+    - intros; discriminate.
   Defined.
   Definition schedule_accepts {A : Type} (r : PCUICTypeCheckerEta.check_result A) : bool :=
     match r with PCUICTypeCheckerEta.Checked_c _ => true | PCUICTypeCheckerEta.TypeError_c _ _ => false | PCUICTypeCheckerEta.Refused_c _ => false end.
@@ -421,27 +569,33 @@ Section schedule_rows.
   Example full_eta_no_rule pb :
     cbn_run _ schedule_X schedule_eta_Γ 1 pb (tRel 0) schedule_eta = CbnNoRule.
   Proof. destruct pb; vm_compute; reflexivity. Qed.
-  Example real_full_oracle_accepts_eta pb :
-    SafeTemplateCheckerEtaConv.eta_oracle_conv _ schedule_X schedule_eta_Γ pb
-      (tRel 0) schedule_heta_l schedule_eta schedule_heta_r = None.
-  Proof. destruct pb; vm_compute; reflexivity. Qed.
+  (* R5: the syntax test fails, both machines answer [CbnNoRule] ([short_eta_no_rule],
+     [full_eta_no_rule]), the bounded field errs, and the witness full field accepts.
+     The real oracles' answers on this pair come from D's native capture [P2-R5], not a Rocq
+     computation (plan decision dispatch://BET-2428/comment/f8e58345-ea2e-4453-8a32-4f7ff5b2ae19). *)
   Example R5_full_oracle_rescue pb :
     schedule_accepts (PCUICTypeCheckerEta.convert _ schedule_X
-      (CO := bounded_error_real_full schedule_ordinary_error)
+      (CO := eta_witness_full schedule_ordinary_error)
       pb schedule_eta_Γ (tRel 0) schedule_eta schedule_heta_l schedule_heta_r) = true.
   Proof. destruct pb; vm_compute; reflexivity. Qed.
   Example R5_full_oracle_rescue_after_fuel pb :
     schedule_accepts (PCUICTypeCheckerEta.convert _ schedule_X
-      (CO := bounded_error_real_full (ConvNotEnoughFuel "bounded-site"))
+      (CO := eta_witness_full (ConvNotEnoughFuel "bounded-site"))
       pb schedule_eta_Γ (tRel 0) schedule_eta schedule_heta_l schedule_heta_r) = true.
   Proof. destruct pb; vm_compute; reflexivity. Qed.
   Example R6_errors_distinct : schedule_ordinary_error <> schedule_full_error.
   Proof. discriminate. Qed.
+  (* The refusal is matched field by field, as aa5310a1's S5 did. The equation with the whole refusal, which holds
+     [schedule_X], did not finish under vm_compute or lazy (workbench b572756b8215, requests 14 and 17), while the
+     error and [t'] alone computed in under 0.01 s (request 16); normalising the environment is the inferred cost. *)
   Example R6_full_error_preserved pb :
-    PCUICTypeCheckerEta.convert _ schedule_X
+    match PCUICTypeCheckerEta.convert _ schedule_X
       (CO := error_only_oracle schedule_ordinary_error schedule_full_error)
-      pb [] iv_False iv_PP schedule_hfalse schedule_hpp =
-    PCUICTypeCheckerEta.Refused_c (NotCumulSmaller false schedule_X [] iv_False iv_PP iv_False iv_PP schedule_full_error).
+      pb [] iv_False iv_PP schedule_hfalse schedule_hpp with
+    | PCUICTypeCheckerEta.Refused_c (NotCumulSmaller _ le _ Γ t u t' u' e) =>
+        (le, Γ, t, u, t', u', e) = (false, [], iv_False, iv_PP, iv_False, iv_PP, schedule_full_error)
+    | _ => False
+    end.
   Proof. destruct pb; vm_compute; reflexivity. Qed.
   Example R7_full_direct_site pb :
     PCUICTypeCheckerEta.convert _ schedule_X
@@ -459,10 +613,6 @@ Section schedule_rows.
     option_map conv_error_fuel (SafeTemplateCheckerEtaConv.eta_oracle_conv_bounded _ ignore_X
       r8_cfu r8_rfu [] pb r8_arg_l r8_harg_l r8_arg_r r8_harg_r) = Some (Some "isconv_red 1").
   Proof. destruct pb; vm_compute; reflexivity. Qed.
-  Example R8_caught_exhaustion_succeeds pb :
-    SafeTemplateCheckerEtaConv.eta_oracle_conv_bounded _ ignore_X
-      r8_cfu r8_rfu [] pb r8_t r8_ht r8_u r8_hu = None.
-  Proof. destruct pb; vm_compute; reflexivity. Qed.
   Example R9_ordinary_error_then_full_machine pb :
     schedule_accepts (PCUICTypeCheckerEta.convert _ schedule_slow_X
       (CO := bounded_error_real_full schedule_ordinary_error)
@@ -470,7 +620,7 @@ Section schedule_rows.
   Proof. exact (R4a_bounded_ordinary_full_machine pb). Qed.
   Example R9_ordinary_error_then_full_oracle pb :
     schedule_accepts (PCUICTypeCheckerEta.convert _ schedule_X
-      (CO := bounded_error_real_full schedule_ordinary_error)
+      (CO := eta_witness_full schedule_ordinary_error)
       pb schedule_eta_Γ (tRel 0) schedule_eta schedule_heta_l schedule_heta_r) = true.
   Proof. exact (R5_full_oracle_rescue pb). Qed.
   Example R6_negative_machines_refuse pb :
@@ -482,41 +632,132 @@ Section schedule_rows.
     option_map conv_error_fuel (SafeTemplateCheckerEtaConv.eta_oracle_conv _ schedule_X [] pb
       iv_False schedule_hfalse iv_PP schedule_hpp) = Some None.
   Proof. destruct pb; vm_compute; reflexivity. Qed.
+
+  (* The exact first test of [PCUICTypeCheckerEta.convert]. *)
+  Definition syntactic_test (X_type : abstract_env_impl) (X : X_type.π2.π1) pb t u : bool :=
+    PCUICEqualityDec.eqb_term_upto_univ_napp (PCUICWfEnvEta.abstract_env_compare_universe X)
+      (PCUICWfEnvEta.abstract_env_compare_sort X)
+      (PCUICTypeCheckerEta.abstract_env_compare_global_instance X_type X) pb 0 t u.
+  Example R1_syntactic_test_true pb : syntactic_test _ schedule_X pb iv_False iv_False = true.
+  Proof. destruct pb; vm_compute; reflexivity. Qed.
+  Example R2_syntactic_test_false pb :
+    syntactic_test _ schedule_X pb (tRel 0) schedule_shared_beta = false.
+  Proof. destruct pb; vm_compute; reflexivity. Qed.
+  Example R3_R4_syntactic_test_false pb :
+    syntactic_test _ schedule_slow_X pb schedule_prod_t schedule_prod_u = false.
+  Proof. destruct pb; vm_compute; reflexivity. Qed.
+  Example R5_syntactic_test_false pb :
+    syntactic_test _ schedule_X pb (tRel 0) schedule_eta = false.
+  Proof. destruct pb; vm_compute; reflexivity. Qed.
+
+  (* R4b isolated: both oracle fields are error-only and the short machine exhausts,
+     so only the full machine can accept. *)
+  Example R4b_direct_full_machine_only pb :
+    schedule_accepts (PCUICTypeCheckerEta.convert _ schedule_slow_X
+      (CO := error_only_oracle (ConvNotEnoughFuel "bounded-direct-site") (ConvNotEnoughFuel "R4b-full-unreachable"))
+      pb [] schedule_prod_t schedule_prod_u schedule_hprod_t schedule_hprod_u) = true.
+  Proof. destruct pb; vm_compute; reflexivity. Qed.
+  Example R4b_nested_full_machine_only pb :
+    schedule_accepts (PCUICTypeCheckerEta.convert _ schedule_slow_X
+      (CO := error_only_oracle schedule_bounded_nested_fuel (ConvNotEnoughFuel "R4b-full-unreachable"))
+      pb [] schedule_prod_t schedule_prod_u schedule_hprod_t schedule_hprod_u) = true.
+  Proof. destruct pb; vm_compute; reflexivity. Qed.
+
+  (* R8: the application comparison reaches the argument comparison after three steps
+     (Reduction, Term, Args), so it compares the arguments at Conv, at conversion fuel
+     [fuel_of_N 29] ([r8_cfu_predecessor] with d = 3), with a fresh reduction fuel 5. Its
+     first step reduces [r8_arg_l] in the empty focus context, as the bare comparison does.
+     The bare comparison runs out of reduction fuel at every conversion fuel 1..32;
+     at 0 the conversion fuel itself is empty. The real bounded oracle's success on the
+     applications after that exhaustion comes from D's native capture [P2-R8], not a Rocq
+     computation: in Rocq it did not finish within 60 s even at conversion fuel 6 (plan decision
+     dispatch://BET-2428/comment/5ecf8b83-62a8-401d-b216-ccfc65a0b146). *)
+  Definition r8_arg_answers pb :=
+    map (fun n => option_map conv_error_fuel (SafeTemplateCheckerEtaConv.eta_oracle_conv_bounded _ ignore_X
+        (fuel_of_N (N.of_nat n)) r8_rfu [] pb r8_arg_l r8_harg_l r8_arg_r r8_harg_r)) (seq 0 33).
+  Example R8_arg_exhausts_at_every_cfu pb :
+    r8_arg_answers pb = Some (Some "isconv_full") :: map (fun _ => Some (Some "isconv_red 1")) (seq 1 32).
+  Proof. destruct pb; vm_compute; reflexivity. Qed.
+  Example R8_arguments_not_convertible pb :
+    option_map conv_error_fuel (SafeTemplateCheckerEtaConv.eta_oracle_conv _ ignore_X [] pb
+      r8_arg_l r8_harg_l r8_arg_r r8_harg_r) = Some None.
+  Proof. destruct pb; vm_compute; reflexivity. Qed.
+
+  (* R9 after inner exhaustion: the argument comparison runs at [fuel_of_N 1275]
+     ([r9_cfu_predecessor] with d = 3) and runs out of reduction fuel there. The real bounded
+     oracle's ordinary error on this convertible pair at the shipping fuels comes from D's native
+     capture [P2-R9], not a Rocq computation (plan decision
+     dispatch://BET-2428/comment/5ecf8b83-62a8-401d-b216-ccfc65a0b146). *)
+  Definition r9_arg_answers pb :=
+    map (fun n => option_map conv_error_fuel (SafeTemplateCheckerEtaConv.eta_oracle_conv_bounded _ r9_X
+        (fuel_of_N (N.of_nat n)) PCUICTypeCheckerEta.bounded_oracle_red_fuel [] pb
+        r9_arg_l r9_harg_l iv_False r9_hfalse)) (seq 1270 9).
+  Example R9_arg_exhausts_near_root pb :
+    r9_arg_answers pb = map (fun _ => Some (Some "isconv_red 1")) (seq 1270 9).
+  Proof. destruct pb; vm_compute; reflexivity. Qed.
+  Example R9_short_machine_exhausts pb :
+    cbn_run_budget _ r9_X [] 0 PCUICTypeCheckerEta.cbn_short_steps pb r9_t r9_u = CbnFail CbnWSteps.
+  Proof. destruct pb; vm_compute; reflexivity. Qed.
+  Example R9_full_machine_accepts pb :
+    cbn_run _ r9_X [] 0 pb r9_t r9_u = CbnYes.
+  Proof. destruct pb; vm_compute; reflexivity. Qed.
+  (* R9's fall-through, as R4 does: the bounded field answers an ordinary error and the full field
+     is error-only, so only the full machine can accept. *)
+  Example R9_ordinary_error_then_r9_full_machine pb :
+    schedule_accepts (PCUICTypeCheckerEta.convert _ r9_X
+      (CO := error_only_oracle (NotFoundConstant r9_ax_kn) (ConvNotEnoughFuel "R9-full-unreachable"))
+      pb [] r9_t r9_u r9_ht r9_hu) = true.
+  Proof. destruct pb; vm_compute; reflexivity. Qed.
 End schedule_rows.
 
 Fixpoint first_none (k : nat) (l : list (option ConversionError)) : N :=
   match l with [] => 0%N | None :: _ => N.of_nat k | Some _ :: l' => first_none (S k) l' end.
-Definition is_fuel_error (r : option ConversionError) : Prop :=
-  exists e, r = Some e /\ conv_error_fuel e <> None.
 
 Section fuel_rows.
   Fixpoint nest_prod (n : nat) (t : term) : term :=
     match n with 0 => t | S n => tProd si_na si_P (nest_prod n t) end.
-  Lemma nest_prod_typed (Σ : global_env_ext) n Γ (hΓ : wf_localE Σ Γ) :
-    Σ ;;; Γ |-E nest_prod n iv_False : si_P.
+  Lemma nest_prod_typed (Σ : global_env_ext) t
+      (ht : forall Γ, wf_localE Σ Γ -> Σ ;;; Γ |-E t : si_P) n Γ (hΓ : wf_localE Σ Γ) :
+    Σ ;;; Γ |-E nest_prod n t : si_P.
   Proof.
-    induction n in Γ, hΓ |- *; [exact (iv_False_typed Σ Γ hΓ)|].
-    apply typeE_Prod.
-    - exact (iv_vass_s Σ Γ si_na si_P _ (iv_P_typed Σ Γ hΓ) eq_refl).
-    - exact (IHn _ (iv_wf_P Σ Γ hΓ)).
+    induction n in Γ, hΓ |- *; [exact (ht Γ hΓ)|].
+    exact (typeE_Prod Σ Γ si_na si_P (nest_prod n t) (Sort.super sProp) sProp
+      (iv_vass_s Σ Γ si_na si_P _ (iv_P_typed Σ Γ hΓ) eq_refl) (IHn _ (iv_wf_P Σ Γ hΓ))).
   Qed.
-  Definition cfu_t := nest_prod 4 iv_False.
+  (* Conversion fuel: a beta redex under four products, against its reduct. *)
+  Definition cfu_t := nest_prod 4 (tApp iv_id iv_False).
+  Definition cfu_u := nest_prod 4 iv_False.
   Definition cfu_ht : forall Σ, abstract_env_ext_rel schedule_X Σ -> welltypedE Σ [] cfu_t :=
-    fun Σ _ => iswelltypedE (nest_prod_typed Σ 4 [] localenv_nil).
+    fun Σ _ => iswelltypedE (nest_prod_typed Σ _ (iv_app_typed Σ) 4 [] localenv_nil).
+  Definition cfu_hu : forall Σ, abstract_env_ext_rel schedule_X Σ -> welltypedE Σ [] cfu_u :=
+    fun Σ _ => iswelltypedE (nest_prod_typed Σ _ (iv_False_typed Σ) 4 [] localenv_nil).
+  (* Reduction fuel: a five-step beta chain against its reduct. *)
   Definition rfu_t := iter_id 5 iv_False.
   Definition rfu_ht : forall Σ, abstract_env_ext_rel schedule_X Σ -> welltypedE Σ [] rfu_t :=
     fun Σ _ => iswelltypedE (iter_id_typed Σ 5 [] localenv_nil iv_False (iv_False_typed Σ [] localenv_nil)).
   Definition cfu_result pb f := SafeTemplateCheckerEtaConv.eta_oracle_conv_bounded _ schedule_X
-    f (fuel_of_N 64%N) [] pb cfu_t cfu_ht cfu_t cfu_ht.
+    f (fuel_of_N 64%N) [] pb cfu_t cfu_ht cfu_u cfu_hu.
   Definition rfu_result pb f := SafeTemplateCheckerEtaConv.eta_oracle_conv_bounded _ schedule_X
     (fuel_of_N 64%N) f [] pb rfu_t rfu_ht iv_False schedule_hfalse.
   Definition cfu_K := first_none 0 (map (fun n => cfu_result Conv (fuel_of_N (N.of_nat n))) (seq 0 64)).
   Definition rfu_K := first_none 0 (map (fun n => rfu_result Conv (fuel_of_N (N.of_nat n))) (seq 0 64)).
   Eval vm_compute in (cfu_K, rfu_K).
-  Example cfu_0 pb : is_fuel_error (cfu_result pb (fuel_of_N 0%N)).
-  Proof. destruct pb; vm_compute; (eexists; split; [reflexivity|discriminate]). Qed.
-  Example cfu_K_minus_1 pb : is_fuel_error (cfu_result pb (fuel_of_N (N.pred cfu_K))).
-  Proof. destruct pb; vm_compute; (eexists; split; [reflexivity|discriminate]). Qed.
+  (* Hand traces. Conversion: two steps (Reduction, Term) per product, then Reduction, Term,
+     Fallback and Args on the innermost [Prop] and [tRel 0] pairs: 4 * 2 + 6 = 14.
+     Reduction: one machine unit per step on [iter_id 5 iv_False]: 2 * 5 + 1 = 11. *)
+  Example cfu_K_value : cfu_K = 14%N.
+  Proof. vm_compute. reflexivity. Qed.
+  Example rfu_K_value : rfu_K = 11%N.
+  Proof. vm_compute. reflexivity. Qed.
+  Example fuel_K_at_least_2 : (2 <=? cfu_K)%N = true /\ (2 <=? rfu_K)%N = true.
+  Proof. split; vm_compute; reflexivity. Qed.
+  (* Below K, the error names the tested fuel's own site, possibly nested. *)
+  Example cfu_0 pb :
+    option_map conv_error_fuel (cfu_result pb (fuel_of_N 0%N)) = Some (Some "isconv_full").
+  Proof. destruct pb; vm_compute; reflexivity. Qed.
+  Example cfu_K_minus_1 pb :
+    option_map conv_error_fuel (cfu_result pb (fuel_of_N (N.pred cfu_K))) = Some (Some "isconv_full").
+  Proof. destruct pb; vm_compute; reflexivity. Qed.
   Example cfu_at_K pb : cfu_result pb (fuel_of_N cfu_K) = None.
   Proof. destruct pb; vm_compute; reflexivity. Qed.
   Example cfu_K_plus_1 pb : cfu_result pb (fuel_of_N (N.succ cfu_K)) = None.
@@ -524,12 +765,14 @@ Section fuel_rows.
   Example cfu_default pb : cfu_result pb default_fuel = None.
   Proof. destruct pb; vm_compute; reflexivity. Qed.
   Example cfu_full_default pb :
-    SafeTemplateCheckerEtaConv.eta_oracle_conv _ schedule_X [] pb cfu_t cfu_ht cfu_t cfu_ht = None.
+    SafeTemplateCheckerEtaConv.eta_oracle_conv _ schedule_X [] pb cfu_t cfu_ht cfu_u cfu_hu = None.
   Proof. destruct pb; vm_compute; reflexivity. Qed.
-  Example rfu_0 pb : is_fuel_error (rfu_result pb (fuel_of_N 0%N)).
-  Proof. destruct pb; vm_compute; (eexists; split; [reflexivity|discriminate]). Qed.
-  Example rfu_K_minus_1 pb : is_fuel_error (rfu_result pb (fuel_of_N (N.pred rfu_K))).
-  Proof. destruct pb; vm_compute; (eexists; split; [reflexivity|discriminate]). Qed.
+  Example rfu_0 pb :
+    option_map conv_error_fuel (rfu_result pb (fuel_of_N 0%N)) = Some (Some "isconv_red 1").
+  Proof. destruct pb; vm_compute; reflexivity. Qed.
+  Example rfu_K_minus_1 pb :
+    option_map conv_error_fuel (rfu_result pb (fuel_of_N (N.pred rfu_K))) = Some (Some "isconv_red 1").
+  Proof. destruct pb; vm_compute; reflexivity. Qed.
   Example rfu_at_K pb : rfu_result pb (fuel_of_N rfu_K) = None.
   Proof. destruct pb; vm_compute; reflexivity. Qed.
   Example rfu_K_plus_1 pb : rfu_result pb (fuel_of_N (N.succ rfu_K)) = None.
@@ -565,6 +808,8 @@ Section failure_inventory.
     cbn_run_budget X_type X Γ #|Γ| steps pb t u = CbnNoRule ->
     cbn_conv_budget X_type X steps pb Γ t u = false.
   Proof. intro h. unfold cbn_conv_budget. now rewrite h. Qed.
+  Lemma no_rule_is_not_failure w : CbnNoRule <> CbnFail w.
+  Proof. discriminate. Qed.
   (* Named arguments, including ignored payloads: no catch-all constructor arm. *)
   Definition conversion_error_name (e : ConversionError) : string :=
     match e with
@@ -619,7 +864,7 @@ Lemma portfolio_add_wfE (Σ : global_env) kn A b s
     (hb : (Σ, Monomorphic_ctx) ;;; [] |-E b : A)
     (hA : (Σ, Monomorphic_ctx) ;;; [] |-E A : tSort s)
     (hs : isSortRel s Relevant)
-    (hp : prim_op_of (Σ, Monomorphic_ctx) kn = None) :
+    (hp : prim_op_of Σ kn = None) :
   wfE (portfolio_add Σ kn A b).
 Proof.
   destruct Σ as [univs decls retro].
@@ -628,7 +873,7 @@ Proof.
   - exact hf.
   - exact hu.
   - exact (iv_vdef _ [] si_na b A s hb hA hs).
-  - intros op hop. rewrite hp in hop. discriminate.
+  - intros op hop. unfold prim_op_of in *. cbn in *. congruence.
 Qed.
 
 (* Delta gates are essential here. [nodelta] still performs beta/iota/fix;
@@ -724,7 +969,7 @@ Section nat_typing.
     - split; [reflexivity|]. constructor; [reflexivity|constructor].
     - reflexivity.
     - exact (iv_wf_vass Σ Γ nat_zna fo_N Sort.type1 hΓ (nat_type_typed Γ hΓ) eq_refl).
-    - exact (alpha_eq_reflexive (pcontext nat_pred)).
+    - exact (MetaRocq.PCUIC.PCUICEquality.alpha_eq_reflexive (pcontext nat_pred)).
     - reflexivity.
     - reflexivity.
     - constructor.
@@ -785,7 +1030,7 @@ Lemma nat_gate_typed Γ (hΓ : wf_localE nat_entry_Σ Γ) c (hc : nat_entry_Σ ;
 Proof.
   exact (typeE_App _ _ _ si_na fo_N fo_N _ c
     (nat_gate_type_typed _ nat_entry_declared Γ hΓ)
-    (typeE_Const _ _ nat_gate_kn [] (portfolio_cb nat_gate_ty nat_gate_body) hΓ (or_introl eq_refl) eq_refl) hc).
+    (typeE_Const nat_entry_Σ Γ nat_gate_kn [] (portfolio_cb nat_gate_ty nat_gate_body) hΓ (or_introl eq_refl) eq_refl) hc).
 Qed.
 Definition nat_entry_Γ : context := [vass si_na fo_N].
 Lemma nat_entry_wf_Γ : wf_localE nat_entry_Σ nat_entry_Γ.
@@ -808,7 +1053,7 @@ Proof.
   refine (typeE_Fix _ _ nat_G_block 0 _ hΓ hg eq_refl _ _ hw).
   - constructor; [|constructor]. exact (iv_vass _ Γ si_na nat_result_ty _ ht eq_refl).
   - constructor; [|constructor].
-    apply (iv_vdef _ _ si_na _ (lift0 1 nat_result_ty) _).
+    eapply (iv_vdef _ _ si_na _ (lift0 1 nat_result_ty) _).
     + apply typeE_Lambda.
       * exact (iv_vass _ _ si_na fo_N Sort.type1 (nat_type_typed _ nat_entry_declared _ wf) eq_refl).
       * exact (iv_False_typed _ _ (nat_wf_push _ nat_entry_declared _ wf)).
@@ -843,7 +1088,7 @@ Proof.
     split; [reflexivity|]. split; [reflexivity|apply cumulE_Refl]. }
   refine (typeE_Fix _ _ nat_F_block 0 _ nat_entry_wf_Γ hg eq_refl _ _ hw).
   - constructor; [|constructor]. exact (iv_vass _ _ si_na nat_result_ty _ ht eq_refl).
-  - constructor; [|constructor]. apply (iv_vdef _ _ si_na nat_F_body (lift0 1 nat_result_ty) _).
+  - constructor; [|constructor]. eapply (iv_vdef _ _ si_na nat_F_body (lift0 1 nat_result_ty) _).
     + apply typeE_Lambda.
       * exact (iv_vass _ _ si_na fo_N Sort.type1 (nat_type_typed _ nat_entry_declared _ wf) eq_refl).
       * apply (iter_id_typed _ 12 _ wfx).
@@ -901,9 +1146,9 @@ Section record_typing.
   Lemma box_gate_type_typed Γ (hΓ : wf_localE Σ Γ) :
     Σ ;;; Γ |-E box_gate_ty : si_P.
   Proof.
-    apply typeE_Prod.
-    - exact (iv_vass_s Σ Γ si_na box_type sProp (box_type_typed Γ hΓ) eq_refl).
-    - exact (box_type_typed _ (box_wf_push Γ hΓ)).
+    exact (typeE_Prod Σ Γ si_na box_type box_type sProp sProp
+      (iv_vass_s Σ Γ si_na box_type sProp (box_type_typed Γ hΓ) eq_refl)
+      (box_type_typed _ (box_wf_push Γ hΓ))).
   Qed.
   Lemma box_iter_typed n Γ (hΓ : wf_localE Σ Γ) t (ht : Σ ;;; Γ |-E t : box_type) :
     Σ ;;; Γ |-E iter_at box_type n t : box_type.
@@ -940,8 +1185,8 @@ Section record_typing.
     pose (w := iv_wf_vass Σ Γ iv_fna iv_True sProp hΓ (iv_True_typed Σ Γ hΓ) eq_refl).
     refine (typeE_App Σ Γ _ iv_fna iv_True box_type sProp iv_true_intro _ hpartial
       (iv_true_intro_typed Σ Γ hΓ)).
-    apply typeE_Prod; [exact (iv_vass_s Σ Γ iv_fna iv_True sProp (iv_True_typed Σ Γ hΓ) eq_refl)|].
-    exact (box_type_typed _ w).
+    exact (typeE_Prod Σ Γ iv_fna iv_True box_type sProp sProp
+      (iv_vass_s Σ Γ iv_fna iv_True sProp (iv_True_typed Σ Γ hΓ) eq_refl) (box_type_typed _ w)).
   Qed.
   Lemma box_projection_typed Γ c (hc : Σ ;;; Γ |-E c : box_type) :
     Σ ;;; Γ |-E box_proj c : iv_True.
@@ -975,7 +1220,7 @@ Lemma box_gate_typed Γ (hΓ : wf_localE box_entry_Σ Γ) c (hc : box_entry_Σ ;
 Proof.
   exact (typeE_App _ _ _ si_na box_type box_type sProp c
     (box_gate_type_typed _ box_entry_declared Γ hΓ)
-    (typeE_Const _ _ box_gate_kn [] (portfolio_cb box_gate_ty box_gate_body) hΓ (or_introl eq_refl) eq_refl) hc).
+    (typeE_Const box_entry_Σ Γ box_gate_kn [] (portfolio_cb box_gate_ty box_gate_body) hΓ (or_introl eq_refl) eq_refl) hc).
 Qed.
 Definition box_entry_Γ : context := [vass si_na box_type].
 Lemma box_entry_wf_Γ : wf_localE box_entry_Σ box_entry_Γ.
@@ -1037,7 +1282,7 @@ Proof. split; [exact fallback_wfE|exact si_on_udecl]. Qed.
 Definition fallback_X : canonical_abstract_env_impl.π2.π1 :=
   build_reference_impl_ext fallback_Σ (sq fallback_wf_extE).
 Lemma fallback_const_typed : fallback_Σ ;;; [] |-E tConst fallback_kn [] : si_P.
-Proof. exact (typeE_Const _ _ fallback_kn [] (portfolio_cb si_P fallback_body) localenv_nil (or_introl eq_refl) eq_refl). Qed.
+Proof. exact (typeE_Const fallback_Σ [] fallback_kn [] (portfolio_cb si_P fallback_body) localenv_nil (or_introl eq_refl) eq_refl). Qed.
 
 Section reduction_entry_rows.
   Inductive reduction_site :=
@@ -1269,14 +1514,16 @@ Print Assumptions R4b_bounded_nested_full_machine.
 Print Assumptions R4_full_machine_without_full_oracle.
 Print Assumptions short_eta_no_rule.
 Print Assumptions full_eta_no_rule.
-Print Assumptions real_full_oracle_accepts_eta.
+Print Assumptions schedule_eta_convertible.
+Print Assumptions schedule_eta_witness.
+Print Assumptions eta_pair_test_sound.
+Print Assumptions eta_witness_full.
 Print Assumptions R5_full_oracle_rescue.
 Print Assumptions R5_full_oracle_rescue_after_fuel.
 Print Assumptions R6_full_error_preserved.
 Print Assumptions R7_full_direct_site.
 Print Assumptions R7_full_nested_site.
 Print Assumptions R8_arg_exhausts_fuel.
-Print Assumptions R8_caught_exhaustion_succeeds.
 Print Assumptions R9_ordinary_error_then_full_machine.
 Print Assumptions R9_ordinary_error_then_full_oracle.
 Print Assumptions R6_negative_machines_refuse.
@@ -1321,3 +1568,44 @@ Print Assumptions SafeTemplateCheckerEtaConv.eta_oracle_conv_bounded_sound.
 Print Assumptions PCUICTypeCheckerEta.convert_eqb_sound.
 Print Assumptions PCUICTypeCheckerEta.convert.
 Print Assumptions SafeTemplateCheckerEtaConv.eta_conv_oracle.
+Print Assumptions portfolio_bounds.
+Print Assumptions R6_errors_distinct.
+Print Assumptions failure_is_not_acceptance.
+Print Assumptions no_rule_is_not_acceptance.
+Print Assumptions no_rule_is_not_failure.
+Print Assumptions oracle_error_is_not_acceptance.
+Print Assumptions all_reduction_sites_complete.
+Print Assumptions all_reduction_sites_unique.
+Print Assumptions PCUICSafeReduceEta.reduce_stack_default_eq.
+Print Assumptions PCUICSafeReduceEta.reduce_term_default_eq.
+Print Assumptions PCUICSafeReduceEtaBridge.reduce_stack_E_default_eq.
+Print Assumptions PCUICSafeReduceEtaBridge.reduce_args_E_default_eq.
+Print Assumptions PCUICSafeConversionEta.isconv_full_default_eq.
+Print Assumptions PCUICSafeConversionEta.isconv_default_eq.
+Print Assumptions PCUICSafeConversionEta.isconv_term_default_eq.
+Print Assumptions SafeTemplateCheckerEtaConv.eta_oracle_conv_default_eq.
+Print Assumptions fuel_of_pos_shift.
+Print Assumptions fuel_of_pos_succ.
+Print Assumptions fuel_of_N_pred.
+Print Assumptions fuel_pred_iter_of_N.
+Print Assumptions r8_cfu_predecessor.
+Print Assumptions r9_cfu_predecessor.
+Print Assumptions r9_wfE.
+Print Assumptions r9_harg_l.
+Print Assumptions r9_ht.
+Print Assumptions r9_hu.
+Print Assumptions R1_syntactic_test_true.
+Print Assumptions R2_syntactic_test_false.
+Print Assumptions R3_R4_syntactic_test_false.
+Print Assumptions R5_syntactic_test_false.
+Print Assumptions R4b_direct_full_machine_only.
+Print Assumptions R4b_nested_full_machine_only.
+Print Assumptions R8_arg_exhausts_at_every_cfu.
+Print Assumptions R8_arguments_not_convertible.
+Print Assumptions R9_arg_exhausts_near_root.
+Print Assumptions R9_short_machine_exhausts.
+Print Assumptions R9_full_machine_accepts.
+Print Assumptions R9_ordinary_error_then_r9_full_machine.
+Print Assumptions cfu_K_value.
+Print Assumptions rfu_K_value.
+Print Assumptions fuel_K_at_least_2.
