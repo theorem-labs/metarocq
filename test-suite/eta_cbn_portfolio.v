@@ -1433,7 +1433,14 @@ Section reduction_entry_rows.
       (entry_Γ f) pb (entry_t f) (entry_ht f) (entry_u f) (entry_hu f).
   Definition entry_K s : N :=
     first_none 0 (map (fun n => entry_result s Conv (fuel_of_N (N.of_nat n))) (seq 0 128)).
-  Eval vm_compute in map (fun s => (reduction_site_name s, entry_K s)) all_reduction_sites.
+  (* B09's and B10's real-oracle answers come from D's native entry captures, not a Rocq computation: in Rocq
+     their bounded and full oracle goals did not finish within 20 s (workbench b572756b8215, request 23; plan
+     decision dispatch://BET-2428/comment/82a9f1e9-10d6-4f44-b4f9-234be0d102ad). Their typed fixtures and
+     their places in the site inventory stay. *)
+  Definition rocq_computed_site (s : reduction_site) : bool :=
+    match s with B09 | B10 => false | _ => true end.
+  Definition rocq_computed_sites := filter rocq_computed_site all_reduction_sites.
+  Eval vm_compute in map (fun s => (reduction_site_name s, entry_K s)) rocq_computed_sites.
   Definition entry_boundary s pb : Prop :=
     (0 <? entry_K s)%N = true /\
     entry_result s pb (fuel_of_N (N.pred (entry_K s))) =
@@ -1443,47 +1450,43 @@ Section reduction_entry_rows.
     entry_result s pb default_fuel = None.
   (* These are fixture boundaries, not a monotonicity claim about arbitrary terms.
      In particular every lower-bound answer names the actual physical site's error. *)
-  Theorem reduction_entry_boundary s pb : entry_boundary s pb.
-  Proof. destruct s, pb; vm_compute; repeat split; reflexivity. Qed.
+  Theorem reduction_entry_boundary s pb : rocq_computed_site s = true -> entry_boundary s pb.
+  Proof. intros h; destruct s; try discriminate h; destruct pb; vm_compute; repeat split; reflexivity. Qed.
   Example B01_boundary pb : entry_boundary B01 pb.
-  Proof. exact (reduction_entry_boundary B01 pb). Qed.
+  Proof. exact (reduction_entry_boundary B01 pb eq_refl). Qed.
   Example B02_boundary pb : entry_boundary B02 pb.
-  Proof. exact (reduction_entry_boundary B02 pb). Qed.
+  Proof. exact (reduction_entry_boundary B02 pb eq_refl). Qed.
   Example B03_boundary pb : entry_boundary B03 pb.
-  Proof. exact (reduction_entry_boundary B03 pb). Qed.
+  Proof. exact (reduction_entry_boundary B03 pb eq_refl). Qed.
   Example B04_boundary pb : entry_boundary B04 pb.
-  Proof. exact (reduction_entry_boundary B04 pb). Qed.
+  Proof. exact (reduction_entry_boundary B04 pb eq_refl). Qed.
   Example B05_boundary pb : entry_boundary B05 pb.
-  Proof. exact (reduction_entry_boundary B05 pb). Qed.
+  Proof. exact (reduction_entry_boundary B05 pb eq_refl). Qed.
   Example B06_boundary pb : entry_boundary B06 pb.
-  Proof. exact (reduction_entry_boundary B06 pb). Qed.
+  Proof. exact (reduction_entry_boundary B06 pb eq_refl). Qed.
   Example B07_boundary pb : entry_boundary B07 pb.
-  Proof. exact (reduction_entry_boundary B07 pb). Qed.
+  Proof. exact (reduction_entry_boundary B07 pb eq_refl). Qed.
   Example B08_boundary pb : entry_boundary B08 pb.
-  Proof. exact (reduction_entry_boundary B08 pb). Qed.
-  Example B09_boundary pb : entry_boundary B09 pb.
-  Proof. exact (reduction_entry_boundary B09 pb). Qed.
-  Example B10_boundary pb : entry_boundary B10 pb.
-  Proof. exact (reduction_entry_boundary B10 pb). Qed.
+  Proof. exact (reduction_entry_boundary B08 pb eq_refl). Qed.
   Example B11_boundary pb : entry_boundary B11 pb.
-  Proof. exact (reduction_entry_boundary B11 pb). Qed.
+  Proof. exact (reduction_entry_boundary B11 pb eq_refl). Qed.
   Example B12_boundary pb : entry_boundary B12 pb.
-  Proof. exact (reduction_entry_boundary B12 pb). Qed.
+  Proof. exact (reduction_entry_boundary B12 pb eq_refl). Qed.
   Example B13_boundary pb : entry_boundary B13 pb.
-  Proof. exact (reduction_entry_boundary B13 pb). Qed.
+  Proof. exact (reduction_entry_boundary B13 pb eq_refl). Qed.
   Example B14_boundary pb : entry_boundary B14 pb.
-  Proof. exact (reduction_entry_boundary B14 pb). Qed.
-  Theorem reduction_entry_default_changes_boundary s pb :
+  Proof. exact (reduction_entry_boundary B14 pb eq_refl). Qed.
+  Theorem reduction_entry_default_changes_boundary s pb (h : rocq_computed_site s = true) :
     entry_result s pb (fuel_of_N (N.pred (entry_K s))) <> entry_result s pb default_fuel.
   Proof.
-    destruct (reduction_entry_boundary s pb) as [hK [hlo [hat [hnext hfull]]]].
+    destruct (reduction_entry_boundary s pb h) as [hK [hlo [hat [hnext hfull]]]].
     rewrite hlo, hfull. discriminate.
   Qed.
-  Theorem reduction_entry_full_oracle s pb :
+  Theorem reduction_entry_full_oracle s pb : rocq_computed_site s = true ->
     let f := reduction_fixture_at s in
     SafeTemplateCheckerEtaConv.eta_oracle_conv _ (entry_X f) (entry_Γ f) pb
       (entry_t f) (entry_ht f) (entry_u f) (entry_hu f) = None.
-  Proof. destruct s, pb; vm_compute; reflexivity. Qed.
+  Proof. intros h; destruct s; try discriminate h; destruct pb; vm_compute; reflexivity. Qed.
 End reduction_entry_rows.
 
 Section default_specialization_rows.
@@ -1579,8 +1582,6 @@ Print Assumptions B05_boundary.
 Print Assumptions B06_boundary.
 Print Assumptions B07_boundary.
 Print Assumptions B08_boundary.
-Print Assumptions B09_boundary.
-Print Assumptions B10_boundary.
 Print Assumptions B11_boundary.
 Print Assumptions B12_boundary.
 Print Assumptions B13_boundary.
