@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""BET-2428 P1 diagnostic hooks in extracted OCaml (m2-shadow; never merged).
+"""BET-2428 P2 format-6 diagnostic hooks in D's extracted OCaml (bet-2428/p2-direct; never merged).
 
-``python3 probe_patch.py <src dir>`` installs the format-5 writer's hooks.
-The shadow answer is discarded. Only a verdict-oracle CPU cut changes the schedule:
-it returns ConvNotEnoughFuel so the existing full-machine fallback actually runs.
-With observation off the original oracle and default_fuel are used unchanged.
+``python3 probe_patch.py <src dir> [--snapshot-clean <dir>]`` installs the hooks of the format-6 writer,
+``src/bet2428_probe.ml``, around C's real five-stage ``convert`` (syntactic, short machine, bounded oracle, full
+machine, full oracle) and around the real finite fuels of the oracles. The hooks only observe: they substitute no
+fuel, cut no oracle and change no answer. With observation off (``Bet2428_probe.on = false``) each solver site
+evaluates its original extracted expression with its original arguments: no fuel is wrapped and no key is
+computed. The short budget passes through ``Bet2428_probe.short_budget``, which returns the extracted
+``cbn_short_steps`` itself unless a native capture sets ``BET2428_CAPTURE=1`` and ``BET2428_CAPTURE_SHORT_STEPS``.
+bench/PROBE.md, "Extracted hooks", lists the hooks.
 
 Each rewrite replaces one text by another in one file. Before anything is written, every rewrite of every file is
 checked on the files as they are:
@@ -18,10 +22,11 @@ checked on the files as they are:
 
 A refusal writes nothing, prints ``probe_patch: refused: <reason>`` and exits 1, so the build stops; the probe
 build never runs without a hook. Exit 0 prints one line per rewrite, ``made`` or ``already made``. Each file is
-replaced through a temporary file in the same directory.
+replaced through a temporary file in the same directory. With ``--snapshot-clean`` the nine P2 module pairs
+(``SNAPSHOT_FILES``, extraction_compare.py's ``P2_BASE_STEMS``) are first saved unpatched, for compare-exact.
 
-Common anchors come from F's extraction (66799c56d6f7). The schedule anchors require the real candidate
-extraction, which ``bench/test_probe_patch.py`` reads from BET2428_CANDIDATE_EXTRACTED_SRC.
+Every anchor comes from C's real unpatched extraction (73e5410b24d2, H1 build attempt 8111199729cf), which
+``bench/test_probe_patch.py`` reads from BET2428_CANDIDATE_EXTRACTED_SRC; F's extraction (66799c56d6f7) refuses.
 """
 
 from __future__ import annotations
@@ -124,8 +129,10 @@ _DECLS = Rewrite(
 """,
 )
 
-# Keep the extracted decision tree intact. Hook its entry, solver calls and result, rather
-# than copying the scheduler into the patch. Missing new entry points refuse the whole plan.
+# Keep the extracted decision tree intact. Hook its entry, its five stages in their actual order and its result,
+# rather than copying the scheduler into the patch. Each solver site runs its original extracted expression in the
+# [else] branch of a test of [Bet2428_probe.on]; the [then] branch runs that same expression with the stage's hooks.
+# Missing new entry points refuse the whole plan.
 _CONVERT = Rewrite(
     file="pCUICTypeCheckerEta.ml",
     function="convert",
@@ -138,61 +145,112 @@ let convert cf x_type x cO le _UU0393_ t0 u =
 """,
 )
 
+# Stage 1. [short_budget] returns the extracted [cbn_short_steps] itself unless a native capture overrides it; it
+# is applied with observation off too, for verdict parity (bet2428_probe.mli).
 _CONVERT_SHORT = Rewrite(
     file="pCUICTypeCheckerEta.ml",
     function="convert",
     name="short-machine attempt",
     before="cbn_conv_budget cf x_type x cbn_short_steps le _UU0393_ t0 u",
     after="""\
-(let bet2428_budget = Bet2428_probe.short_budget cbn_short_steps in
-          Bet2428_probe.conv_to_machine bet2428_budget;
-          let bet2428_answer =
-            cbn_conv_budget cf x_type x bet2428_budget le _UU0393_ t0 u in
-          if bet2428_answer && Bet2428_probe.shadow_due () then begin
-            let bet2428_cut = ConvNotEnoughFuel
-              (Caml_bytestring.bytestring_of_caml_string "bet2428-oracle-cpu-cut") in
-            let bet2428_key = Bet2428_probe.oracle_key le _UU0393_ t0 u in
-            ignore (Bet2428_probe.run_oracle ~key:bet2428_key ~shadow:true
-              (fun () -> oracle_conv cf cO
-                x_type x _UU0393_ le t0 u)
-              conv_error_fuel bet2428_cut)
-          end;
-          bet2428_answer)""",
+(if Bet2428_probe.on then begin
+            let bet2428_budget = Bet2428_probe.short_budget cbn_short_steps in
+            Bet2428_probe.conv_to_machine bet2428_budget;
+            cbn_conv_budget cf x_type x bet2428_budget le _UU0393_ t0 u
+          end
+          else
+            cbn_conv_budget cf x_type x (Bet2428_probe.short_budget cbn_short_steps)
+              le _UU0393_ t0 u)""",
 )
 
-_CONVERT_ORACLE = Rewrite(
+
+def _nested_fuel(indent: str) -> str:
+    """[run_oracle]'s [nested_fn]: a fuel site inside a structured error, never a top-level [ConvNotEnoughFuel]."""
+    return (f"{indent}(fun bet2428_e ->\n"
+            f"{indent}  match bet2428_e with\n"
+            f"{indent}  | ConvNotEnoughFuel _ -> false\n"
+            f"{indent}  | _ -> (match conv_error_fuel bet2428_e with Some _ -> true | None -> false))")
+
+
+# Stage 2. The short machine has closed when its call returned false, so the key is computed here, once per
+# conversion, before the bounded oracle opens, and only when observation is on. Its [let] spans the whole
+# [match], so the full oracle (stage 4) reuses it. The bounds are the extracted N constants behind the two fuels.
+_CONVERT_BOUNDED = Rewrite(
     file="pCUICTypeCheckerEta.ml",
     function="convert",
-    name="oracle attempt and original fuel site",
-    before="oracle_conv cf cO x_type x _UU0393_ le t0 u",
-    after="""\
-(if not Bet2428_probe.on then oracle_conv cf cO x_type x _UU0393_ le t0 u
-          else
-            let bet2428_cut = ConvNotEnoughFuel
-              (Caml_bytestring.bytestring_of_caml_string "bet2428-oracle-cpu-cut") in
-            let bet2428_key = Bet2428_probe.oracle_key le _UU0393_ t0 u in
-            Bet2428_probe.run_oracle ~key:bet2428_key ~shadow:false
-              (fun () -> oracle_conv cf cO x_type x _UU0393_ le t0 u)
-              conv_error_fuel bet2428_cut)""",
+    name="key and bounded-oracle attempt",
+    before="""\
+(match oracle_conv_bounded cf cO x_type x
+                     bounded_oracle_conv_fuel bounded_oracle_red_fuel
+                     _UU0393_ le t0 u with
+""",
+    after=f"""\
+(let bet2428_key =
+               if Bet2428_probe.on then Bet2428_probe.oracle_key le _UU0393_ t0 u else (-1)
+             in
+             match
+               (if Bet2428_probe.on then
+                  Bet2428_probe.run_oracle ~stage:2 ~key:bet2428_key
+                    ~conv_bound:(PCUICFuelEta.bet2428_fuel_bound bounded_oracle_conv_fuel_N)
+                    ~red_bound:(PCUICFuelEta.bet2428_fuel_bound bounded_oracle_red_fuel_N)
+                    (fun () ->
+                      oracle_conv_bounded cf cO x_type x
+                        bounded_oracle_conv_fuel bounded_oracle_red_fuel
+                        _UU0393_ le t0 u)
+                    conv_error_fuel
+{_nested_fuel(" " * 20)}
+                else
+                  oracle_conv_bounded cf cO x_type x
+                    bounded_oracle_conv_fuel bounded_oracle_red_fuel
+                    _UU0393_ le t0 u)
+             with
+""",
 )
 
-_CONVERT_FULL = Rewrite(
+# Stage 3. [cbn_conv] runs [cbn_run], whose [cbn_init] state holds the extracted [cbn_steps] (4e9).
+_CONVERT_FULL_MACHINE = Rewrite(
     file="pCUICTypeCheckerEta.ml",
     function="convert",
     name="full-machine attempt",
     before="cbn_conv cf x_type x le _UU0393_ t0 u",
     after="""\
-(Bet2428_probe.conv_to_full_machine cbn_init.cbn_st_steps;
-             cbn_conv cf x_type x le _UU0393_ t0 u)""",
+(if Bet2428_probe.on then begin
+                  Bet2428_probe.conv_to_full_machine PCUICCallByNeedEta.cbn_steps;
+                  cbn_conv cf x_type x le _UU0393_ t0 u
+                end
+                else cbn_conv cf x_type x le _UU0393_ t0 u)""",
 )
 
-# The last line of [convert]: its outer match's [None] arm. The entry rewrite opened [match begin].
+# Stage 4. The installed oracle's [oracle_conv] is [isconv_term], at [default_fuel = fuel_of_N checker_fuel] (2^62)
+# for both fuels. Its original fuel site still reaches the refusal below.
+_CONVERT_FULL_ORACLE = Rewrite(
+    file="pCUICTypeCheckerEta.ml",
+    function="convert",
+    name="full-oracle attempt",
+    before="oracle_conv cf cO x_type x _UU0393_ le t0 u",
+    after=f"""\
+(if Bet2428_probe.on then
+                        Bet2428_probe.run_oracle ~stage:4 ~key:bet2428_key
+                          ~conv_bound:(PCUICFuelEta.bet2428_fuel_bound PCUICFuelEta.checker_fuel)
+                          ~red_bound:(PCUICFuelEta.bet2428_fuel_bound PCUICFuelEta.checker_fuel)
+                          (fun () -> oracle_conv cf cO x_type x _UU0393_ le t0 u)
+                          conv_error_fuel
+{_nested_fuel(" " * 26)}
+                      else oracle_conv cf cO x_type x _UU0393_ le t0 u)""",
+)
+
+# The last line of [convert]: its outer match's [None] arm, after the inner one (the text names both, as the outer
+# line alone is also found inside the inner one). The entry rewrite opened [match begin].
 _CONVERT_END = Rewrite(
     file="pCUICTypeCheckerEta.ml",
     function="convert",
     name="conversion result and exception backtrace",
-    before="             | None -> Checked_c __)\n",
+    before="""\
+                     | None -> Checked_c __)
+             | None -> Checked_c __)
+""",
     after="""\
+                     | None -> Checked_c __)
              | None -> Checked_c __)
   end with
   | Checked_c _ as bet2428_r -> Bet2428_probe.conv_ok (); bet2428_r
@@ -374,66 +432,146 @@ _REDUCER_AXIOM = Rewrite(
 """,
 )
 
-def _fuel_factory(file: str, function: str, header: str, conversion: bool) -> Rewrite:
-    return Rewrite(
-        file=file, function=function, name="counting fuel factory",
-        before=header,
-        after=f"""\
-let bet2428_counting_fuel () =
-  let rec bet2428_at_depth depth =
-    if Bet2428_probe.fuel_request {str(conversion).lower()} depth
-    then FuelS (fun _ -> bet2428_at_depth (depth + 1))
-    else FuelO
-  in bet2428_at_depth 1
+# ------------------------------------------------------------------------------- the oracles' real finite fuels
+#
+# The extracted fuel stays the supplied value: [bet2428_observe_fuel] returns a fuel with its FuelO/FuelS structure
+# and calls each original thunk exactly when the consumer calls the returned one, so no successor is invented, no
+# conversion fuel restarts in a child and no answer changes. Every taken FuelS is one unit, recorded with its
+# depth (the root is depth one); every request that finds FuelO is one hit at its depth. Siblings call the same
+# thunk and so share their predecessor. Recording happens only while [Bet2428_probe.oracle_active ()].
+#
+# The root is recorded where its consumer takes it: [isconv_full_fuel] takes the conversion root at once, on entry;
+# each reducer entry ([reduce_stack_with]) takes the root of the one observed [rfu] again, which is how every entry
+# restarts reduction depth at the root (bet2428_probe.mli; probe_read.py rejects reduction work without entries).
+_FUEL_OBSERVER = Rewrite(
+    file="pCUICFuelEta.ml",
+    function="default_fuel",
+    name="finite-fuel observer",
+    before="""\
+let default_fuel =
+  fuel_of_N checker_fuel
+""",
+    after="""\
+let default_fuel =
+  fuel_of_N checker_fuel
 
-{header}""",
-    )
+(* BET-2428 P2 diagnostic hooks, added after extraction by safechecker-plugin/probe_patch.py
+   (bench/PROBE.md, format 6). They record a supplied fuel only while
+   Bet2428_probe.oracle_active (); its structure, its thunk calls and every answer are unchanged. *)
 
+(* [bet2428_fuel_bound n]: the int64 value of [n], the bound of [fuel_of_N n]. *)
+let bet2428_fuel_bound n =
+  let rec of_positive p =
+    match p with
+    | Coq_xH -> 1L
+    | Coq_xO q -> twice (of_positive q) 0L
+    | Coq_xI q -> twice (of_positive q) 1L
+  and twice v bit =
+    if Stdlib.Int64.compare v 0x3FFFFFFFFFFFFFFFL > 0
+    then Stdlib.invalid_arg "bet2428_fuel_bound: above Int64.max_int"
+    else Stdlib.Int64.add (Stdlib.Int64.shift_left v 1) bit
+  in
+  match n with
+  | N0 -> 0L
+  | Npos p -> of_positive p
 
-_CONVERSION_FACTORY = _fuel_factory(
-    "pCUICSafeConversionEta.ml", "isconv_full",
-    "let isconv_full cf x_type x s _UU0393_ t1 _UU03c0_1 t2 _UU03c0_2 leq =\n", True,
+(* [bet2428_fuel_at conversion depth f]: [f], taken at [depth]. *)
+let rec bet2428_fuel_at conversion depth f =
+  match f with
+  | FuelO -> Bet2428_probe.fuel_exhausted conversion depth; f
+  | FuelS k ->
+    Bet2428_probe.fuel_step conversion depth;
+    FuelS (fun bet2428_u -> bet2428_fuel_at conversion (depth + 1) (k bet2428_u))
+
+(* [bet2428_fuel_root conversion f]: a consumer takes the root of [f], at depth one. *)
+let bet2428_fuel_root conversion f =
+  if Bet2428_probe.oracle_active () then begin
+    match f with
+    | FuelO -> Bet2428_probe.fuel_exhausted conversion 1
+    | FuelS _ -> Bet2428_probe.fuel_step conversion 1
+  end
+
+(* [bet2428_observe_fuel conversion f]: [f], with the successors of its root taken from depth two. *)
+let bet2428_observe_fuel conversion f =
+  match f with
+  | FuelS k when Bet2428_probe.oracle_active () ->
+    FuelS (fun bet2428_u -> bet2428_fuel_at conversion 2 (k bet2428_u))
+  | _ -> f
+""",
 )
-_REDUCTION_FACTORY = _fuel_factory(
-    "pCUICSafeReduceEta.ml", "reduce_stack_full",
-    "let reduce_stack_full cf flags x_type x _UU0393_ t0 _UU03c0_ =\n", False,
+
+# The interface lists the hooks without a comment, as the extracted interfaces do (pCUICFuelEta.ml documents them).
+_FUEL_OBSERVER_API = Rewrite(
+    file="pCUICFuelEta.mli",
+    function="default_fuel",
+    name="finite-fuel observer API",
+    before="val default_fuel : fuel\n",
+    after="""\
+val default_fuel : fuel
+
+val bet2428_fuel_bound : coq_N -> int64
+
+val bet2428_fuel_root : bool -> fuel -> unit
+
+val bet2428_observe_fuel : bool -> fuel -> fuel
+""",
 )
-_CONVERSION_FUEL = Rewrite(
-    "pCUICSafeConversionEta.ml", "isconv_full", "counting conversion default fuel",
-    "isconv_full_fuel cf x_type x default_fuel",
-    "isconv_full_fuel cf x_type x\n"
-    "    (if Bet2428_probe.counting_fuel_active () then bet2428_counting_fuel () else default_fuel)",
+
+# The one entry of every oracle's conversion: the bounded oracle and the harness's bounded entry through
+# [SafeTemplateCheckerEtaConv.eta_oracle_conv_bounded], the full oracle through [isconv_term].
+_CONVERSION_FUEL_ENTRY = Rewrite(
+    file="pCUICSafeConversionEta.ml",
+    function="isconv_term_fuel",
+    name="observed finite fuels at the conversion entry",
+    before="""\
+let isconv_term_fuel cf x_type x cfu rfu _UU0393_ leq t1 t2 =
+  isconv_fuel cf x_type x cfu rfu _UU0393_ leq t1 [] t2 []
+""",
+    after="""\
+let isconv_term_fuel cf x_type x cfu rfu _UU0393_ leq t1 t2 =
+  if Bet2428_probe.oracle_active () then begin
+    PCUICFuelEta.bet2428_fuel_root true cfu;
+    isconv_fuel cf x_type x (PCUICFuelEta.bet2428_observe_fuel true cfu)
+      (PCUICFuelEta.bet2428_observe_fuel false rfu) _UU0393_ leq t1 [] t2 []
+  end
+  else isconv_fuel cf x_type x cfu rfu _UU0393_ leq t1 [] t2 []
+""",
 )
-_REDUCTION_FUEL = Rewrite(
-    "pCUICSafeReduceEta.ml", "reduce_stack_full", "counting reduction default fuel",
-    "reduce_stack_fuel cf flags x_type x _UU0393_ default_fuel",
-    "reduce_stack_fuel cf flags x_type x _UU0393_\n"
-    "    (if Bet2428_probe.counting_fuel_active () then bet2428_counting_fuel () else default_fuel)",
-)
-_CONVERSION_FUEL_API = Rewrite(
-    "pCUICSafeConversionEta.mli", "isconv_full", "native counting fuel API",
-    "val isconv_full :\n",
-    "val bet2428_counting_fuel : unit -> PCUICFuelEta.fuel\n\nval isconv_full :\n",
-)
-_REDUCTION_FUEL_API = Rewrite(
-    "pCUICSafeReduceEta.mli", "reduce_stack_full", "native counting fuel API",
-    "val reduce_stack_full :\n",
-    "val bet2428_counting_fuel : unit -> PCUICFuelEta.fuel\n\nval reduce_stack_full :\n",
+
+# Every reducer entry of a conversion ([reduce_args_E_with], [reduce_stack_E_with], [reduce_termE]) comes here
+# with the conversion's [rfu].
+_REDUCER_ENTRY = Rewrite(
+    file="pCUICSafeReduceEta.ml",
+    function="reduce_stack_with",
+    name="reducer entry and its fuel root",
+    before="""\
+let reduce_stack_with cf flags x_type x _UU0393_ f t0 _UU03c0_ =
+  match reduce_stack_fuel cf flags x_type x _UU0393_ f t0 _UU03c0_ with
+""",
+    after="""\
+let reduce_stack_with cf flags x_type x _UU0393_ f t0 _UU03c0_ =
+  if Bet2428_probe.oracle_active () then begin
+    Bet2428_probe.red_entry ();
+    PCUICFuelEta.bet2428_fuel_root false f
+  end;
+  match reduce_stack_fuel cf flags x_type x _UU0393_ f t0 _UU03c0_ with
+""",
 )
 
 
 REWRITES: tuple[Rewrite, ...] = (
     _PHASES, _DECLS, _MACHINE, _TICK, _DELTA_MEMO, _DELTA_LOOKUP,
-    _REDUCER_NO_DENOTATION, _REDUCER_NOT_LITERAL, _REDUCER_PARTIAL, _REDUCER_AXIOM,
-    _CONVERT, _CONVERT_SHORT, _CONVERT_ORACLE, _CONVERT_FULL, _CONVERT_END,
+    _REDUCER_NO_DENOTATION, _REDUCER_NOT_LITERAL, _REDUCER_PARTIAL, _REDUCER_AXIOM, _REDUCER_ENTRY,
+    _CONVERT, _CONVERT_SHORT, _CONVERT_BOUNDED, _CONVERT_FULL_MACHINE, _CONVERT_FULL_ORACLE, _CONVERT_END,
     _MACHINE_BUDGET,
-    _CONVERSION_FACTORY, _CONVERSION_FUEL, _REDUCTION_FACTORY, _REDUCTION_FUEL,
-    _CONVERSION_FUEL_API, _REDUCTION_FUEL_API,
+    _FUEL_OBSERVER, _FUEL_OBSERVER_API, _CONVERSION_FUEL_ENTRY,
 )
 
 # ---------------------------------------------------------------------------------------------------- the patch
-SNAPSHOT_STEMS = ("pCUICCallByNeedEta", "pCUICSafeCheckerEta", "pCUICSafeReduceEta", "pCUICTypeCheckerEta",
-                  "safeTemplateCheckerEta", "pCUICSafeConversionEta", "pCUICFuelEta")
+#: The clean snapshot: extraction_compare.py's P2_BASE_STEMS, including the modules no rewrite changes.
+SNAPSHOT_STEMS = ("pCUICCallByNeedEta", "pCUICSafeCheckerEta", "pCUICSafeReduceEta", "pCUICSafeReduceEtaBridge",
+                  "pCUICTypeCheckerEta", "safeTemplateCheckerEta", "safeTemplateCheckerEtaConv",
+                  "pCUICSafeConversionEta", "pCUICFuelEta")
 SNAPSHOT_FILES = tuple(sorted(stem + suffix for stem in SNAPSHOT_STEMS for suffix in (".ml", ".mli")))
 
 

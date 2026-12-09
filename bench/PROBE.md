@@ -99,18 +99,71 @@ two active-result booleans remaining null until the attempt finishes:
 
 ### Real finite-fuel observation
 
-The extracted `observe_fuel` wrapper returns the supplied fuel's exact `FuelO`/`FuelS`
-structure and the oracle's original result. It never substitutes unbounded fuel for
-`FuelO`, supplies an extra successor, restarts conversion fuel in a child, or implements
-a CPU cut. The initial successor has depth one. Siblings share predecessors: this is
-a depth bound, not a global decrementing work allowance. Each reducer entry restarts
-with the supplied `rfu`; `red_entry_resets` counts those entries.
+The extracted wrapper `PCUICFuelEta.bet2428_observe_fuel` returns the supplied fuel's exact
+`FuelO`/`FuelS` structure and the oracle's original result: each call of a returned thunk
+calls the original thunk once. It never substitutes unbounded fuel for `FuelO`, supplies an
+extra successor, restarts conversion fuel in a child, or implements a CPU cut. The root has
+depth one. Every taken `FuelS` is one unit at its depth; every request that finds `FuelO` is
+one hit at its depth. Siblings share predecessors: this is a depth bound, not a global
+decrementing work allowance. The wrapper records only the successors of a root, from depth
+two; the root is recorded where its consumer takes it, by `PCUICFuelEta.bet2428_fuel_root`.
+`isconv_full_fuel` takes the conversion root at once, so the conversion entry records it.
+Each reducer entry restarts with the one wrapped `rfu` and records its root once, at depth
+one (or one `FuelO` hit), with `red_entry`; `red_entry_resets` counts those entries. Thus
+an oracle that never enters the reducer has zero reduction depth, units and hits, and no
+recorded depth exceeds its units.
 
 An oracle can encounter `FuelO`, catch its error and genuinely succeed through another
 path. The wrapper preserves that success and reports `caught_exhaustion:true`; it never
 cuts or overrides the result after seeing exhaustion. Counters distinguish successful
 `FuelS` units from `FuelO` hits. Full-oracle attempts observe the actual two default
 fuels, not the bounded pair. Observation off preserves the original computation.
+
+### Extracted hooks (`probe_patch.py`)
+
+`clean_extraction.sh` runs `probe_patch.py src --snapshot-clean "$BET2428_CLEAN_SNAPSHOT"`
+after module renaming and template-duplicate removal. The patch first validates every
+rewrite of every file: each text it rewrites is found exactly once, inside the one
+top-level definition it names, and every required declaration (the `cbn_why` constructor
+list) exactly once. A missing, doubled, misplaced or partly patched text, or an unreadable
+file, refuses the whole plan, writes nothing and exits 1. A second run reports `already
+made` and writes nothing. The clean snapshot holds the 18 unpatched files of
+`extraction_compare.py`'s `P2_BASE_STEMS`, including `pCUICSafeReduceEtaBridge` and
+`safeTemplateCheckerEtaConv`, which no rewrite changes; it is written from the
+unpatched modules before any patched module is installed, and later runs preserve it.
+Every anchor is C's real extraction (73e5410b24d2, H1 build attempt `8111199729cf`);
+F's extraction refuses at `cbn_run_budget`, which F lacks.
+
+With observation off (`Bet2428_probe.on = false`) every solver site evaluates its original
+extracted expression with its original arguments, in the `else` branch of a test of
+`Bet2428_probe.on` (or of `Bet2428_probe.oracle_active ()`, false when off): no fuel is
+wrapped and no key is computed. The short budget passes through
+`Bet2428_probe.short_budget`, which returns the extracted `cbn_short_steps` itself unless
+`BET2428_CAPTURE=1` and `BET2428_CAPTURE_SHORT_STEPS` are set (the capture-only override,
+applied off too for verdict parity). The other hooks below test `on` themselves.
+
+| Module and function | Hook |
+| --- | --- |
+| `pCUICTypeCheckerEta.convert` entry | `conv_begin t0 u`, then the extracted decision tree inside `match begin … end` |
+| `convert`, stage 1 | `conv_to_machine` with `short_budget cbn_short_steps`, then `cbn_conv_budget` at that budget |
+| `convert`, after stage 1 closes | `oracle_key le Γ t u`, once per conversion and only when on; its `let` spans the bounded and full oracle stages |
+| `convert`, stage 2 | `run_oracle ~stage:2 ~key` around `oracle_conv_bounded` at `bounded_oracle_conv_fuel`/`bounded_oracle_red_fuel`; bounds `bet2428_fuel_bound` of the extracted `bounded_oracle_conv_fuel_N` (1278) and `bounded_oracle_red_fuel_N` (1760) |
+| `convert`, stage 3 | `conv_to_full_machine PCUICCallByNeedEta.cbn_steps` (4e9, the steps of the `cbn_init` state that `cbn_conv` runs) before `cbn_conv` |
+| `convert`, stage 4 | `run_oracle ~stage:4` with the same key around `oracle_conv`; both bounds `bet2428_fuel_bound PCUICFuelEta.checker_fuel` (2^62, int64) |
+| `convert`, after the outer `None` arm | `conv_ok`, `conv_refused_fuel t u`, `conv_refused t u t' u'` (the `NotCumulSmaller` whnf terms), `conv_abort`; an exception calls `conv_abort` and is raised again with its raw backtrace |
+| `pCUICFuelEta` (`.ml` and `.mli`) | `bet2428_fuel_bound : coq_N -> int64`, `bet2428_fuel_root : bool -> fuel -> unit`, `bet2428_observe_fuel : bool -> fuel -> fuel`; they record only while `oracle_active ()` |
+| `pCUICSafeConversionEta.isconv_term_fuel` | while `oracle_active ()`: `bet2428_fuel_root true cfu`, then `isconv_fuel` with `bet2428_observe_fuel true cfu` and `bet2428_observe_fuel false rfu`. This is the one entry of the bounded oracle, the harness's `capture_bounded_entry` (both through `eta_oracle_conv_bounded`) and the full oracle (through `isconv_term`) |
+| `pCUICSafeReduceEta.reduce_stack_with` | while `oracle_active ()`: `red_entry ()` and `bet2428_fuel_root false f`, once per reducer entry |
+| `pCUICCallByNeedEta.cbn_run`, `cbn_run_budget` | `machine_begin` with the state's actual steps after both roots; `machine_ok` or `machine_fail` with the actual `cbn_why` (steps only for `CbnWSteps`) |
+| `pCUICCallByNeedEta.cbn_tick` | `machine_ticks` incremented for each allowed step, only when on |
+| `pCUICCallByNeedEta.cbn_delta`; `pCUICSafeReduceEta._reduce_stack` | `machine_stuck`; `reducer_stuck` with its `reducer_stop` |
+| `safeTemplateCheckerEta.infer_and_print_template_program`; `pCUICSafeCheckerEta.check_wf_decls` | `phase` translation/checking; `decl_start`, `fresh_done`, `decl_step`, `decl_end` |
+
+`run_oracle` receives the extracted `conv_error_fuel` as its fuel-site function; its nested
+predicate is true only when the error is not a top-level `ConvNotEnoughFuel` but
+`conv_error_fuel` finds a site. P1's shadow execution, CPU cut and counting-fuel factories
+are not written. `bench/test_probe_patch.py` checks these placements and off branches
+against C's real extraction; H1's build is the first type check and link of the result.
 
 ### `convert`: complete identity, including sub-second oracle calls
 
