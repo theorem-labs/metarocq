@@ -37,7 +37,7 @@ BOUNDED_ENTRY_ROWS = P2-R5-bounded P2-R8 B01 B02 B03 B04 B05 B06 B07 B08 B09 B10
 # capture-guarded; `capture` leaves them out, and its exit covers only its own rows, controls and raw hashes.
 GUARDED_ROWS = P2-R5 P2-R5-bounded P2-R8 P2-R9 B09 B10
 # The sources whose sha256 each capture records in source-sha256.txt.
-CAPTURE_SOURCES = schedule_probe.ml FixtureExport.v export_fixtures.sh Makefile native_capture.py ../timeout_path.py ../probe_read.py \
+CAPTURE_SOURCES = schedule_probe.ml FixtureExport.v export_fixtures.sh Makefile native_capture.py ../timeout_path.py ../probe_read.py ../publication.py \
   ../../test-suite/eta_cbn_portfolio.v \
   $(foreach unit,$(FIXTURE_STEMS),$(addprefix $(FIXTURE_NATIVE_DIR)/$(unit).,ml mli)) \
   ../../safechecker-plugin/probe_patch.py \
