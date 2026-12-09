@@ -345,17 +345,24 @@ def minimal_checkout(tmp_path, renderer):
     return target
 
 
+@pytest.mark.parametrize("mode", ["schedule-capture", "p2-capture"])
 @pytest.mark.parametrize("suite", [False, True])
 @pytest.mark.parametrize("layout", ["legacy", "reference"])
-def test_capture_prefix_binds_its_commit_without_an_explicit_argument(tmp_path, bucket, store, suite, layout):
-    prefix = host_ops.build_output(COMMIT, suite, schedule_capture=True)
-    assert prefix == PREFIX + ("-test-suite" if suite else "") + "-schedule-capture"
+def test_capture_prefix_binds_its_commit_without_an_explicit_argument(tmp_path, bucket, store, suite, layout, mode):
+    if mode == "p2-capture":
+        # P2's producer path has no test-suite variant: build_output ignores the suite flag for it.
+        prefix = host_ops.build_output(COMMIT, suite, p2_capture=True)
+        assert prefix == PREFIX + "-p2-capture"
+    else:
+        prefix = host_ops.build_output(COMMIT, suite, schedule_capture=True)
+        assert prefix == PREFIX + ("-test-suite" if suite else "") + "-schedule-capture"
     artifacts = files(tmp_path, "capture")
     if layout == "legacy":
         store[prefix + "/build.json"] = artifacts["build.json"].read_bytes()
         winner = prefix
     else:
         winner = pub.publish(Store(bucket), prefix, "build.json", COMMIT, artifacts, attempt="capture")
+        assert winner == prefix + "/attempts/capture"
     before = dict(store)
     assert host_ops.resolve_output(bucket, prefix, "build.json") == winner
     assert host_ops.resolve_output(bucket, winner, "build.json") == winner
@@ -363,9 +370,17 @@ def test_capture_prefix_binds_its_commit_without_an_explicit_argument(tmp_path, 
     other = "2" * 40
     marker = winner + "/build.json"
     store[marker] = json.dumps({"commit": other}).encode()
-    with pytest.raises(pub.Refused) as refused:
-        host_ops.resolve_output(bucket, prefix, "build.json")
-    assert str(refused.value) == f"build.json: completion record is not of commit {COMMIT}"
+    for path in (prefix, winner):
+        with pytest.raises(pub.Refused) as refused:
+            host_ops.resolve_output(bucket, path, "build.json")
+        assert str(refused.value) == f"build.json: completion record is not of commit {COMMIT}"
+    if layout == "reference":
+        # A well-formed reference of another commit, whose attempt marker agrees with it, is still refused.
+        reference = json.loads(store[prefix + "/complete.json"])
+        store[prefix + "/complete.json"] = (json.dumps({**reference, "commit": other}, sort_keys=True) + "\n").encode()
+        with pytest.raises(pub.Refused) as refused:
+            host_ops.resolve_output(bucket, prefix, "build.json")
+        assert str(refused.value) == f"{prefix}/complete.json: reference is of commit {other}, not {COMMIT}"
 
 
 def capture_evidence(artifacts):

@@ -107,7 +107,8 @@ def resolve_output(bucket, prefix: str, marker: str, *, commit: str | None = Non
             if prefix.startswith(root):
                 leaf = prefix[len(root):].split("/", 1)[0]
                 match = re.fullmatch(
-                    r"([0-9a-f]{40})(?:(?:-test-suite)?-schedule-capture|-test-suite|-diagnostic-plugin)?", leaf)
+                    r"([0-9a-f]{40})(?:(?:-test-suite)?-schedule-capture|-test-suite|-diagnostic-plugin|-p2-capture)?",
+                    leaf)
                 if match is not None:
                     commit = match[1]
                 break
