@@ -1,0 +1,362 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "annotations": {
+          "kueue.x-k8s.io/workload": "job-bet2428-bench-build-cd5d0867a126-lcw62-41565",
+          "size.theorem.dev/source": "placeholder",
+          "theorem.dev/omp-session-title": "BET-2428 implementer"
+        },
+        "creationTimestamp": "2026-12-06T02:30:16Z",
+        "generateName": "bet2428-bench-build-cd5d0867a126-lcw62-",
+        "generation": 1,
+        "labels": {
+          "batch.kubernetes.io/controller-uid": "ac00836f-dc7e-4ac2-b382-0629bb764744",
+          "batch.kubernetes.io/job-name": "bet2428-bench-build-cd5d0867a126-lcw62",
+          "controller-uid": "ac00836f-dc7e-4ac2-b382-0629bb764744",
+          "job-name": "bet2428-bench-build-cd5d0867a126-lcw62",
+          "kueue.x-k8s.io/cluster-queue-name": "builds-bet",
+          "kueue.x-k8s.io/local-queue-name": "build",
+          "kueue.x-k8s.io/multikueue-worker-workload-pod": "true",
+          "kueue.x-k8s.io/podset": "main",
+          "theorem.dev/bench-intent": "4139180d3aa1",
+          "theorem.dev/cpu-qos": "guaranteed",
+          "theorem.dev/issue": "BET-2428",
+          "theorem.dev/kind": "bet2428-bench-build",
+          "theorem.dev/omp-session": "01a24815-5a66-77dc-931c-933d0793a7ed",
+          "theorem.dev/submitter-account": "legion.legion-worker",
+          "topology.kubernetes.io/region": "us-central1",
+          "topology.kubernetes.io/zone": "us-central1-a"
+        },
+        "name": "bet2428-bench-build-cd5d0867a126-lcw62-7lh9c",
+        "namespace": "builds-bet",
+        "ownerReferences": [
+          {
+            "apiVersion": "batch/v1",
+            "blockOwnerDeletion": true,
+            "controller": true,
+            "kind": "Job",
+            "name": "bet2428-bench-build-cd5d0867a126-lcw62",
+            "uid": "ac00836f-dc7e-4ac2-b382-0629bb764744"
+          }
+        ],
+        "resourceVersion": "1796526286284223023",
+        "uid": "690d4602-bbee-4c84-9158-19b52f3da3fd"
+      },
+      "spec": {
+        "activeDeadlineSeconds": 14400,
+        "automountServiceAccountToken": false,
+        "containers": [
+          {
+            "args": [
+              "# BET-2428's pod time reports for its shell Jobs (plan.md v20, 5.11, \"Pod time reports\"): the copies build.sh and\n# guard.sh, and the child of test_build_end.sh. Definitions only: render_build.py puts this file first in the\n# container's script; the script calls `reports_begin` once /scratch/gcs.py is written, and `reports_run <work>` last.\n#\n# Inputs: PODREPORT (the gs:// URL of podreport.py, staged by render_build.py --stage) and PODREPORT_SHA256;\n# podreport.py's own BET2428_REPORTS, BET2428_INTENT, BET2428_JOB_NAME and HOSTNAME (it refuses an absent or other\n# one before any work); BET2428_PLANTED, absent or `no-end` (the Job then carries `theorem.dev/planted: no-end`): the\n# pod writes no end.json (plan Section 9). Needs bash 5.1 for `wait -n -p`.\n#\n# reports_begin, before any work: podreport.py downloaded and its sha256 checked, start.json written, the traps set,\n# and `podreport.py beat-loop` started in the background. A pod that cannot do these stops: exit 2 for an input\n# refused, 1 for start.json not written.\n# reports_run WORK: WORK runs in the background, in a process group of its own, beside the beat loop. Whichever ends\n# first decides:\n# - WORK ends with status N: the beat loop is stopped, end.json is written with exit_code N, and the pod exits N;\n# - the beat loop ends (podreport.py beat-loop ends only when its process dies: a failed beat write is logged and the\n#   loop goes on, dispatch://BET-2428/comment/066ad4eb-dcb3-461d-b4fa-8612b74584f6): WORK's group gets TERM, end.json\n#   is written with exit_code 6 and setup_error {step: beat, message: the loop's exit and its last line}, and the pod\n#   exits 6.\n# TERM (the pod is deleted or preempted): WORK's group gets TERM and is waited for, end.json is written with\n# exit_code 143, and the pod exits 143. Any other exit of the script after the traps are set writes end.json with\n# that status and setup_error {step: exit}. end.json is create-only and tried once: a flag file stops a second try.\n\nREPORTS_PY=/scratch/podreport.py\nREPORTS_STATE=/scratch/bet2428-reports\nREPORTS_READY=\nREPORTS_WORK=\nREPORTS_BEAT=\n\nreports_say() { echo \"reports: $*\"; }\n\nreports_begin() {\n  local rc\n  if (( BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 1) )); then\n    reports_say \"bash $BASH_VERSION has no wait -n -p (bash 5.1): stopping before any work\"; exit 2\n  fi\n  if [ -n \"${BET2428_PLANTED+set}\" ] && [ \"$BET2428_PLANTED\" != no-end ]; then\n    reports_say \"BET2428_PLANTED is '$BET2428_PLANTED', not no-end: stopping before any work\"; exit 2\n  fi\n  if [ -z \"${PODREPORT:-}\" ] || [ -z \"${PODREPORT_SHA256:-}\" ]; then\n    reports_say \"PODREPORT and PODREPORT_SHA256 are not both set: stopping before any work\"; exit 2\n  fi\n  mkdir -p \"$REPORTS_STATE\" || { reports_say \"$REPORTS_STATE was not made: stopping before any work\"; exit 2; }\n  trap reports_on_term TERM\n  trap reports_on_exit EXIT\n  python3 /scratch/gcs.py get \"$PODREPORT\" \"$REPORTS_PY\" \\\n    || { reports_say \"podreport.py was not downloaded: stopping before any work\"; exit 1; }\n  echo \"$PODREPORT_SHA256  $REPORTS_PY\" | sha256sum -c - \\\n    || { reports_say \"podreport.py is not sha256 $PODREPORT_SHA256: stopping before any work\"; exit 1; }\n  REPORTS_READY=1\n  python3 \"$REPORTS_PY\" start || { rc=$?; reports_say \"start.json was not written (podreport.py exit $rc): stopping before any work\"; exit \"$rc\"; }\n  python3 \"$REPORTS_PY\" beat-loop 2> \"$REPORTS_STATE/beat.err\" &\n  REPORTS_BEAT=$!\n}\n\nreports_run() {\n  local ended='' rc cause\n  set -m\n  ( set +m; \"$@\" ) &\n  REPORTS_WORK=$!\n  set +m\n  wait -n -p ended \"$REPORTS_WORK\" \"$REPORTS_BEAT\"; rc=$?\n  if [ \"$ended\" = \"$REPORTS_WORK\" ]; then\n    REPORTS_WORK=\n    reports_finish \"$rc\"\n  elif [ \"$ended\" = \"$REPORTS_BEAT\" ]; then\n    REPORTS_BEAT=\n    cat \"$REPORTS_STATE/beat.err\"\n    cause=$(tail -n 1 \"$REPORTS_STATE/beat.err\")\n    reports_say \"the beat loop ended with exit $rc: stopping the work\"\n    reports_stop_work\n    reports_finish 6 beat \"the beat loop ended with exit $rc (${cause:-no message}); the work was stopped\"\n  else\n    reports_say \"wait -n ended with $rc and named neither the work nor the beat loop: stopping both\"\n    reports_stop_work\n    reports_finish 6 wait \"wait -n ended with $rc and named neither the work nor the beat loop; the work was stopped\"\n  fi\n}\n\nreports_stop_work() {\n  [ -n \"$REPORTS_WORK\" ] || return 0\n  kill -TERM -- \"-$REPORTS_WORK\" 2>/dev/null || kill -TERM \"$REPORTS_WORK\" 2>/dev/null\n  wait \"$REPORTS_WORK\"\n  reports_say \"the work ended with exit $? after TERM\"\n  REPORTS_WORK=\n}\n\nreports_stop_beat() {\n  [ -n \"$REPORTS_BEAT\" ] || return 0\n  kill -TERM \"$REPORTS_BEAT\" 2>/dev/null\n  wait \"$REPORTS_BEAT\" 2>/dev/null\n  REPORTS_BEAT=\n}\n\n# reports_end CODE [STEP MESSAGE]: end.json with exit_code CODE (and setup_error {STEP, MESSAGE}), tried once.\nreports_end() {\n  [ ! -e \"$REPORTS_STATE/end-tried\" ] || return 0\n  : > \"$REPORTS_STATE/end-tried\"\n  if [ \"${BET2428_PLANTED:-}\" = no-end ]; then\n    reports_say \"planted no-end: no end.json (exit $1)\"; return 0\n  fi\n  if [ \"$REPORTS_READY\" != 1 ]; then\n    reports_say \"podreport.py is not checked: no end.json (exit $1)\"; return 0\n  fi\n  if [ $# -ge 3 ]; then\n    python3 \"$REPORTS_PY\" end --exit-code \"$1\" --setup-error-step \"$2\" --setup-error-message \"$3\"\n  else\n    python3 \"$REPORTS_PY\" end --exit-code \"$1\"\n  fi || reports_say \"end.json was not written (exit $1)\"\n}\n\n# reports_finish CODE [STEP MESSAGE]: the beat loop stopped, end.json, exit CODE.\nreports_finish() {\n  reports_stop_beat\n  reports_end \"$@\"\n  exit \"$1\"\n}\n\nreports_on_term() {\n  trap '' TERM\n  reports_say \"TERM: stopping the work\"\n  reports_stop_work\n  reports_finish 143\n}\n\nreports_on_exit() {\n  local code=$?\n  [ ! -e \"$REPORTS_STATE/end-tried\" ] || return 0\n  reports_stop_work\n  reports_stop_beat\n  reports_end \"$code\" exit \"the script exited $code before it wrote end.json\"\n}\n\n# BET-2428's build Job (plan.md v20, T2): BET-1402's w4-builds/build.sh with these changes only. Inputs from $IN\n# (in/bet/bet2428/build-inputs) and outputs to $DEST (results/BET-2428/bench/build-outputs/<commit>, or\n# <commit>-test-suite), both given by render_build.py. With WITH_TEST_SUITE=1 the compile line is\n# `make -j\"$JOBS\" all test-suite TIMED=1` (each file's time in build.log), and the install loop keeps the seven\n# TARGETS. extracted-src.tar.gz (safechecker-plugin/src after the build) is uploaded on success and on failure. The\n# pod's time reports come from reports.sh, which render_build.py puts before this file: start.json before any work,\n# the work (the done check, main and the uploads) in the background beside the beat loop, end.json once.\nset -uo pipefail\numask 022\n: \"${HOST:?}\" \"${CHECKER:?}\" \"${COMMIT:?}\" \"${IMAGE_DIGEST:?}\" \"${PATCH:?}\" \"${INPUTS:?}\" \"${JOBS:?}\" \"${IN:?}\" \"${DEST:?}\" \"${WITH_TEST_SUITE:?}\"\ncase $WITH_TEST_SUITE in\n  0 | 1) ;;\n  *) echo \"WITH_TEST_SUITE is '$WITH_TEST_SUITE', neither 0 nor 1; refusing\"; exit 2 ;;\nesac\nTARGETS=\"utils common template-rocq pcuic safechecker template-pcuic safechecker-plugin\"\nOUT=/scratch/out SRC=/scratch/src\nmkdir -p \"$OUT\" \"$SRC\" /scratch/in /scratch/cache\nexport XDG_CACHE_HOME=/scratch/cache DUNE_CACHE=disabled\n\n# GCS through the metadata server's token, standard library only (the host image has no gcloud).\n# No shell tracing anywhere in this script: the token must not reach the log.\ncat > /scratch/gcs.py <<'PY'\nimport http.client, json, os, sys, urllib.error, urllib.parse, urllib.request\nMD = \"http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token\"\ndef token():\n    req = urllib.request.Request(MD, headers={\"Metadata-Flavor\": \"Google\"})\n    with urllib.request.urlopen(req, timeout=30) as r:\n        return json.load(r)[\"access_token\"]\ndef split(url):\n    assert url.startswith(\"gs://\"), url\n    bucket, _, name = url[5:].partition(\"/\")\n    return bucket, urllib.parse.quote(name, safe=\"\")\ndef exists(url):\n    b, o = split(url)\n    req = urllib.request.Request(f\"https://storage.googleapis.com/storage/v1/b/{b}/o/{o}\", headers={\"Authorization\": \"Bearer \" + token()})\n    try:\n        with urllib.request.urlopen(req, timeout=60):\n            return 0\n    except urllib.error.HTTPError as e:\n        if e.code == 404:\n            return 1\n        print(f\"gcs exists {url}: HTTP {e.code}\", file=sys.stderr)\n        return 2\ndef get(url, dest):\n    b, o = split(url)\n    req = urllib.request.Request(f\"https://storage.googleapis.com/storage/v1/b/{b}/o/{o}?alt=media\", headers={\"Authorization\": \"Bearer \" + token()})\n    try:\n        with urllib.request.urlopen(req, timeout=600) as r, open(dest, \"wb\") as f:\n            while True:\n                chunk = r.read(1 << 20)\n                if not chunk:\n                    break\n                f.write(chunk)\n    except urllib.error.HTTPError as e:\n        print(f\"gcs get {url}: HTTP {e.code}\", file=sys.stderr)\n        return 1\n    print(f\"downloaded {url} ({os.path.getsize(dest)} bytes)\")\n    return 0\ndef put(src, url):\n    b, o = split(url)\n    size = os.path.getsize(src)\n    conn = http.client.HTTPSConnection(\"storage.googleapis.com\", timeout=900, blocksize=1 << 20)\n    path = f\"/upload/storage/v1/b/{b}/o?uploadType=media&ifGenerationMatch=0&name={o}\"\n    with open(src, \"rb\") as f:\n        conn.request(\"POST\", path, body=f, headers={\"Authorization\": \"Bearer \" + token(), \"Content-Type\": \"application/octet-stream\", \"Content-Length\": str(size)})\n        r = conn.getresponse()\n        body = r.read()\n    if r.status != 200:\n        print(f\"gcs put {url}: HTTP {r.status} {body[:300]!r}\", file=sys.stderr)\n        return 1\n    print(f\"uploaded {url} ({size} bytes)\")\n    return 0\ncmd = sys.argv[1]\nsys.exit({\"exists\": lambda: exists(sys.argv[2]), \"get\": lambda: get(sys.argv[2], sys.argv[3]), \"put\": lambda: put(sys.argv[2], sys.argv[3])}[cmd]())\nPY\n\nphase() { echo \"phase $1 $(date -u +%FT%TZ)\"; }\n\ncpu_usec() { awk '$1 == \"usage_usec\" {print $2}' /sys/fs/cgroup/cpu.stat 2>/dev/null; }\n\nmain() {\n  phase start\n  echo \"pod=$HOSTNAME node=${NODE_NAME:-unknown} host=$HOST checker=$CHECKER commit=$COMMIT patch=$PATCH image_digest=$IMAGE_DIGEST jobs=$JOBS\"\n  ulimit -s unlimited || echo \"ulimit -s unlimited refused\"\n  echo \"stack soft=$(ulimit -Ss) hard=$(ulimit -Hs)\"\n  echo \"cgroup memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null) cpu.max=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null) nproc=$(nproc)\"\n  start_s=$(date +%s); start_cpu=$(cpu_usec)\n\n  phase inputs\n  while read -r sha name; do\n    [ -n \"$name\" ] || continue\n    python3 /scratch/gcs.py get \"$IN/$name\" \"/scratch/in/$name\" || { echo \"download $name failed\"; return 10; }\n    echo \"$sha  /scratch/in/$name\" | sha256sum -c - || return 11\n  done <<< \"$INPUTS\"\n  tar -xzf \"/scratch/in/metarocq-$COMMIT.tar.gz\" -C \"$SRC\" || return 12\n\n  phase env\n  export OPAMROOT=/opt/opam-root\n  eval \"$(opam env --root=/opt/opam-root --switch=harness --set-switch)\" || return 13\n  export COQBIN=/opt/opam-root/harness/bin/ PATH=/opt/opam-root/harness/bin:$PATH COQEXTRAFLAGS='-native-compiler no'\n  {\n    echo \"rocq --version:\"; rocq --version\n    echo \"rocq c -where: $(rocq c -where)\"\n    echo \"ocamlfind ocamlopt -version: $(ocamlfind ocamlopt -version)\"\n    echo \"dune: $(command -v dune) $(dune --version 2>&1)\"\n    echo \"git: $(git --version 2>&1)\"\n    echo \"python3: $(python3 --version 2>&1)\"\n    echo \"/etc/bet-toolchain-fingerprint.json:\"; cat /etc/bet-toolchain-fingerprint.json 2>&1\n  } 2>&1 | tee \"$OUT/host-facts.txt\"\n  COQLIB=$(rocq c -where)\n  if [ \"$WITH_TEST_SUITE\" = 1 ] && ! command time -f '' true > /dev/null 2>&1; then\n    echo \"TIMED=1 needs GNU time: rocq makefile times each file with 'command time -f'\"; return 35\n  fi\n\n  phase deps-check\n  find /opt/opam-root -name 'Equations*' -o -name 'ExtLib*' > \"$OUT/deps-find.txt\" 2>&1\n  echo \"find /opt/opam-root -name 'Equations*' -o -name 'ExtLib*': $(wc -l < \"$OUT/deps-find.txt\") paths\"\n  head -40 \"$OUT/deps-find.txt\"\n  need_extlib=1; grep -q '/user-contrib/ExtLib$' \"$OUT/deps-find.txt\" && need_extlib=0\n  need_eq=1; grep -q '/user-contrib/Equations$' \"$OUT/deps-find.txt\" && need_eq=0\n  echo \"need_extlib=$need_extlib need_equations=$need_eq (COQLIB $COQLIB)\"\n\n  phase snapshot\n  find /opt/opam-root -xdev -printf '%y %p\\n' | LC_ALL=C sort > \"$OUT/before.lst\"\n  touch /scratch/stamp; sleep 1\n\n  if [ \"$need_extlib\" = 1 ]; then\n    phase extlib\n    tar -xzf /scratch/in/ext-lib-*.tar.gz -C \"$SRC\" || return 20\n    ( cd \"$SRC/extlib\" && make -j\"$JOBS\" theories && make install ) || return 21\n  fi\n  if [ \"$need_eq\" = 1 ]; then\n    phase equations\n    tar -xzf /scratch/in/equations-*.tar.gz -C \"$SRC\" || return 22\n    ( cd \"$SRC/equations\" && ./configure.sh && make -j\"$JOBS\" && dune install rocq-equations --prefix=/opt/opam-root/harness ) || return 23\n  fi\n\n  phase patch\n  cd \"$SRC/metarocq\" || return 30\n  if [ \"$PATCH\" != none ]; then\n    git apply --check -v \"/scratch/in/$PATCH\" && git apply -v \"/scratch/in/$PATCH\" || return 31\n  fi\n\n  phase configure\n  ./configure.sh local || return 32\n\n  phase compile\n  TIMEV=; [ -x /usr/bin/time ] && TIMEV=\"/usr/bin/time -v\"\n  if [ \"$WITH_TEST_SUITE\" = 1 ]; then\n    # plan.md v20 T2: only this line changes for a build with the test-suite (never TARGETS=\"all test-suite\": those\n    # are make targets, and the install loop below keeps the seven directories). TIMED=1 prints each file's time.\n    $TIMEV make -j\"$JOBS\" all test-suite TIMED=1 || return 33\n  else\n    $TIMEV make -j\"$JOBS\" $TARGETS || return 33\n  fi\n\n  phase install\n  for d in $TARGETS; do\n    make -C \"$d\" install || { echo \"install $d failed\"; return 34; }\n  done\n\n  phase pack\n  find /opt/opam-root -xdev -printf '%y %p\\n' | LC_ALL=C sort > \"$OUT/after.lst\"\n  LC_ALL=C comm -13 \"$OUT/before.lst\" \"$OUT/after.lst\" > \"$OUT/added.lst\"\n  cut -d' ' -f2- \"$OUT/added.lst\" | LC_ALL=C sort > /scratch/added.paths\n  find /opt/opam-root -xdev -newer /scratch/stamp ! -type d -printf '%p\\n' | LC_ALL=C sort > /scratch/newer.paths\n  LC_ALL=C comm -23 /scratch/newer.paths /scratch/added.paths > \"$OUT/modified.lst\"\n  echo \"added entries: $(wc -l < \"$OUT/added.lst\") (by type: $(cut -c1 \"$OUT/added.lst\" | sort | uniq -c | tr '\\n' ' '))\"\n  echo \"pre-existing files changed by the install: $(wc -l < \"$OUT/modified.lst\")\"; head -20 \"$OUT/modified.lst\"\n  echo \"added top-level dirs:\"; sed 's|^/opt/opam-root/harness/||' /scratch/added.paths | cut -d/ -f1-3 | sort | uniq -c | sort -rn | head -20\n  cat /scratch/added.paths \"$OUT/modified.lst\" | sed 's|^/||' > /scratch/pack.paths\n  tar -C / --no-recursion -czf /scratch/metarocq.tar.gz -T /scratch/pack.paths || return 40\n  ( cd /scratch && sha256sum metarocq.tar.gz ) > \"$OUT/metarocq.tar.gz.sha256\"\n  echo \"tarball: $(stat -c %s /scratch/metarocq.tar.gz) bytes, $(tar -tzf /scratch/metarocq.tar.gz | wc -l) members, sha256 $(cut -d' ' -f1 \"$OUT/metarocq.tar.gz.sha256\")\"\n\n  phase cmxs\n  grep '/metarocq_safechecker_plugin\\.cmxs$' /scratch/added.paths | while read -r p; do sha256sum \"$p\"; done > \"$OUT/cmxs.txt\"\n  cat \"$OUT/cmxs.txt\"\n  pkg=$(ocamlfind query rocq-metarocq-safechecker.plugin 2>/dev/null || true)\n  CMXS=\n  [ -n \"$pkg\" ] && [ -f \"$pkg/metarocq_safechecker_plugin.cmxs\" ] && CMXS=\"$pkg/metarocq_safechecker_plugin.cmxs\"\n  [ -n \"$CMXS\" ] || CMXS=$(head -1 \"$OUT/cmxs.txt\" | awk '{print $2}')\n  echo \"ocamlfind query rocq-metarocq-safechecker.plugin: ${pkg:-none}; cmxs for build.json: ${CMXS:-none}\"\n  [ -n \"$CMXS\" ] || return 41\n\n  phase smoke\n  mkdir -p /scratch/smoke && cd /scratch/smoke || return 50\n  printf '%s\\n' 'From MetaRocq.SafeCheckerPlugin Require Import Loader.' 'Definition two := 2.' 'MetaRocq SafeCheck two.' > smoke.v\n  rocq compile -native-compiler no smoke.v > \"$OUT/smoke.out\" 2>&1; smoke_rc=$?\n  echo \"$smoke_rc\" > \"$OUT/smoke.exit\"\n  echo \"smoke.v:\"; cat smoke.v; echo \"smoke output:\"; cat \"$OUT/smoke.out\"; echo \"smoke exit $smoke_rc\"\n\n  phase record\n  patch_sha=none\n  [ \"$PATCH\" != none ] && patch_sha=$(sha256sum \"/scratch/in/$PATCH\" | cut -d' ' -f1)\n  python3 /scratch/in/build_record.py --checker \"$CHECKER\" --commit \"$COMMIT\" --patch-sha256 \"$patch_sha\" \\\n    --host-image-digest \"$IMAGE_DIGEST\" --cmxs \"$CMXS\" --targets \"${TARGETS// /,}\" --tarball metarocq.tar.gz \\\n    --out \"$OUT/build.json\" || return 51\n  cat \"$OUT/build.json\"; echo\n\n  phase measure\n  end_s=$(date +%s); end_cpu=$(cpu_usec)\n  {\n    echo \"wall_seconds $((end_s - start_s))\"\n    echo \"cpu_seconds $(( (end_cpu - start_cpu) / 1000000 ))\"\n    echo \"mean_cores $(awk -v c=$((end_cpu - start_cpu)) -v w=$((end_s - start_s)) 'BEGIN {printf \"%.2f\", c / 1e6 / w}')\"\n    echo \"memory_peak_bytes $(cat /sys/fs/cgroup/memory.peak 2>/dev/null)\"\n    echo \"memory_max $(cat /sys/fs/cgroup/memory.max 2>/dev/null)\"\n    echo \"scratch_du $(du -sb /scratch 2>/dev/null | cut -f1)\"\n    echo \"src_du $(du -sb \"$SRC\" 2>/dev/null | cut -f1)\"\n    echo \"added_file_bytes $(grep '^f ' \"$OUT/added.lst\" | cut -d' ' -f2- | tr '\\n' '\\0' | du -cb --files0-from=- 2>/dev/null | tail -1 | cut -f1)\"\n    echo \"opam_root_du $(du -sb /opt/opam-root 2>/dev/null | cut -f1)\"\n    df -B1 /scratch / 2>/dev/null\n  } | tee \"$OUT/measure.txt\"\n\n  [ \"$smoke_rc\" = 0 ] || { echo \"smoke compile exit $smoke_rc\"; return 60; }\n  grep -q 'Environment is well-formed' \"$OUT/smoke.out\" || { echo \"smoke output lacks 'Environment is well-formed'\"; return 61; }\n  touch \"$OUT/ok\"\n  phase built\n}\n\n# The pod's work, which reports_run runs in the background beside the beat loop: BET-1402's done check, main and\n# uploads.\nwork() {\n  # A build whose build.json is uploaded is done (build.json is the last object written).\n  python3 /scratch/gcs.py exists \"$DEST/build.json\"; rc=$?\n  case $rc in\n    0) echo \"already built: $DEST/build.json\"; exit 0 ;;\n    1) ;;\n    *) echo \"cannot read $DEST (rc $rc); refusing\"; exit 3 ;;\n  esac\n\n  ( main ) 2>&1 | tee -a \"$OUT/build.log\"; rc=${PIPESTATUS[0]}\n  echo \"main exit $rc\"\n  echo \"$rc\" > \"$OUT/build.exit\"\n  [ \"$PATCH\" != none ] && cp \"/scratch/in/$PATCH\" \"$OUT/\" 2>/dev/null\n  # The extracted OCaml that the plugin was built from, kept on success and on failure.\n  if [ -d \"$SRC/metarocq/safechecker-plugin/src\" ]; then\n    tar -czf \"$OUT/extracted-src.tar.gz\" -C \"$SRC/metarocq/safechecker-plugin\" src \\\n      || { echo \"the tar of safechecker-plugin/src failed\"; rm -f \"$OUT/extracted-src.tar.gz\"; }\n  else\n    echo \"no $SRC/metarocq/safechecker-plugin/src: no extracted-src.tar.gz\"\n  fi\n  put() { python3 /scratch/gcs.py put \"$1\" \"$2\"; }\n  if [ \"$rc\" = 0 ] && [ -f \"$OUT/ok\" ]; then\n    phase upload\n    [ -f \"$OUT/extracted-src.tar.gz\" ] || { echo \"extracted-src.tar.gz was not made\"; exit 4; }\n    put /scratch/metarocq.tar.gz \"$DEST/metarocq.tar.gz\" || exit 4\n    for f in metarocq.tar.gz.sha256 build.log build.exit smoke.out smoke.exit host-facts.txt deps-find.txt added.lst modified.lst cmxs.txt measure.txt extracted-src.tar.gz $([ \"$PATCH\" != none ] && echo \"$PATCH\"); do\n      put \"$OUT/$f\" \"$DEST/$f\" || exit 4\n    done\n    put \"$OUT/build.json\" \"$DEST/build.json\" || exit 4\n    phase done\n    exit 0\n  fi\n  phase upload-failed\n  for f in build.log build.exit smoke.out smoke.exit host-facts.txt deps-find.txt cmxs.txt measure.txt extracted-src.tar.gz; do\n    [ -f \"$OUT/$f\" ] && put \"$OUT/$f\" \"$DEST/failed/$HOSTNAME/$f\"\n  done\n  exit \"$rc\"\n}\n\nreports_begin\nreports_run work\n"
+            ],
+            "command": [
+              "/bin/bash",
+              "-c"
+            ],
+            "env": [
+              {
+                "name": "BASH_ENV"
+              },
+              {
+                "name": "HOST"
+              },
+              {
+                "name": "CHECKER"
+              },
+              {
+                "name": "COMMIT"
+              },
+              {
+                "name": "IMAGE_DIGEST"
+              },
+              {
+                "name": "PATCH"
+              },
+              {
+                "name": "INPUTS"
+              },
+              {
+                "name": "JOBS",
+                "valueFrom": {
+                  "resourceFieldRef": {
+                    "divisor": "0",
+                    "resource": "limits.cpu"
+                  }
+                }
+              },
+              {
+                "name": "NODE_NAME",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "spec.nodeName"
+                  }
+                }
+              },
+              {
+                "name": "WITH_TEST_SUITE"
+              },
+              {
+                "name": "IN"
+              },
+              {
+                "name": "DEST"
+              },
+              {
+                "name": "PODREPORT"
+              },
+              {
+                "name": "PODREPORT_SHA256"
+              },
+              {
+                "name": "BET2428_INTENT",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.labels['theorem.dev/bench-intent']"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_JOB_NAME",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.labels['batch.kubernetes.io/job-name']"
+                  }
+                }
+              },
+              {
+                "name": "BET2428_REPORTS"
+              }
+            ],
+            "image": "registry.invalid/bet2428/h1-image@sha256:e2c2afa52c0930f4c9ca148ebc41d5d8ec25b7929788baadaf62fae2b551bbad",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "build",
+            "resources": {
+              "limits": {
+                "cpu": "16",
+                "ephemeral-storage": "64Gi",
+                "memory": "64Gi"
+              },
+              "requests": {
+                "cpu": "16",
+                "ephemeral-storage": "64Gi",
+                "memory": "64Gi"
+              }
+            },
+            "securityContext": {
+              "capabilities": {
+                "drop": [
+                  "NET_RAW"
+                ]
+              }
+            },
+            "terminationMessagePath": "/dev/termination-log",
+            "terminationMessagePolicy": "File",
+            "volumeMounts": [
+              {
+                "mountPath": "/scratch",
+                "name": "scratch"
+              }
+            ]
+          }
+        ],
+        "dnsPolicy": "ClusterFirst",
+        "enableServiceLinks": true,
+        "nodeName": "gk3-theorem-us-centr-nap-e2-standard--aa7f68fa-tr97",
+        "nodeSelector": {
+          "cloud.google.com/compute-class": "spot"
+        },
+        "preemptionPolicy": "PreemptLowerPriority",
+        "priority": 0,
+        "restartPolicy": "Never",
+        "schedulerName": "gke.io/optimize-utilization-scheduler",
+        "securityContext": {
+          "seccompProfile": {
+            "type": "RuntimeDefault"
+          }
+        },
+        "serviceAccount": "default",
+        "serviceAccountName": "default",
+        "terminationGracePeriodSeconds": 25,
+        "tolerations": [
+          {
+            "effect": "NoExecute",
+            "key": "node.kubernetes.io/not-ready",
+            "operator": "Exists",
+            "tolerationSeconds": 300
+          },
+          {
+            "effect": "NoExecute",
+            "key": "node.kubernetes.io/unreachable",
+            "operator": "Exists",
+            "tolerationSeconds": 300
+          },
+          {
+            "effect": "NoSchedule",
+            "key": "cloud.google.com/compute-class",
+            "operator": "Equal",
+            "value": "spot"
+          },
+          {
+            "effect": "NoSchedule",
+            "key": "cloud.google.com/autopilot-managed-node",
+            "operator": "Equal",
+            "value": "true"
+          }
+        ],
+        "volumes": [
+          {
+            "emptyDir": {
+              "sizeLimit": "48Gi"
+            },
+            "name": "scratch"
+          }
+        ]
+      },
+      "status": {
+        "allocatedResources": {
+          "cpu": "16",
+          "ephemeral-storage": "64Gi",
+          "memory": "64Gi"
+        },
+        "conditions": [
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": null,
+            "message": "Image registry.invalid/bet2428/h1-image@sha256:e2c2afa52c0930f4c9ca148ebc41d5d8ec25b7929788baadaf62fae2b551bbad is backed by image streaming by 100.0% (106/106 layers).",
+            "status": "True",
+            "type": "ImageStreaming"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:04:45Z",
+            "message": "pod sandbox is not ready",
+            "observedGeneration": 1,
+            "reason": "PodSandboxNotReady",
+            "status": "False",
+            "type": "PodReadyToStartContainers"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T02:30:16Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "Initialized"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:04:42Z",
+            "observedGeneration": 1,
+            "reason": "PodFailed",
+            "status": "False",
+            "type": "Ready"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T03:04:42Z",
+            "observedGeneration": 1,
+            "reason": "PodFailed",
+            "status": "False",
+            "type": "ContainersReady"
+          },
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-06T02:30:16Z",
+            "observedGeneration": 1,
+            "status": "True",
+            "type": "PodScheduled"
+          }
+        ],
+        "containerStatuses": [
+          {
+            "allocatedResources": {
+              "cpu": "16",
+              "ephemeral-storage": "64Gi",
+              "memory": "64Gi"
+            },
+            "containerID": "containerd://64329974a72884f1de9e2de3af5c7b5e2d05f922d0848a9469edcb960d471a33",
+            "image": "sha256:d5f9063af37ecceee19aab3bff08be5e3f5411d5894f7af18c2608829e2c3e0a",
+            "imageID": "registry.invalid/bet2428/h1-image@sha256:e2c2afa52c0930f4c9ca148ebc41d5d8ec25b7929788baadaf62fae2b551bbad",
+            "lastState": {},
+            "name": "build",
+            "ready": false,
+            "resources": {
+              "limits": {
+                "cpu": "16",
+                "ephemeral-storage": "64Gi",
+                "memory": "64Gi"
+              },
+              "requests": {
+                "cpu": "16",
+                "ephemeral-storage": "64Gi",
+                "memory": "64Gi"
+              }
+            },
+            "restartCount": 0,
+            "started": false,
+            "state": {
+              "terminated": {
+                "containerID": "containerd://64329974a72884f1de9e2de3af5c7b5e2d05f922d0848a9469edcb960d471a33",
+                "exitCode": 33,
+                "finishedAt": "2026-12-06T03:04:39Z",
+                "reason": "Error",
+                "startedAt": "2026-12-06T02:30:18Z"
+              }
+            },
+            "user": {
+              "linux": {
+                "gid": 0,
+                "supplementalGroups": [
+                  0
+                ],
+                "uid": 0
+              }
+            },
+            "volumeMounts": [
+              {
+                "mountPath": "/scratch",
+                "name": "scratch"
+              }
+            ]
+          }
+        ],
+        "hostIP": "10.112.0.197",
+        "hostIPs": [
+          {
+            "ip": "10.112.0.197"
+          }
+        ],
+        "observedGeneration": 1,
+        "phase": "Failed",
+        "podIP": "10.116.3.48",
+        "podIPs": [
+          {
+            "ip": "10.116.3.48"
+          }
+        ],
+        "qosClass": "Guaranteed",
+        "resources": {
+          "limits": {
+            "cpu": "16",
+            "memory": "64Gi"
+          },
+          "requests": {
+            "memory": "64Gi"
+          }
+        },
+        "startTime": "2026-12-06T02:30:16Z"
+      }
+    }
+  ],
+  "kind": "List",
+  "metadata": {
+    "resourceVersion": ""
+  }
+}

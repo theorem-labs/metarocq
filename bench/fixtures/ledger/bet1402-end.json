@@ -1,0 +1,9 @@
+{
+  "ended_at": "2026-12-02T00:48:48Z",
+  "exit_code": 0,
+  "format": 1,
+  "job": "bet1402-batch-f-h0f-35d459",
+  "pod": "bet1402-batch-f-h0f-35d459-lns6c",
+  "setup_error": null,
+  "started_at": "2026-12-02T00:48:03Z"
+}

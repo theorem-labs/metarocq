@@ -37,3 +37,12 @@ then
 else
     echo "Extraction up-to date"
 fi
+
+# P1 diagnostic hooks, after module renaming and template-duplicate removal (bench/PROBE.md).
+# The patcher validates all modules and clean evidence before either state changes.
+snapshot_args=()
+if [[ ${BET2428_CLEAN_SNAPSHOT+set} == set ]]; then
+    [[ -n $BET2428_CLEAN_SNAPSHOT ]] || { echo "BET2428_CLEAN_SNAPSHOT is empty" >&2; exit 1; }
+    snapshot_args=(--snapshot-clean "$BET2428_CLEAN_SNAPSHOT")
+fi
+python3 probe_patch.py src "${snapshot_args[@]}" || exit 1

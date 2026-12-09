@@ -1,0 +1,12 @@
+diff --git a/safechecker-plugin/theories/Extraction.v b/safechecker-plugin/theories/Extraction.v
+index 10e0c333..6995e21f 100644
+--- a/safechecker-plugin/theories/Extraction.v
++++ b/safechecker-plugin/theories/Extraction.v
+@@ -51,6 +51,7 @@ Extraction Inline PCUICPrimitive.prim_val_reflect_eq.
+     [MetaRocq Test Memo …] command arms one for its own duration. *)
+ Extract Constant TemplateToPCUICShared.memo_trans => "Trans_memo.memo".
+ Extract Constant TemplateToPCUICShared.trans_memo_release => "Trans_memo.release".
++(* Not active: Extract Constant PCUICCallByNeedEta.cbn_steps => "4_000_000_000". *)
+ 
+ Set Extraction Output Directory "src".
+ (** The extracted checker runs the real, executable guard check ([check_guard_gen]); on this FORECAST tree
