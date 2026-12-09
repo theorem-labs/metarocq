@@ -13,17 +13,17 @@ From MetaRocq.SafeChecker Require Import PCUICWfEnvEta PCUICCallByNeedEta.
   BET-298) before [isconv_term]; a [true] answer is accepted with the proof
   [PCUICCallByNeedSoundHookProof.convert_cbn_sound], which needs base [welltyped] premises.
   The η copy [PCUICCallByNeedEta] provides two entries of the machine: the full entry
-  [cbn_conv] and the budgeted entry [cbn_conv_budget]. [PCUICTypeCheckerEta.convert] holds only
-  [welltypedE] premises, which do not give [welltyped] (E typing accepts strictly more). So the
-  full entry's [true] needs the E statement [cbn_conv_soundE] below, and the budgeted entry's
-  [true], at every budget, the closed lemma [cbn_conv_budget_soundE].
+  [cbn_conv] and the Eta-specific budgeted entry [cbn_conv_budget]. [PCUICTypeCheckerEta.convert]
+  uses [cbn_conv_budget_soundE] for its short-machine stage and [cbn_conv_soundE_proved] for its
+  full-machine fallback, after the bounded oracle. It holds only [welltypedE] premises, which do
+  not give [welltyped] (E typing accepts strictly more), so both stages need these E soundness proofs.
 
   [frac/eta] has no call-by-need fast path (it branched before the machine existed); the ship tree
   (integ-all8 with the η checker) does.  The statement is PROVED: [cbn_conv_soundE_proved] below
   (wip/etak-cbne-2026-10-30), from [PCUICCallByNeedEtaSoundHookProof.convert_cbn_sound], the machine's
-  soundness proof re-stated over the copy [PCUICCallByNeedEta] and [wfE].  [PCUICTypeCheckerEta.convert]
-  uses that instance directly, so no root of the E checker binds [CbnConvSoundE] (FRAC's ship rule,
-  2026-10-30 04:34Z: no open premise at a root). *)
+  soundness proof re-stated over the copy [PCUICCallByNeedEta] and [wfE]. [PCUICTypeCheckerEta.convert]
+  uses the closed budgeted lemma and full instance directly, so no root of the E checker binds
+  [CbnConvSoundE] (FRAC's ship rule, 2026-10-30 04:34Z: no open premise at a root). *)
 
 (** The fast path's [true] is an E conversion, at [welltypedE] premises, in the shape of
     [PCUICCallByNeedSoundHookProof.convert_cbn_sound] (the premises are the obligation's [ht], [hu]

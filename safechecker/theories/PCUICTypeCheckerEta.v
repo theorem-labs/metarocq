@@ -31,11 +31,11 @@ From MetaRocq.PCUIC Require Import PCUICCumulativitySpecEta PCUICTypingEta PCUIC
 From MetaRocq.SafeChecker Require Import PCUICEqualityDec PCUICErrorsEta PCUICWfEnvEta
   PCUICWfReductionEta PCUICSafeReduceEta PCUICSafeReduceEtaBridge
   PCUICTypingEtaDefs PCUICTypingEtaHyps.
-(* The fuel of the codomain walk ([check_codomain_ind_fuel]); names used qualified. *)
-From MetaRocq.SafeChecker Require PCUICFuelEta.
-(* The call-by-need fast path (BET-298) over the η environment: [PCUICCallByNeedEta] is the copy of integ-all8's
-   (1a92b56c) machine; [PCUICCallByNeedSoundEta] holds the proved instance [cbn_conv_soundE_proved] that accepts
-   its [true]. *)
+(* Fuel for the codomain walk and the bounded conversion portfolio. *)
+From MetaRocq.SafeChecker Require Import PCUICFuelEta.
+(* The call-by-need entries over the η environment: the full [cbn_conv] keeps integ-all8's
+   (1a92b56c) machine; [cbn_conv_budget] is an Eta-specific addition. Their proved E soundness
+   lemmas are in [PCUICCallByNeedSoundEta]. *)
 From MetaRocq.SafeChecker Require PCUICCallByNeedEta PCUICCallByNeedSoundEta.
 (* ETAK ship: the proved instances of the reduction machine's facts and of the η typing facts (ETAK discharge,
    lanes/eta/etak/discharge-transcriptions.md); Required only, made the instances of [Typecheck] below. *)
@@ -60,30 +60,40 @@ Set Equations Transparent.
   - REDUCE: [PCUICSafeReduceEta] (EtaReduce, CONTRACTS.md REDUCE 06:58Z) at [wt := welltypedE],
     [wfP := wf_extE]; its facts [ReduceTypedFacts welltypedE wf_extE] are the proved instance
     [PCUICTypingEtaDischarge.reduce_typed_facts_discharged] (ETAK ship; formerly the hypothesis [reduce_factsE]).
-  - CONV (assumed contract, ACCEPTED by the lane lead 2026-10-29): the η conversion is a PARAMETER of this
-    file's section [Typecheck], the record [conv_oracle] below: a function [oracle_conv] (answer [None] =
-    accepted, [Some e] = refused with the conversion error [e], from [PCUICErrorsEta]) and its soundness
-    [oracle_conv_sound], the E statement of [isconv_term_sound] (result [ws_cumul_pbE]). G7: a failure
-    carries no proof. [SafeTemplateCheckerEtaConv.eta_conv_oracle] is the closed instance from EtaConv's
-    [PCUICSafeConversionEta.isconv_term]/[isconv_term_sound] (the K6 statements); [PCUICSafeCheckerEta]'s
-    section [CheckEnv] takes it as its instance (ETAK ship), so no root binds the parameter. This file builds
-    without the conversion file. The five non-algorithmic helpers that base
+  - CONV: the η conversion is a parameter of this file's section [Typecheck], the record
+    [conv_oracle] below. Its full entry [oracle_conv] and supplied-fuel entry [oracle_conv_bounded]
+    answer [None] on success and [Some e] on error, with success proofs [oracle_conv_sound] and
+    [oracle_conv_bounded_sound] in [ws_cumul_pbE]. G7: an error carries no proof.
+    [SafeTemplateCheckerEtaConv.eta_conv_oracle] supplies both entries from
+    [PCUICSafeConversionEta.isconv_term]/[isconv_term_fuel] and their soundness theorems.
+    [PCUICSafeCheckerEta]'s section [CheckEnv] takes that closed instance (ETAK ship), so no root
+    binds the parameter. This file builds without the conversion file. The five non-algorithmic helpers that base
     takes from [PCUICSafeConversion] ([abstract_env_compare_global_instance], [iff_reflect],
     [consistent_instance_ext_wf], [compare_global_instance_correct], [cmpb_term_correct]) are copied in
     section [ConvHelpers] below, over the η environment.
   - The η typing facts: [PCUICTypingEtaHyps], one squashed field per plan row, all proved: the instance
     [PCUICTypingEtaDischarge.EtaFacts_discharged] (ETAK ship; formerly the section premise [EtaF]).
 
-  Changes to the checker's behaviour (K7):
-  - [convert]: success from [oracle_conv_sound]; a conversion failure is [Refused_c (NotCumulSmaller …)]
-    (G7: no completeness), and the callers of [convert] bind it with the refusal bind [x <-? c ;; k], so the
-    base failure obligations that needed conversion completeness are deleted (as the guard lane did,
-    [GuardLane/REPORT.md:988-990]). The call-by-need fast path ([cbn_conv], BET-298; integ-all8 1a92b56c's
-    machine, copied in [PCUICCallByNeedEta]) goes in as one more branch of [convert]'s [with] before the oracle
-    call.
+  Changes to the checker's behaviour (K7, extended by BET-2428 P2):
+  - [convert] tries five stages: syntactic equality, the short budgeted machine, the bounded oracle,
+    the full machine, then the full oracle. The fixed bounds are [cbn_short_steps] = 1,000,000,
+    [bounded_oracle_conv_fuel_N] = 1,278 and [bounded_oracle_red_fuel_N] = 1,760.
+    [cbn_conv_budget] is an Eta-specific addition; the base [PCUICCallByNeed.v] is unchanged.
+    Any bounded error falls through. Only the final full oracle's error is reported, as a refusal
+    (G7: no completeness). Callers bind [convert] with the refusal bind [x <-? c ;; k], so the base
+    failure obligations that needed conversion completeness are deleted.
   - The failures of [reduce_to_sort]/[reduce_to_prod]/[reduce_to_ind] are [Refused_c]: plan row T8 taken
     as [Refused_c] (stream lead 2026-10-29, FRAC-approved). Each such site carries the required comment.
   - Every other failure keeps [TypeError_c] with its base proof, over the η facts. *)
+
+(** Fixed P2 benchmark bounds. Build the immutable finite-fuel roots once, outside [Typecheck]. *)
+Definition cbn_short_steps : N := 1000000%N.
+Definition bounded_oracle_conv_fuel_N : N := 1278%N.
+Definition bounded_oracle_red_fuel_N : N := 1760%N.
+Definition bounded_oracle_conv_fuel : fuel := fuel_of_N bounded_oracle_conv_fuel_N.
+Definition bounded_oracle_red_fuel : fuel := fuel_of_N bounded_oracle_red_fuel_N.
+#[global] Arguments bounded_oracle_conv_fuel : simpl never.
+#[global] Arguments bounded_oracle_red_fuel : simpl never.
 
 (* Import MonadNotation. *)
 
@@ -394,12 +404,12 @@ Definition refuse_or {A} (b : bool) (e : type_error) (k : is_true b -> check_res
 
 (** ** The η conversion, as a parameter (K7)
 
-  [oracle_conv] answers [None] when it accepts; [oracle_conv_sound] is the E statement of base
-  [isconv_term_sound] ([PCUICSafeConversion.v:6583]) with [ws_cumul_pbE] in place of [conv_cum]. A [Some e]
-  answer carries no proof (G7); an error that carries [ConvNotEnoughFuel] ([conv_error_fuel]) is the
-  conversion's empty fuel ([PCUICFuelEta]) and is reported as a refusal for lack of fuel ([convert]).
-  [SafeTemplateCheckerEtaConv.eta_conv_oracle] is the oracle, closed, from EtaConv's
-  [PCUICSafeConversionEta.isconv_term] and [isconv_term_sound] (K6). *)
+  [oracle_conv] and [oracle_conv_bounded] answer [None] when they accept. Their soundness fields
+  conclude the same E judgment from the same individual well-typedness premises; the bounded entry
+  accepts arbitrary conversion and reduction fuels. A [Some e] answer carries no proof (G7).
+  [convert] discards every bounded error, including direct or nested [ConvNotEnoughFuel], and reports
+  only the final full entry's error. [SafeTemplateCheckerEtaConv.eta_conv_oracle] supplies both entries
+  from EtaConv's full and supplied-fuel conversions and their proved soundness theorems. *)
 Record conv_oracle {cf : checker_flags} {nor : normalizing_flags} := {
   oracle_conv : forall (X_type : abstract_env_impl) (X : X_type.π2.π1)
     (Γ : context) (pb : conv_pb)
@@ -409,6 +419,16 @@ Record conv_oracle {cf : checker_flags} {nor : normalizing_flags} := {
   oracle_conv_sound : forall (X_type : abstract_env_impl) (X : X_type.π2.π1)
     Γ pb t ht u hu,
     oracle_conv X_type X Γ pb t ht u hu = None ->
+    forall Σ (wfΣ : abstract_env_ext_rel X Σ), ∥ Σ ;;; Γ ⊢E t ≤[pb] u ∥;
+  oracle_conv_bounded : forall (X_type : abstract_env_impl) (X : X_type.π2.π1)
+    (cfu rfu : fuel)
+    (Γ : context) (pb : conv_pb)
+    (t : term) (ht : forall Σ, abstract_env_ext_rel X Σ -> welltypedE Σ Γ t)
+    (u : term) (hu : forall Σ, abstract_env_ext_rel X Σ -> welltypedE Σ Γ u),
+    option ConversionError;
+  oracle_conv_bounded_sound : forall (X_type : abstract_env_impl) (X : X_type.π2.π1)
+    cfu rfu Γ pb t ht u hu,
+    oracle_conv_bounded X_type X cfu rfu Γ pb t ht u hu = None ->
     forall Σ (wfΣ : abstract_env_ext_rel X Σ), ∥ Σ ;;; Γ ⊢E t ≤[pb] u ∥ }.
 Arguments conv_oracle {cf nor}.
 Existing Class conv_oracle.
@@ -592,14 +612,15 @@ Section Typecheck.
     try Tactics.program_solve_wf.
 
   Opaque PCUICCallByNeedEta.cbn_conv.
+  Opaque PCUICCallByNeedEta.cbn_conv_budget.
 
   (* replaces convert and convert_leq *)
-  (** K7: success from [oracle_conv_sound]; a failure is a refusal (G7: the η conversion's failure carries
-      no proof), so base's failure obligation, which used [isconv_term_complete], is deleted.
-      The call-by-need fast path ([cbn_conv], BET-298; integ-all8 1a92b56c's machine, copied in
-      [PCUICCallByNeedEta]) runs before the oracle, as it runs before [isconv_term] in base
-      [PCUICTypeChecker.convert]; its [true] is accepted with the proved instance
-      [PCUICCallByNeedSoundEta.cbn_conv_soundE_proved] (no section premise). *)
+  (** Five-stage P2 portfolio: syntactic equality, short machine, bounded oracle, full machine,
+      full oracle. The short machine's [true] uses [cbn_conv_budget_soundE]; the full machine's
+      [true] uses [cbn_conv_soundE_proved]. Each oracle's [None] uses its own soundness field.
+      Every bounded error falls through, without claiming non-convertibility or overriding a
+      later success. Only the full oracle's error determines the final refusal and diagnostics.
+      The non-oracle reduction calls retain their full default fuel. *)
   Equations convert (le : conv_pb) Γ t u
           (ht : forall Σ (wfΣ : abstract_env_ext_rel X Σ), welltypedE Σ Γ t)
           (hu : forall Σ (wfΣ : abstract_env_ext_rel X Σ), welltypedE Σ Γ u)
@@ -607,23 +628,28 @@ Section Typecheck.
     convert le Γ t u ht hu
       with inspect (eqb_term_upto_univ (abstract_env_compare_universe X) (abstract_env_compare_sort X) (abstract_env_compare_global_instance _ X) le t u) := {
         | @exist true He := ret _ ;
-        | @exist false He with inspect (PCUICCallByNeedEta.cbn_conv X_type X le Γ t u) := {
-          | @exist true Hcbn := ret _ ;
-          | @exist false Hcbn with
-            inspect (oracle_conv CO X_type X Γ le t ht u hu) := {
-            | @exist None Hc := ret _ ;
-            | @exist (Some e) Hc :=
-              match conv_error_fuel e with
-              (* The conversion ran out of fuel ([PCUICFuelEta]), possibly inside a sub-comparison: a
-                 refusal for lack of fuel. *)
-              | Some s => Refused_c (NotEnoughFuel s)
-              | None =>
-                (* The weak-head normal forms are only printed; an empty fuel prints the term itself. *)
-                let t' := match hnf Γ t ht with Some t' => t' | None => t end in
-                let u' := match hnf Γ u hu with Some u' => u' | None => u end in
-                Refused_c (NotCumulSmaller false X Γ t u t' u' e)
-              end
-      }}}.
+        | @exist false He with inspect (PCUICCallByNeedEta.cbn_conv_budget X_type X cbn_short_steps le Γ t u) := {
+          | @exist true Hshort := ret _ ;
+          | @exist false Hshort with
+            inspect (oracle_conv_bounded CO X_type X bounded_oracle_conv_fuel bounded_oracle_red_fuel Γ le t ht u hu) := {
+            | @exist None Hb := ret _ ;
+            | @exist (Some _) Hb with inspect (PCUICCallByNeedEta.cbn_conv X_type X le Γ t u) := {
+              | @exist true Hcbn := ret _ ;
+              | @exist false Hcbn with
+                inspect (oracle_conv CO X_type X Γ le t ht u hu) := {
+                | @exist None Hc := ret _ ;
+                | @exist (Some e) Hc :=
+                  match conv_error_fuel e with
+                  (* The conversion ran out of fuel ([PCUICFuelEta]), possibly inside a sub-comparison: a
+                     refusal for lack of fuel. *)
+                  | Some s => Refused_c (NotEnoughFuel s)
+                  | None =>
+                    (* The weak-head normal forms are only printed; an empty fuel prints the term itself. *)
+                    let t' := match hnf Γ t ht with Some t' => t' | None => t end in
+                    let u' := match hnf Γ u hu with Some u' => u' | None => u end in
+                    Refused_c (NotCumulSmaller false X Γ t u t' u' e)
+                  end
+      }}}}}.
   Next Obligation.
     unfold eqb_term_upto_univ_napp in He. pose proof (heΣ _ wfΣ) as [heΣ].
     specialize_Σ wfΣ.
@@ -641,6 +667,13 @@ Section Typecheck.
     - exact (subject_is_open_termE (wfΣ := wf_extE_wfE Σ heΣ) hu).
   Qed.
   Next Obligation.
+    exact (PCUICCallByNeedSoundEta.cbn_conv_budget_soundE X_type X cbn_short_steps le Γ t u ht hu Hshort Σ wfΣ).
+  Qed.
+  Next Obligation.
+    symmetry in Hb.
+    exact (oracle_conv_bounded_sound CO X_type X bounded_oracle_conv_fuel bounded_oracle_red_fuel Γ le t ht u hu Hb Σ wfΣ).
+  Qed.
+  Next Obligation.
     (* The call-by-need fast path's [true], by the proved instance
        [PCUICCallByNeedSoundEta.cbn_conv_soundE_proved] (base: [PCUICCallByNeedSoundHookProof.convert_cbn_sound]). *)
     exact (PCUICCallByNeedSoundEta.cbn_conv_soundE_proved X_type X le Γ t u ht hu Hcbn Σ wfΣ).
@@ -649,6 +682,7 @@ Section Typecheck.
     symmetry in Hc. exact (oracle_conv_sound CO X_type X Γ le t ht u hu Hc Σ wfΣ).
   Qed.
   Transparent PCUICCallByNeedEta.cbn_conv.
+  Transparent PCUICCallByNeedEta.cbn_conv_budget.
 
   Definition wt_decl (Σ : global_env_ext) Γ d :=
     match d with
