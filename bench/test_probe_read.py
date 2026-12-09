@@ -2184,12 +2184,61 @@ def test_native_memory_start_guard(tmp_path, monkeypatch, value, allowed):
         assert gate["read_error"] == "memory reading denied"
 
 
-@pytest.mark.parametrize("remaining,allowed", [(599, False), (600, True), (601, True)])
-def test_native_time_left_refuses_before_launch(remaining, allowed):
+NATIVE_MEMORY_ALLOWED = {"source": "/sys/fs/cgroup/memory.current", "memory_current_bytes": 0, "read_error": None,
+                         "cap_bytes": 25769803776, "max_current_bytes": 34359738368, "allowed": True, "reason": None}
+NATIVE_CLOCK = {"error": None, "creation_epoch_floor": 0, "deadline_epoch_lower_bound": 14400}
+
+
+@pytest.mark.parametrize("spare,allowed", [(1, True), (0, True), (-1, False)])
+def test_native_time_left_refuses_before_launch(tmp_path, monkeypatch, spare, allowed):
+    """capture_command's own start check: a guarded command starts when its 600 s, the 900 s upload margin and the
+    240 s Timeout reserve (the two C rows' 90 s each, plus 60 s) fit before the conservative deadline, exactly that
+    much left included; one second less leaves it unrun with the window's reason, and nothing runs."""
     from schedule_probe import native_capture as nc
-    clock = {"error": None, "creation_epoch_floor": 0, "deadline_epoch_lower_bound": 14400}
-    gate = nc.tp.row_window(clock, now=14400 - nc.tp.UPLOAD_MARGIN - remaining, limit=nc.ROW_LIMIT)
-    assert gate["allowed"] is allowed and gate["remaining_seconds"] == remaining
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    executed = []
+    monkeypatch.setattr(nc, "memory_gate", lambda: dict(NATIVE_MEMORY_ALLOWED))
+    monkeypatch.setattr(nc.time, "time_ns", lambda: 1_000_000_000_000)
+    monkeypatch.setattr(nc, "upload_file", lambda path, prefix: None)
+
+    def execute(root, folder, stem, env, command):
+        executed.append(stem)
+        stderr, stdout = native_row_stream()
+        (folder / (stem + ".stderr")).write_text(stderr)
+        (folder / (stem + ".stdout")).write_text(stdout)
+        (folder / (stem + ".limits.txt")).write_text("core_blocks=0\nas_bytes=25769803776\n")
+        return 0
+    monkeypatch.setattr(nc, "execute", execute)
+    # time_ns gives the start check's now = 1000; 1140 = 900 + 90 + 90 + 60.
+    clock = {"error": None, "creation_epoch_floor": 0, "deadline_epoch_lower_bound": 1000 + 600 + 1140 + spare}
+    spec = {"row": "P2-R5", "pb": "Conv", "sample": "main", "k": None, "off": False}
+    record = nc.capture_command(tmp_path, capture, spec, {}, clock, "gs://bucket/native")
+    window = record["window"]
+    assert (window["upload_margin_seconds"], window["remaining_seconds"]) == (1140, 600 + spare)
+    assert window["allowed"] is allowed
+    assert executed == (["P2-R5-Conv"] if allowed else [])
+    assert (record["state"], record["reason"]) == (("completed", None) if allowed else (
+        "unrun", "unrun: whole-process limit does not fit before conservative deadline minus upload margin"))
+
+
+def test_native_timeout_reserve_is_the_c_rows_limits_plus_60(monkeypatch):
+    """The reserve is read from timeout_path, not copied: 240 s is its two C rows' 90 s limits plus 60 s, and a copy
+    of the module loaded while ROW_LIMITS gives the C rows other limits (and the F row another one) keeps exactly the
+    new C limits plus 60 s, and its command window then accepts that margin and refuses the old one."""
+    import importlib.util
+    from schedule_probe import native_capture as nc
+    assert (nc.TIMEOUT_RESERVE, nc.COMMAND_MARGIN) == (240, 1140)
+    limits = {**nc.tp.ROW_LIMITS, nc.tp.C_ROWS[0]: 100, nc.tp.C_ROWS[1]: 130, nc.tp.F_ROW: 1}
+    monkeypatch.setattr(nc.tp, "ROW_LIMITS", limits)
+    spec = importlib.util.spec_from_file_location("native_capture_reserve_copy", nc.__file__)
+    copy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(copy)
+    assert copy.tp is nc.tp
+    assert (copy.TIMEOUT_RESERVE, copy.COMMAND_MARGIN) == (290, 1190)
+    assert copy.command_window(NATIVE_CLOCK, now=1000, margin=1190, reserve=290)["allowed"] is True
+    assert copy.command_window(NATIVE_CLOCK, now=1000, margin=1140, reserve=240)["reason"] == \
+        "unrun: missing or invalid upload margin"
 
 
 @pytest.mark.parametrize("refusal", [None, "memory", "clock", "upload"])
@@ -2428,6 +2477,45 @@ def test_native_reader_verifies_the_recorded_core_reference(tmp_path, monkeypatc
         nc.read_capture(capture)
 
 
+ABSENT = object()
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("upload_margin_seconds", 900, "missing or wrong upload margin"),
+    ("upload_margin_seconds", ABSENT, "missing or wrong upload margin"),
+    ("upload_margin_seconds", 1141, "missing or wrong upload margin"),
+    ("upload_margin_seconds", 1140.0, "missing or wrong upload margin"),
+    ("upload_margin_seconds", True, "missing or wrong upload margin"),
+    ("upload_margin_seconds", "1140", "missing or wrong upload margin"),
+    ("timeout_reserve_seconds", ABSENT, "missing or wrong Timeout reserve"),
+    ("timeout_reserve_seconds", 239, "missing or wrong Timeout reserve"),
+    ("timeout_reserve_seconds", True, "missing or wrong Timeout reserve"),
+    ("timeout_reserve_seconds", "240", "missing or wrong Timeout reserve"),
+])
+def test_native_reader_requires_the_recorded_margin_and_timeout_reserve(tmp_path, monkeypatch, bucket, store, field,
+                                                                        value, reason):
+    """capture_guarded records the 1,140 s total margin and the 240 s Timeout reserve in native-context.json;
+    read_capture refuses a hash-bound context with the old 900 s margin, without the reserve, or with any other
+    value of either."""
+    nc, capture, env, events, receipt = native_runner(tmp_path, monkeypatch, bucket, store)
+    monkeypatch.setattr(nc, "execute", lambda root, folder, stem, env, command:
+                        write_native_witness(folder, stem, env, command))
+    assert nc.capture_guarded(tmp_path, capture, env) == 0
+    context = json.loads((capture / "native-context.json").read_text())
+    assert (context["upload_margin_seconds"], context["timeout_reserve_seconds"]) == (1140, 240)
+    assert nc.read_capture(capture)["report_triggers"] == []
+    names = set(nc.tp._manifest(capture / "native-raw-sha256.txt"))
+    if value is ABSENT:
+        del context[field]
+    else:
+        context[field] = value
+    (capture / "native-context.json").write_text(json.dumps(context))
+    nc.tp._write_hashes(capture, names, "native-raw-sha256.txt")
+    with pytest.raises(nc.tp.Refused, match="^" + re.escape(reason) + "$"):
+        nc.read_capture(capture)
+
+
+
 GUARDED = {"P2-R5", "P2-R5-bounded", "P2-R8", "P2-R9", "B09", "B10"}
 UNGUARDED = {"P2-R1", "P2-R2", "P2-R3", "P2-R4a", "P2-R4b-direct", "P2-R4b-nested", "P2-R6", "P2-R7-direct",
              "P2-R7-nested", *(f"B{i:02}" for i in (*range(1, 9), *range(11, 15)))}
@@ -2535,15 +2623,26 @@ def test_native_runner_roundtrip_and_missing_receipt_refusal(tmp_path, monkeypat
         nc.read_capture(capture)
 
 
-@pytest.mark.parametrize("clock,margin", [
-    ({"error": "unreadable"}, 900), ({"error": None}, 900),
-    ({"error": None, "creation_epoch_floor": 0, "deadline_epoch_lower_bound": 14400}, None),
-    ({"error": None, "creation_epoch_floor": 0, "deadline_epoch_lower_bound": 14400}, "900"),
+@pytest.mark.parametrize("clock,margin,reserve,reason", [
+    (NATIVE_CLOCK, 1140, 240, None),
+    ({"error": "unreadable"}, 1140, 240, "unrun: unreadable"),
+    ({"error": None}, 1140, 240, "unrun: noninteger clock bound"),
+    (NATIVE_CLOCK, None, 240, "unrun: missing or invalid upload margin"),
+    (NATIVE_CLOCK, 900, 240, "unrun: missing or invalid upload margin"),
+    (NATIVE_CLOCK, 1141, 240, "unrun: missing or invalid upload margin"),
+    (NATIVE_CLOCK, True, 240, "unrun: missing or invalid upload margin"),
+    (NATIVE_CLOCK, "1140", 240, "unrun: missing or invalid upload margin"),
+    (NATIVE_CLOCK, 1140, None, "unrun: missing or invalid Timeout reserve"),
+    (NATIVE_CLOCK, 1140, 239, "unrun: missing or invalid Timeout reserve"),
+    (NATIVE_CLOCK, 1140, True, "unrun: missing or invalid Timeout reserve"),
+    (NATIVE_CLOCK, 1140, "240", "unrun: missing or invalid Timeout reserve"),
 ])
-def test_native_unknown_bound_or_margin_leaves_unrun(clock, margin):
+def test_native_unknown_bound_or_margin_leaves_unrun(clock, margin, reserve, reason):
+    """Only the 1,140 s total margin with the 240 s reserve opens a window; any other margin or reserve (absent,
+    another int, a bool, a string) or an unknown bound leaves the command unrun with that reason."""
     from schedule_probe import native_capture as nc
-    window = nc.command_window(clock, now=1000, margin=margin)
-    assert not window["allowed"] and window["reason"].startswith("unrun:")
+    window = nc.command_window(clock, now=1000, margin=margin, reserve=reserve)
+    assert (window["allowed"], window["reason"]) == (reason is None, reason)
 
 
 def test_native_search_off_keeps_no_k_and_off_does_not_duplicate_1s_trigger(tmp_path, monkeypatch, bucket, store):

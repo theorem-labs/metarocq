@@ -316,8 +316,11 @@ Before **every** command the runner reads `/sys/fs/cgroup/memory.current`. A mis
 empty, unreadable, malformed or greater-than-34359738368 value refuses the start;
 equality is allowed. The runner recomputes the conservative time left with
 `timeout_path.job_clock`/`row_window`: creationTimestamp (fractional second floored)
-+ activeDeadlineSeconds − current time (rounded up) − the recorded 900-second
-upload margin. A missing bound/margin or less than 600 seconds available means unrun.
++ activeDeadlineSeconds − current time (rounded up) − the recorded 1,140-second
+margin, which keeps the two C Timeout rows' 180 s plus 60 s for readback download,
+make start and source checks beyond the 900 s upload margin so
+`optional_timeout_capture` can still run both C rows. A missing bound/margin or less
+than 600 seconds available means unrun.
 The executable command is:
 
 ```text

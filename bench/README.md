@@ -221,8 +221,10 @@ Every command, its `.off` twin and mutant rerun uses the same guarded runner:
 600 seconds under `timeout --foreground --kill-after=5`, core dumps disabled, and a
 24 GiB address-space cap. Before each start, `memory.current` must be readable,
 a nonnegative decimal integer and at most 32 GiB. The manager Job's creationTimestamp
-plus activeDeadlineSeconds, minus the current time and the recorded 900-second
-upload margin, must leave at least 600 seconds. An unknown reading, bound or margin
+plus activeDeadlineSeconds, minus the current time and the recorded 1,140-second margin,
+must leave at least 600 seconds; that margin keeps the two C Timeout rows' 180 s plus
+60 s for readback download, make start and source checks beyond the 900 s upload margin
+so `optional_timeout_capture` can still run both C rows. An unknown reading, bound or margin
 means **unrun**, with a retained reason.
 
 These rows run only after D's core publication. build.sh's `p2_native_rows` runs

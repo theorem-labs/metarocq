@@ -25,12 +25,17 @@ CORE_HASHES = "core-sha256.txt"
 # writes to core-sha256.txt (OUT is /scratch/out).
 CORE_ARTIFACTS = {"metarocq.tar.gz": "/scratch/metarocq.tar.gz",
                   "schedule-probe/raw-sha256.txt": "/scratch/out/schedule-probe/raw-sha256.txt"}
+# Keep both C Timeout rows' limits, plus 60 s for readback download, make start and source checks,
+# beyond the upload margin for build.sh's optional_timeout_capture.
+TIMEOUT_RESERVE = sum(tp.ROW_LIMITS[r] for r in tp.C_ROWS) + 60
+COMMAND_MARGIN = tp.UPLOAD_MARGIN + TIMEOUT_RESERVE
 
 
-def command_window(clock, *, now, margin):
-    """Unknown bounds/margins are unrun, not permission to spend the Job's remainder."""
+def command_window(clock, *, now, margin, reserve):
+    """Unknown bounds, margins or Timeout reserves leave commands unrun."""
     try:
-        tp._require(type(margin) is int and margin == tp.UPLOAD_MARGIN, "missing or invalid upload margin")
+        tp._require(type(margin) is int and margin == COMMAND_MARGIN, "missing or invalid upload margin")
+        tp._require(type(reserve) is int and reserve == TIMEOUT_RESERVE, "missing or invalid Timeout reserve")
         return tp.row_window(clock, now=now, limit=ROW_LIMIT, margin=margin)
     except (tp.Refused, KeyError, TypeError) as error:
         return {"clock": clock, "checked_epoch_ceil": now, "upload_margin_seconds": margin,
@@ -188,7 +193,7 @@ def capture_command(root, capture, spec, environ, clock, prefix, *, block_reason
         env.pop("BET2428_PROBE", None)
         env.pop("BET2428_PROBE_ALL", None)
     now = (time.time_ns() + 999_999_999) // 1_000_000_000
-    window = command_window(clock, now=now, margin=tp.UPLOAD_MARGIN)
+    window = command_window(clock, now=now, margin=COMMAND_MARGIN, reserve=TIMEOUT_RESERVE)
     memory = memory_gate()
     reason = block_reason or window["reason"] or memory["reason"]
     state = "unrun" if reason else "completed"
@@ -236,7 +241,8 @@ def capture_guarded(root, capture, environ):
     clock = tp.job_clock(capture / "job-created.json", job_name=environ.get("BET2428_JOB_NAME"),
                          intent=environ.get("BET2428_INTENT"), expected_deadline=tp.P2_DEADLINE_SECONDS)
     reference = environ.get("BET2428_NATIVE_CORE_REFERENCE")
-    context = {"clock": clock, "upload_margin_seconds": tp.UPLOAD_MARGIN, "upload_prefix": prefix,
+    context = {"clock": clock, "upload_margin_seconds": COMMAND_MARGIN, "timeout_reserve_seconds": TIMEOUT_RESERVE,
+               "upload_prefix": prefix,
                "readback_uri": environ.get("BET2428_NATIVE_READBACK_URI"), "core_reference": reference,
                "rows": list(GUARDED_ROWS)}
     tp._write_json(capture / "native-context.json", context)
@@ -287,7 +293,8 @@ def read_capture(capture):
     checked = tp.job_clock(capture / "job-created.json", job_name=clock.get("job"), intent=clock.get("intent"),
                            expected_deadline=tp.P2_DEADLINE_SECONDS)
     tp._require(tp._same(clock, checked), "native clock differs from manager Job creation readback")
-    tp._require(context.get("upload_margin_seconds") == tp.UPLOAD_MARGIN, "missing or wrong upload margin")
+    tp._require(tp._same(context.get("upload_margin_seconds"), COMMAND_MARGIN), "missing or wrong upload margin")
+    tp._require(tp._same(context.get("timeout_reserve_seconds"), TIMEOUT_RESERVE), "missing or wrong Timeout reserve")
     tp._require(context.get("rows") == list(GUARDED_ROWS), "native row inventory mismatch")
     required = {"before-native.json", "native-context.json", "job-created.json", "native-report.json"}
     expected_stems = set()
@@ -330,7 +337,8 @@ def read_capture(capture):
                     "native command hash receipt differs from raw inventory")
         window = record["window"]
         tp._require(tp._same(window, command_window(clock, now=window["checked_epoch_ceil"],
-                                                   margin=context.get("upload_margin_seconds"))),
+                                                   margin=context["upload_margin_seconds"],
+                                                   reserve=context["timeout_reserve_seconds"])),
                     "native time-left receipt mismatch")
         gate = record["memory"]
         current = gate["memory_current_bytes"]
