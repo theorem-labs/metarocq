@@ -1587,7 +1587,9 @@ Section Reduce.
   End reducewf.
 
   (* Keep the 2^62 default fuel spine folded during wrapper and specialization checks.
-     Full-default wrappers retain [reduce_stack_full]'s opacity barrier in importers. *)
+     An [Opaque reduce_stack_full] guard covers the wrappers through it ([reduce_stack],
+     [reduce_term]), not the bridge's [reduce_stack_E] and [reduce_args_E], which reach
+     [reduce_stack_fuel] at [default_fuel] directly. *)
   #[local] Strategy opaque [reduce_stack_fuel].
 
   (** The plain answer at supplied fuel, projecting away the machine's proofs. *)
