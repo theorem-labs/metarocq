@@ -17,10 +17,11 @@
     [PCUICWfReductionEta]), the inversion of [wt] through a stack, and the inversion
     and classification facts at the typed sites of the machine and of [whnf].
   Termination is by fuel ([PCUICFuelEta], BET-64 FUEL option B): [reduce_stack_fuel]
-  recurses structurally on a [fuel] and answers [None] when it is spent; every entry
-  ([reduce_stack]) starts from [default_fuel] (2^62 units). No normalisation premise is
-  needed. The order [R] still types the recursive calls of the step function
-  [_reduce_stack]: it carries subject reduction ([welltyped_R_pres]) to the callee.
+  recurses structurally on a [fuel] and answers [None] when it is spent;
+  [reduce_stack_with] projects its answer at supplied fuel, while [reduce_stack]
+  starts from [default_fuel] (2^62 units). No normalisation premise is needed. The
+  order [R] still types the recursive calls of the step function [_reduce_stack]:
+  it carries subject reduction ([welltyped_R_pres]) to the callee.
 
   Both classes have a proved instance at base [welltyped] and [wf_ext] below
   ([reduce_env_facts_base], [reduce_typed_facts_base]). The E instantiation is
@@ -1585,6 +1586,15 @@ Section Reduce.
 
   End reducewf.
 
+  (** The plain answer at supplied fuel, projecting away the machine's proofs. *)
+  Definition reduce_stack_with (Γ : context) (f : fuel) (t : term) (π : stack)
+    (h : forall Σ (wfΣ : abstract_env_ext_rel X Σ), wt Σ Γ (zip (t, π)))
+    : option (term * stack) :=
+    match reduce_stack_fuel Γ f t π h with
+    | Some (exist ts _) => Some ts
+    | None => None
+    end.
+
   (** Every entry starts from the default fuel (2^62 units). *)
   Definition reduce_stack_full Γ t π h := reduce_stack_fuel Γ default_fuel t π h.
 
@@ -1595,6 +1605,10 @@ Section Reduce.
     | None => None
     end.
 
+  Lemma reduce_stack_default_eq Γ t π h :
+    reduce_stack Γ t π h = reduce_stack_with Γ default_fuel t π h.
+  Proof using Type. reflexivity. Qed.
+
   (** The property [P] of an answer of the step function or of the machine; an out-of-fuel
       answer ([None]) has every property. *)
   Definition opt_spec {A : Type} {Q : A -> Prop} (P : A -> Prop) (o : option ({ x : A | Q x })) : Prop :=
@@ -1604,13 +1618,29 @@ Section Reduce.
     end.
   Arguments opt_spec {A Q} P !o.
 
+  Lemma reduce_stack_with_Some Γ f t π h r :
+    reduce_stack_with Γ f t π h = Some r ->
+    forall Σ (wfΣ : abstract_env_ext_rel X Σ), Req Σ Γ r (t, π) /\ Pr r π /\ Pr' r.
+  Proof using Type.
+    unfold reduce_stack_with.
+    destruct (reduce_stack_fuel Γ f t π h) as [[r' hr']|]; [|discriminate].
+    intros e. injection e as <-. exact hr'.
+  Qed.
+
   Lemma reduce_stack_Some Γ t π h r :
     reduce_stack Γ t π h = Some r ->
     forall Σ (wfΣ : abstract_env_ext_rel X Σ), Req Σ Γ r (t, π) /\ Pr r π /\ Pr' r.
   Proof using Type.
-    unfold reduce_stack.
-    destruct (reduce_stack_full Γ t π h) as [[r' hr']|]; [|discriminate].
-    intros e. injection e as <-. exact hr'.
+    exact (reduce_stack_with_Some Γ default_fuel t π h r).
+  Qed.
+
+  Lemma reduce_stack_with_Req :
+    forall Σ (wfΣ : abstract_env_ext_rel X Σ) Γ f t π h r,
+     reduce_stack_with Γ f t π h = Some r ->
+     Req Σ Γ r (t, π).
+  Proof using Type.
+    intros Σ wfΣ Γ f t π h r e.
+    exact (proj1 (reduce_stack_with_Some Γ f t π h r e Σ wfΣ)).
   Qed.
 
   Lemma reduce_stack_Req :
@@ -1618,8 +1648,21 @@ Section Reduce.
      reduce_stack Γ t π h = Some r ->
      Req Σ Γ r (t, π).
   Proof using Type.
-    intros Σ wfΣ Γ t π h r e.
-    exact (proj1 (reduce_stack_Some Γ t π h r e Σ wfΣ)).
+    intros Σ wfΣ Γ. exact (reduce_stack_with_Req Σ wfΣ Γ default_fuel).
+  Qed.
+
+  Theorem reduce_stack_with_sound :
+    forall Σ (wfΣ : abstract_env_ext_rel X Σ) Γ f t π h r,
+      reduce_stack_with Γ f t π h = Some r ->
+      ∥ Σ ;;; Γ ⊢ zip (t, π) ⇝ zip r ∥.
+  Proof using EF hX.
+    intros Σ wfΣ Γ f t π h r e.
+    assert (req := reduce_stack_with_Req Σ wfΣ Γ f t π h r e).
+    eapply Req_red in req as [r'].
+    destruct (hΣ _ wfΣ) as [hP].
+    sq. eapply into_closed_red; [exact r'| |].
+    - exact (ref_closed_context Σ Γ _ hP (h Σ wfΣ)).
+    - exact (ref_open_term Σ Γ _ hP (h Σ wfΣ)).
   Qed.
 
   Theorem reduce_stack_sound :
@@ -1627,13 +1670,19 @@ Section Reduce.
       reduce_stack Γ t π h = Some r ->
       ∥ Σ ;;; Γ ⊢ zip (t, π) ⇝ zip r ∥.
   Proof using EF hX.
-    intros Σ wfΣ Γ t π h r e.
-    assert (req := reduce_stack_Req Σ wfΣ _ _ _ h r e).
-    eapply Req_red in req as [r'].
-    destruct (hΣ _ wfΣ) as [hP].
-    sq. eapply into_closed_red; [exact r'| |].
-    - exact (ref_closed_context Σ Γ _ hP (h Σ wfΣ)).
-    - exact (ref_open_term Σ Γ _ hP (h Σ wfΣ)).
+    intros Σ wfΣ Γ. exact (reduce_stack_with_sound Σ wfΣ Γ default_fuel).
+  Qed.
+
+  Lemma reduce_stack_with_decompose :
+    forall Γ f t π h r,
+      reduce_stack_with Γ f t π h = Some r ->
+      snd (decompose_stack (snd r)) =
+      snd (decompose_stack π).
+  Proof using Type.
+    intros Γ f t π h r e.
+    destruct (abstract_env_ext_exists X) as [[Σ wfΣ]].
+    destruct (reduce_stack_with_Some Γ f t π h r e Σ wfΣ) as [_ [p _]].
+    unfold Pr in p. symmetry. assumption.
   Qed.
 
   Lemma reduce_stack_decompose :
@@ -1642,20 +1691,17 @@ Section Reduce.
       snd (decompose_stack (snd r)) =
       snd (decompose_stack π).
   Proof using Type.
-    intros Γ t π h r e.
-    destruct (abstract_env_ext_exists X) as [[Σ wfΣ]].
-    destruct (reduce_stack_Some Γ t π h r e Σ wfΣ) as [_ [p _]].
-    unfold Pr in p. symmetry. assumption.
+    intros Γ. exact (reduce_stack_with_decompose Γ default_fuel).
   Qed.
 
-  Lemma reduce_stack_context :
-    forall Γ t π h r,
-      reduce_stack Γ t π h = Some r ->
+  Lemma reduce_stack_with_context :
+    forall Γ f t π h r,
+      reduce_stack_with Γ f t π h = Some r ->
       stack_context (snd r) =
       stack_context π.
   Proof using Type.
-    intros Γ t π h r er.
-    pose proof (reduce_stack_decompose Γ t π h r er) as hd.
+    intros Γ f t π h r er.
+    pose proof (reduce_stack_with_decompose Γ f t π h r er) as hd.
     case_eq (decompose_stack π). intros l ρ e1.
     case_eq (decompose_stack (snd r)). intros l' ρ' e2.
     rewrite e1 in hd. rewrite e2 in hd. cbn in hd. subst.
@@ -1665,9 +1711,32 @@ Section Reduce.
     rewrite 2!stack_context_appstack. reflexivity.
   Qed.
 
+  Lemma reduce_stack_context :
+    forall Γ t π h r,
+      reduce_stack Γ t π h = Some r ->
+      stack_context (snd r) =
+      stack_context π.
+  Proof using Type.
+    intros Γ. exact (reduce_stack_with_context Γ default_fuel).
+  Qed.
+
   Definition isred (t : term * stack) :=
     isApp (fst t) = false /\
     (isLambda (fst t) -> isStackApp (snd t) = false).
+
+  Lemma reduce_stack_with_isred :
+    forall Γ f t π h r,
+      RedFlags.beta flags ->
+      reduce_stack_with Γ f t π h = Some r ->
+      isred r.
+  Proof using Type.
+    intros Γ f t π h r hr e.
+    destruct (abstract_env_ext_exists X) as [[Σ wfΣ]].
+    destruct (reduce_stack_with_Some Γ f t π h r e Σ wfΣ) as [_ [_ [hApp hLam]]].
+    split.
+    - assumption.
+    - apply hLam. assumption.
+  Qed.
 
   Lemma reduce_stack_isred :
     forall Γ t π h r,
@@ -1675,12 +1744,18 @@ Section Reduce.
       reduce_stack Γ t π h = Some r ->
       isred r.
   Proof using Type.
-    intros Γ t π h r hr e.
+    intros Γ. exact (reduce_stack_with_isred Γ default_fuel).
+  Qed.
+
+  Lemma reduce_stack_with_noApp :
+    forall Γ f t π h r,
+      reduce_stack_with Γ f t π h = Some r ->
+      isApp (fst r) = false.
+  Proof using Type.
+    intros Γ f t π h r e.
     destruct (abstract_env_ext_exists X) as [[Σ wfΣ]].
-    destruct (reduce_stack_Some Γ t π h r e Σ wfΣ) as [_ [_ [hApp hLam]]].
-    split.
-    - assumption.
-    - apply hLam. assumption.
+    destruct (reduce_stack_with_Some Γ f t π h r e Σ wfΣ) as [_ [_ [hApp _]]].
+    exact hApp.
   Qed.
 
   Lemma reduce_stack_noApp :
@@ -1688,10 +1763,20 @@ Section Reduce.
       reduce_stack Γ t π h = Some r ->
       isApp (fst r) = false.
   Proof using Type.
-    intros Γ t π h r e.
+    intros Γ. exact (reduce_stack_with_noApp Γ default_fuel).
+  Qed.
+
+  Lemma reduce_stack_with_noLamApp :
+    forall Γ f t π h r,
+      RedFlags.beta flags ->
+      reduce_stack_with Γ f t π h = Some r ->
+      isLambda (fst r) ->
+      isStackApp (snd r) = false.
+  Proof using Type.
+    intros Γ f t π h r hb e.
     destruct (abstract_env_ext_exists X) as [[Σ wfΣ]].
-    destruct (reduce_stack_Some Γ t π h r e Σ wfΣ) as [_ [_ [hApp _]]].
-    exact hApp.
+    destruct (reduce_stack_with_Some Γ f t π h r e Σ wfΣ) as [_ [_ [_ hLam]]].
+    exact (hLam hb).
   Qed.
 
   Lemma reduce_stack_noLamApp :
@@ -1701,11 +1786,16 @@ Section Reduce.
       isLambda (fst r) ->
       isStackApp (snd r) = false.
   Proof using Type.
-    intros Γ t π h r hb e.
-    destruct (abstract_env_ext_exists X) as [[Σ wfΣ]].
-    destruct (reduce_stack_Some Γ t π h r e Σ wfΣ) as [_ [_ [_ hLam]]].
-    exact (hLam hb).
+    intros Γ. exact (reduce_stack_with_noLamApp Γ default_fuel).
   Qed.
+
+  (** Read back a supplied-fuel answer on the empty stack. *)
+  Definition reduce_term_with (Γ : context) (f : fuel) (t : term)
+    (h : forall Σ, abstract_env_ext_rel X Σ -> wt Σ Γ t) : option term :=
+    match reduce_stack_with Γ f t [] h with
+    | Some r => Some (zip r)
+    | None => None
+    end.
 
   (** The machine on an empty stack, read back as a term; [None] when the fuel ran out. *)
   Definition reduce_term Γ t
@@ -1715,12 +1805,34 @@ Section Reduce.
     | None => None
     end.
 
+  Lemma reduce_term_default_eq Γ t h :
+    reduce_term Γ t h = reduce_term_with Γ default_fuel t h.
+  Proof using Type. reflexivity. Qed.
+
+  Lemma reduce_term_with_Some Γ f t h t' :
+    reduce_term_with Γ f t h = Some t' ->
+    ∑ r, reduce_stack_with Γ f t [] h = Some r × t' = zip r.
+  Proof using Type.
+    unfold reduce_term_with. destruct (reduce_stack_with Γ f t [] h) as [r|]; [|discriminate].
+    intros e. injection e as <-. exists r. split; reflexivity.
+  Qed.
+
   Lemma reduce_term_Some Γ t h t' :
     reduce_term Γ t h = Some t' ->
     ∑ r, reduce_stack Γ t [] h = Some r × t' = zip r.
   Proof using Type.
-    unfold reduce_term. destruct (reduce_stack Γ t [] h) as [r|]; [|discriminate].
-    intros e. injection e as <-. exists r. split; reflexivity.
+    exact (reduce_term_with_Some Γ default_fuel t h t').
+  Qed.
+
+  Theorem reduce_term_with_sound :
+    forall Γ f t (h : forall Σ, abstract_env_ext_rel X Σ -> wt Σ Γ t)
+      Σ, abstract_env_ext_rel X Σ -> forall t',
+      reduce_term_with Γ f t h = Some t' ->
+      ∥ Σ ;;; Γ ⊢ t ⇝ t' ∥.
+  Proof using EF hX.
+    intros Γ f t h Σ wfΣ t' e.
+    destruct (reduce_term_with_Some Γ f t h t' e) as [r [er ->]].
+    exact (reduce_stack_with_sound _ wfΣ Γ f _ [] _ r er).
   Qed.
 
   Theorem reduce_term_sound :
@@ -1729,19 +1841,24 @@ Section Reduce.
       reduce_term Γ t h = Some t' ->
       ∥ Σ ;;; Γ ⊢ t ⇝ t' ∥.
   Proof using EF hX.
-    intros Γ t h Σ wfΣ t' e.
-    destruct (reduce_term_Some Γ t h t' e) as [r [er ->]].
-    exact (reduce_stack_sound _ wfΣ _ _ [] _ r er).
+    intros Γ. exact (reduce_term_with_sound Γ default_fuel).
+  Qed.
+
+  Lemma reduce_term_with_welltyped Γ f t h Σ (wfΣ : abstract_env_ext_rel X Σ) t' :
+    reduce_term_with Γ f t h = Some t' ->
+    wt Σ Γ t'.
+  Proof using EF TF hX.
+    intros e.
+    destruct (reduce_term_with_sound Γ f t h Σ wfΣ t' e) as [r].
+    destruct (hΣ Σ wfΣ) as [wΣ].
+    exact (red_wt Σ wΣ (h Σ wfΣ) r).
   Qed.
 
   Lemma reduce_term_welltyped Γ t h Σ (wfΣ : abstract_env_ext_rel X Σ) t' :
     reduce_term Γ t h = Some t' ->
     wt Σ Γ t'.
   Proof using EF TF hX.
-    intros e.
-    destruct (reduce_term_sound Γ t h Σ wfΣ t' e) as [r].
-    destruct (hΣ Σ wfΣ) as [wΣ].
-    exact (red_wt Σ wΣ (h Σ wfΣ) r).
+    exact (reduce_term_with_welltyped Γ default_fuel t h Σ wfΣ t').
   Qed.
 
   (** A property of every step answer is a property of every machine answer, by induction on
@@ -1759,6 +1876,21 @@ Section Reduce.
     - apply hP. intros t' π' hR. apply ih.
   Qed.
 
+  Lemma reduce_stack_with_prop :
+    forall Γ f t π h (P : term × stack -> term × stack -> Prop),
+      (forall t π h aux,
+          (forall t' π' hR, opt_spec (P (t', π')) (aux t' π' hR)) ->
+          opt_spec (P (t, π)) (_reduce_stack Γ t π h aux)) ->
+      forall r, reduce_stack_with Γ f t π h = Some r -> P (t, π) r.
+  Proof using Type.
+    intros Γ f t π h P hP r.
+    generalize (reduce_stack_fuel_prop Γ P hP f t π h).
+    unfold reduce_stack_with.
+    destruct (reduce_stack_fuel Γ f t π h) as [[r' hr']|].
+    - intros H e. injection e as <-. exact H.
+    - intros _ e. discriminate e.
+  Qed.
+
   Lemma reduce_stack_prop :
     forall Γ t π h (P : term × stack -> term × stack -> Prop),
       (forall t π h aux,
@@ -1766,31 +1898,34 @@ Section Reduce.
           opt_spec (P (t, π)) (_reduce_stack Γ t π h aux)) ->
       forall r, reduce_stack Γ t π h = Some r -> P (t, π) r.
   Proof using Type.
-    intros Γ t π h P hP r.
-    generalize (reduce_stack_fuel_prop Γ P hP default_fuel t π h).
-    unfold reduce_stack, reduce_stack_full.
-    destruct (reduce_stack_fuel Γ default_fuel t π h) as [[r' hr']|].
-    - intros H e. injection e as <-. exact H.
-    - intros _ e. discriminate e.
+    intros Γ. exact (reduce_stack_with_prop Γ default_fuel).
   Qed.
 
   (** A variable bound by an assumption is in normal form: the machine returns it with
       the empty stack (plan I7 rev 13 [reduce_stack_vass], for any [wt]). From
       [reduce_stack_Req]: a variable without a body has no [red1] step, and a zipped
       term equal to a variable has the empty stack. *)
-  Lemma reduce_stack_Rel_assum Γ n decl h r :
+  Lemma reduce_stack_with_Rel_assum Γ f n decl h r :
     nth_error Γ n = Some decl -> decl_body decl = None ->
-    reduce_stack Γ (tRel n) [] h = Some r ->
+    reduce_stack_with Γ f (tRel n) [] h = Some r ->
     r = (tRel n, []).
   Proof using Type.
     intros hn hb e.
     destruct (abstract_env_ext_exists X) as [[Σ wfΣ]].
-    pose proof (reduce_stack_Req Σ wfΣ Γ (tRel n) [] h r e) as hr. revert hr.
+    pose proof (reduce_stack_with_Req Σ wfΣ Γ f (tRel n) [] h r e) as hr. revert hr.
     destruct r as [u ρ]. intros hr.
     destruct hr as [heq | hR]; [exact heq|].
     exfalso. apply R_cases in hR as [hc | [hz hp]].
     - cbn in hc. exact (cored_Rel_assum Σ Γ n decl _ hn hb hc).
     - cbn in hz. destruct (zipc_tRel_inv u ρ n hz) as [-> ->]. cbn in hp. inversion hp.
+  Qed.
+
+  Lemma reduce_stack_Rel_assum Γ n decl h r :
+    nth_error Γ n = Some decl -> decl_body decl = None ->
+    reduce_stack Γ (tRel n) [] h = Some r ->
+    r = (tRel n, []).
+  Proof using Type.
+    exact (reduce_stack_with_Rel_assum Γ default_fuel n decl h r).
   Qed.
 
   Lemma decompose_stack_at_appstack_None l s n :
@@ -1840,14 +1975,14 @@ Section Reduce.
       destruct (f x y z) as [[[t' π'] H]|]; cbn; [intros hh; exact hh | intros _; exact I]
     end.
 
-  Lemma reduce_stack_whnf :
-    forall Γ t π h Σ (wfΣ : abstract_env_ext_rel X Σ) r,
-      reduce_stack Γ t π h = Some r ->
+  Lemma reduce_stack_with_whnf :
+    forall Γ f t π h Σ (wfΣ : abstract_env_ext_rel X Σ) r,
+      reduce_stack_with Γ f t π h = Some r ->
       let '(u, ρ) := r in
        ∥whnf flags Σ (Γ ,,, stack_context ρ) (zipp u ρ)∥.
   Proof using Type.
-    intros Γ t π h Σ wfΣ.
-    eapply reduce_stack_prop
+    intros Γ f t π h Σ wfΣ.
+    eapply reduce_stack_with_prop
       with (P := fun x y =>
         let '(u, ρ) := y in
         ∥whnf flags Σ (Γ ,,, stack_context ρ) (zipp u ρ)∥
@@ -2234,14 +2369,23 @@ Section Reduce.
     - rec_case reduce haux.
   Qed.
 
-  Theorem reduce_term_complete Σ (wfΣ : abstract_env_ext_rel X Σ) Γ t h t' :
-    reduce_term Γ t h = Some t' ->
+  Lemma reduce_stack_whnf :
+    forall Γ t π h Σ (wfΣ : abstract_env_ext_rel X Σ) r,
+      reduce_stack Γ t π h = Some r ->
+      let '(u, ρ) := r in
+       ∥whnf flags Σ (Γ ,,, stack_context ρ) (zipp u ρ)∥.
+  Proof using Type.
+    intros Γ. exact (reduce_stack_with_whnf Γ default_fuel).
+  Qed.
+
+  Theorem reduce_term_with_complete Σ (wfΣ : abstract_env_ext_rel X Σ) Γ f t h t' :
+    reduce_term_with Γ f t h = Some t' ->
     ∥whnf flags Σ Γ t'∥.
   Proof using Type.
     intros e.
-    destruct (reduce_term_Some Γ t h t' e) as [[u ρ] [er ->]].
-    pose proof (reduce_stack_whnf Γ t [] h _ wfΣ (u, ρ) er) as H.
-    destruct (reduce_stack_Some Γ t [] h (u, ρ) er Σ wfΣ) as (_&stack_eq&_).
+    destruct (reduce_term_with_Some Γ f t h t' e) as [[u ρ] [er ->]].
+    pose proof (reduce_stack_with_whnf Γ f t [] h _ wfΣ (u, ρ) er) as H.
+    destruct (reduce_stack_with_Some Γ f t [] h (u, ρ) er Σ wfΣ) as (_&stack_eq&_).
     unfold Pr in stack_eq.
     cbn in stack_eq.
     destruct (decompose_stack ρ) as [l s] eqn:decomp.
@@ -2255,6 +2399,13 @@ Section Reduce.
     rewrite stack_context_appstack, decompose_stack_appstack in H.
     cbn in *.
     now rewrite app_nil_r in H.
+  Qed.
+
+  Theorem reduce_term_complete Σ (wfΣ : abstract_env_ext_rel X Σ) Γ t h t' :
+    reduce_term Γ t h = Some t' ->
+    ∥whnf flags Σ Γ t'∥.
+  Proof using Type.
+    exact (reduce_term_with_complete Σ wfΣ Γ default_fuel t h t').
   Qed.
 
   (** ** The machine computes [PCUICArityRed.whd_rel]
@@ -2369,17 +2520,17 @@ Section Reduce.
     exact (wt_context Σ wΣ Γ (fill_hole (mkApps t args) fr, π) wt').
   Qed.
 
-  Lemma reduce_stack_whd_rel
+  Lemma reduce_stack_with_whd_rel
     (hbeta : RedFlags.beta flags) (hiota : RedFlags.iota flags)
     (hdelta : RedFlags.delta flags) (hfix : RedFlags.fix_ flags) :
-    forall Γ t π h Σ (wfΣ : abstract_env_ext_rel X Σ) r,
-      reduce_stack Γ t π h = Some r ->
+    forall Γ f t π h Σ (wfΣ : abstract_env_ext_rel X Σ) r,
+      reduce_stack_with Γ f t π h = Some r ->
       ∥ whd_rel (RedFlags.zeta flags) Σ.1 (Γ ,,, stack_context π) t
           (decompose_stack π).1 (fst r)
           (decompose_stack (snd r)).1 ∥.
   Proof using Type.
-    intros Γ t π h Σ wfΣ.
-    apply (reduce_stack_prop Γ t π h (fun x y =>
+    intros Γ f t π h Σ wfΣ.
+    apply (reduce_stack_with_prop Γ f t π h (fun x y =>
       ∥ whd_rel (RedFlags.zeta flags) Σ.1 (Γ ,,, stack_context (snd x)) (fst x)
           (decompose_stack (snd x)).1 (fst y) (decompose_stack (snd y)).1 ∥)).
     clear -wfΣ hbeta hiota hdelta hfix hX EF TF.
@@ -2649,7 +2800,41 @@ Section Reduce.
       | constructor; apply whd_stop; apply red_discr_whd_stop_head; assumption ].
   Qed.
 
-  (** [reduce_term] is the [whd_rel] normal form, in applicative form. *)
+  Lemma reduce_stack_whd_rel
+    (hbeta : RedFlags.beta flags) (hiota : RedFlags.iota flags)
+    (hdelta : RedFlags.delta flags) (hfix : RedFlags.fix_ flags) :
+    forall Γ t π h Σ (wfΣ : abstract_env_ext_rel X Σ) r,
+      reduce_stack Γ t π h = Some r ->
+      ∥ whd_rel (RedFlags.zeta flags) Σ.1 (Γ ,,, stack_context π) t
+          (decompose_stack π).1 (fst r)
+          (decompose_stack (snd r)).1 ∥.
+  Proof using Type.
+    intros Γ. exact (reduce_stack_with_whd_rel hbeta hiota hdelta hfix Γ default_fuel).
+  Qed.
+
+  (** [reduce_term_with] is the [whd_rel] normal form, in applicative form. *)
+  Theorem reduce_term_with_whd_rel
+    (hbeta : RedFlags.beta flags) (hiota : RedFlags.iota flags)
+    (hdelta : RedFlags.delta flags) (hfix : RedFlags.fix_ flags)
+    Γ f t h Σ (wfΣ : abstract_env_ext_rel X Σ) t' :
+    reduce_term_with Γ f t h = Some t' ->
+    exists hd l, t' = mkApps hd l /\
+      ∥ whd_rel (RedFlags.zeta flags) Σ.1 Γ t [] hd l ∥.
+  Proof using Type.
+    intros et.
+    destruct (reduce_term_with_Some Γ f t h t' et) as [[u ρ] [er ->]].
+    generalize (reduce_stack_with_whd_rel hbeta hiota hdelta hfix Γ f t [] h Σ wfΣ (u, ρ) er)
+      (reduce_stack_with_decompose Γ f t [] h (u, ρ) er).
+    cbn. intros w e.
+    assert (eρ : ρ = appstack (decompose_stack ρ).1 []).
+    { apply decompose_stack_eq. rewrite <- e. now destruct (decompose_stack ρ). }
+    exists u, (decompose_stack ρ).1. split; [|exact w].
+    transitivity (zipc u (appstack (decompose_stack ρ).1 [])).
+    - f_equal. exact eρ.
+    - exact (@zipc_appstack u (decompose_stack ρ).1 []).
+  Qed.
+
+  (** [reduce_term] is the full-default specialization. *)
   Theorem reduce_term_whd_rel
     (hbeta : RedFlags.beta flags) (hiota : RedFlags.iota flags)
     (hdelta : RedFlags.delta flags) (hfix : RedFlags.fix_ flags)
@@ -2658,17 +2843,7 @@ Section Reduce.
     exists hd l, t' = mkApps hd l /\
       ∥ whd_rel (RedFlags.zeta flags) Σ.1 Γ t [] hd l ∥.
   Proof using Type.
-    intros et.
-    destruct (reduce_term_Some Γ t h t' et) as [[u ρ] [er ->]].
-    generalize (reduce_stack_whd_rel hbeta hiota hdelta hfix Γ t [] h Σ wfΣ (u, ρ) er)
-      (reduce_stack_decompose Γ t [] h (u, ρ) er).
-    cbn. intros w e.
-    assert (eρ : ρ = appstack (decompose_stack ρ).1 []).
-    { apply decompose_stack_eq. rewrite <- e. now destruct (decompose_stack ρ). }
-    exists u, (decompose_stack ρ).1. split; [|exact w].
-    transitivity (zipc u (appstack (decompose_stack ρ).1 [])).
-    - f_equal. exact eρ.
-    - exact (@zipc_appstack u (decompose_stack ρ).1 []).
+    exact (reduce_term_with_whd_rel hbeta hiota hdelta hfix Γ default_fuel t h Σ wfΣ t').
   Qed.
 
 End Reduce.
@@ -2686,6 +2861,8 @@ Section ReduceFns.
 
   (* We get stack overflow on Qed after Equations definitions when this is transparent *)
   Opaque reduce_stack_full.
+  (* Supplied-fuel wrappers reach the same machine without [reduce_stack_full]. *)
+  Opaque reduce_stack_fuel.
 
   (** The weak-head normal form; [None] when the fuel of the machine ran out. *)
   Definition hnf := reduce_term (cf := cf) (wt := wt) (wfP := wfP) RedFlags.default X_type X.

@@ -3,12 +3,14 @@
 
   The E conversion ([PCUICSafeConversionEta]) works on the η stack of
   [PCUICPositionEta]; the reduction machine ([PCUICSafeReduceEta]) keeps base
-  [PCUICPosition]'s stack (rev 14: the stack type is pinned there). Every one of the
-  11 [reduce_stack] call sites of the conversion passes an [App_l]-only stack
-  ([appstack (decompose_stack _).1 []] or [[]], [lanes/eta/k3-guard-probe.md]), so the
-  conversion calls the machine through [reduce_args_E], whose input is a list of
-  arguments: the boundary invariant [app_only] holds by construction
-  ([app_only_appstack]) and is kept ([reduce_stack_app_only]).
+  [PCUICPosition]'s stack (rev 14: the stack type is pinned there). The
+  conversion's [reduce_args_E] calls pass an [App_l]-only stack
+  ([appstack (decompose_stack _).1 []] or [[]], [lanes/eta/k3-guard-probe.md]).
+  Their input is a list of arguments, so the boundary invariant [app_only] holds
+  by construction
+  ([app_only_appstack]) and is kept ([reduce_stack_app_only]). The [_with] entries
+  accept supplied reduction fuel; the original entries specialize them at
+  [default_fuel].
 
   This file instantiates the machine at [wt := welltypedE] and [wfP := wf_extE].
   - [reduce_env_facts_E : ReduceEnvFacts welltypedE wf_extE] is PROVED here, from the
@@ -28,7 +30,7 @@ From MetaRocq.PCUIC Require Import PCUICAst PCUICAstUtils PCUICTyping PCUICPosit
      PCUICEquality PCUICCumulativitySpec PCUICArityRed.
 From MetaRocq.PCUIC Require PCUICPositionEta.
 From MetaRocq.PCUIC Require PCUICCumulativitySpecEtaClosureInstances PCUICEtaA6Instances.
-From MetaRocq.SafeChecker Require Import PCUICWfReductionEta PCUICSafeReduceEta PCUICWfEnvEta.
+From MetaRocq.SafeChecker Require Import PCUICWfReductionEta PCUICSafeReduceEta PCUICWfEnvEta PCUICFuelEta.
 (* The six proved fields of [ReduceTypedFacts] at [welltypedE] (qualified names; nothing imported). *)
 From MetaRocq.SafeChecker Require PCUICEtaTypedFactsProved.
 
@@ -212,34 +214,69 @@ Section BridgeE.
 
   Context (flags : RedFlags.t) (X_type : abstract_env_impl) (X : X_type.π2.π1).
 
-  (** [PCUICSafeReduceEta.reduce_stack] at [welltypedE]; [None] when the fuel of the machine
-      ran out ([PCUICFuelEta]). *)
+  (** [PCUICSafeReduceEta.reduce_stack_with] at [welltypedE]; [None] when the supplied
+      fuel of the machine ran out ([PCUICFuelEta]). *)
+  Definition reduce_stack_E_with (f : fuel) (Γ : context) (t : term) (π : PCUICPosition.stack)
+    (h : forall Σ, abstract_env_ext_rel X Σ -> welltypedE Σ Γ (PCUICPosition.zip (t, π)))
+    : option (term × PCUICPosition.stack) :=
+    reduce_stack_with (wt := welltypedE) (wfP := wf_extE) (EF := reduce_env_facts_E)
+      (TF := @reduce_typed_facts_E cf reduce_factsE) (hX := abstract_env_wfP_E X_type X)
+      flags X_type X Γ f t π h.
+
+  (** The full-default entry. *)
   Definition reduce_stack_E (Γ : context) (t : term) (π : PCUICPosition.stack)
     (h : forall Σ, abstract_env_ext_rel X Σ -> welltypedE Σ Γ (PCUICPosition.zip (t, π)))
     : option (term × PCUICPosition.stack) :=
-    reduce_stack (wt := welltypedE) (wfP := wf_extE) (EF := reduce_env_facts_E)
-      (TF := @reduce_typed_facts_E cf reduce_factsE) (hX := abstract_env_wfP_E X_type X)
-      flags X_type X Γ t π h.
+    reduce_stack_E_with default_fuel Γ t π h.
+
+  Lemma reduce_stack_E_default_eq Γ t π h :
+    reduce_stack_E Γ t π h = reduce_stack_E_with default_fuel Γ t π h.
+  Proof using Type. reflexivity. Qed.
 
   (** The facts of [PCUICSafeReduceEta] at [welltypedE], stated over the answers of
-      [reduce_stack_E]. *)
+      [reduce_stack_E_with]. *)
+  Lemma reduce_stack_E_with_decompose f Γ t π h r :
+    reduce_stack_E_with f Γ t π h = Some r ->
+    snd (PCUICPosition.decompose_stack (snd r)) =
+    snd (PCUICPosition.decompose_stack π).
+  Proof using Type.
+    exact (reduce_stack_with_decompose (wt := welltypedE) (wfP := wf_extE)
+      (EF := reduce_env_facts_E) (TF := @reduce_typed_facts_E cf reduce_factsE) (hX := abstract_env_wfP_E X_type X)
+      flags X_type X Γ f t π h r).
+  Qed.
+
   Lemma reduce_stack_E_decompose Γ t π h r :
     reduce_stack_E Γ t π h = Some r ->
     snd (PCUICPosition.decompose_stack (snd r)) =
     snd (PCUICPosition.decompose_stack π).
   Proof using Type.
-    exact (reduce_stack_decompose (wt := welltypedE) (wfP := wf_extE)
+    exact (reduce_stack_E_with_decompose default_fuel Γ t π h r).
+  Qed.
+
+  Lemma reduce_stack_E_with_sound f Σ (wfΣ : abstract_env_ext_rel X Σ) Γ t π h r :
+    reduce_stack_E_with f Γ t π h = Some r ->
+    ∥ Σ ;;; Γ ⊢ PCUICPosition.zip (t, π) ⇝ PCUICPosition.zip r ∥.
+  Proof using Type.
+    exact (reduce_stack_with_sound (wt := welltypedE) (wfP := wf_extE)
       (EF := reduce_env_facts_E) (TF := @reduce_typed_facts_E cf reduce_factsE) (hX := abstract_env_wfP_E X_type X)
-      flags X_type X Γ t π h r).
+      flags X_type X Σ wfΣ Γ f t π h r).
   Qed.
 
   Lemma reduce_stack_E_sound Σ (wfΣ : abstract_env_ext_rel X Σ) Γ t π h r :
     reduce_stack_E Γ t π h = Some r ->
     ∥ Σ ;;; Γ ⊢ PCUICPosition.zip (t, π) ⇝ PCUICPosition.zip r ∥.
   Proof using Type.
-    exact (reduce_stack_sound (wt := welltypedE) (wfP := wf_extE)
+    exact (reduce_stack_E_with_sound default_fuel Σ wfΣ Γ t π h r).
+  Qed.
+
+  Lemma reduce_stack_E_with_whnf f Γ t π h Σ (wfΣ : abstract_env_ext_rel X Σ) r :
+    reduce_stack_E_with f Γ t π h = Some r ->
+    let '(u, ρ) := r in
+    ∥ whnf flags Σ (Γ ,,, PCUICPosition.stack_context ρ) (PCUICPosition.zipp u ρ) ∥.
+  Proof using Type.
+    exact (reduce_stack_with_whnf (wt := welltypedE) (wfP := wf_extE)
       (EF := reduce_env_facts_E) (TF := @reduce_typed_facts_E cf reduce_factsE) (hX := abstract_env_wfP_E X_type X)
-      flags X_type X Σ wfΣ Γ t π h r).
+      flags X_type X Γ f t π h Σ wfΣ r).
   Qed.
 
   Lemma reduce_stack_E_whnf Γ t π h Σ (wfΣ : abstract_env_ext_rel X Σ) r :
@@ -247,78 +284,120 @@ Section BridgeE.
     let '(u, ρ) := r in
     ∥ whnf flags Σ (Γ ,,, PCUICPosition.stack_context ρ) (PCUICPosition.zipp u ρ) ∥.
   Proof using Type.
-    exact (reduce_stack_whnf (wt := welltypedE) (wfP := wf_extE)
+    exact (reduce_stack_E_with_whnf default_fuel Γ t π h Σ wfΣ r).
+  Qed.
+
+  Lemma reduce_stack_E_with_isred f Γ t π h r :
+    RedFlags.beta flags -> reduce_stack_E_with f Γ t π h = Some r -> isred r.
+  Proof using Type.
+    exact (reduce_stack_with_isred (wt := welltypedE) (wfP := wf_extE)
       (EF := reduce_env_facts_E) (TF := @reduce_typed_facts_E cf reduce_factsE) (hX := abstract_env_wfP_E X_type X)
-      flags X_type X Γ t π h Σ wfΣ r).
+      flags X_type X Γ f t π h r).
   Qed.
 
   Lemma reduce_stack_E_isred Γ t π h r :
     RedFlags.beta flags -> reduce_stack_E Γ t π h = Some r -> isred r.
   Proof using Type.
-    exact (reduce_stack_isred (wt := welltypedE) (wfP := wf_extE)
+    exact (reduce_stack_E_with_isred default_fuel Γ t π h r).
+  Qed.
+
+  Lemma reduce_stack_E_with_Req f Σ (wfΣ : abstract_env_ext_rel X Σ) Γ t π h r :
+    reduce_stack_E_with f Γ t π h = Some r ->
+    Req Σ Γ r (t, π).
+  Proof using Type.
+    exact (reduce_stack_with_Req (wt := welltypedE) (wfP := wf_extE)
       (EF := reduce_env_facts_E) (TF := @reduce_typed_facts_E cf reduce_factsE) (hX := abstract_env_wfP_E X_type X)
-      flags X_type X Γ t π h r).
+      flags X_type X Σ wfΣ Γ f t π h r).
   Qed.
 
   Lemma reduce_stack_E_Req Σ (wfΣ : abstract_env_ext_rel X Σ) Γ t π h r :
     reduce_stack_E Γ t π h = Some r ->
     Req Σ Γ r (t, π).
   Proof using Type.
-    exact (reduce_stack_Req (wt := welltypedE) (wfP := wf_extE)
-      (EF := reduce_env_facts_E) (TF := @reduce_typed_facts_E cf reduce_factsE) (hX := abstract_env_wfP_E X_type X)
-      flags X_type X Σ wfΣ Γ t π h r).
+    exact (reduce_stack_E_with_Req default_fuel Σ wfΣ Γ t π h r).
+  Qed.
+
+  Lemma reduce_stack_with_app_only f Γ t args h r :
+    reduce_stack_E_with f Γ t (PCUICPosition.appstack args []) h = Some r ->
+    app_only (snd r).
+  Proof using Type.
+    intros e. unfold app_only. rewrite (reduce_stack_E_with_decompose f _ _ _ _ _ e).
+    rewrite PCUICPosition.decompose_stack_appstack. reflexivity.
   Qed.
 
   Lemma reduce_stack_app_only Γ t args h r :
     reduce_stack_E Γ t (PCUICPosition.appstack args []) h = Some r ->
     app_only (snd r).
   Proof using Type.
-    intros e. unfold app_only. rewrite (reduce_stack_E_decompose _ _ _ _ _ e).
-    rewrite PCUICPosition.decompose_stack_appstack. reflexivity.
+    exact (reduce_stack_with_app_only default_fuel Γ t args h r).
   Qed.
 
   (** The machine on an [App_l]-only stack, read as a head and its arguments; [None] when the
-      fuel of the machine ran out. *)
-  Definition reduce_args_E (Γ : context) (t : term) (args : list term)
+      supplied fuel of the machine ran out. *)
+  Definition reduce_args_E_with (f : fuel) (Γ : context) (t : term) (args : list term)
     (h : forall Σ, abstract_env_ext_rel X Σ ->
            welltypedE Σ Γ (PCUICPosition.zip (t, PCUICPosition.appstack args [])))
     : option (term × list term) :=
-    match reduce_stack_E Γ t (PCUICPosition.appstack args []) h with
+    match reduce_stack_E_with f Γ t (PCUICPosition.appstack args []) h with
     | Some (t', π') => Some (t', fst (PCUICPosition.decompose_stack π'))
     | None => None
     end.
 
-  (** The machine's output on an [App_l]-only input, through [reduce_args_E]. *)
+  Definition reduce_args_E (Γ : context) (t : term) (args : list term)
+    (h : forall Σ, abstract_env_ext_rel X Σ ->
+           welltypedE Σ Γ (PCUICPosition.zip (t, PCUICPosition.appstack args [])))
+    : option (term × list term) :=
+    reduce_args_E_with default_fuel Γ t args h.
+
+  Lemma reduce_args_E_default_eq Γ t args h :
+    reduce_args_E Γ t args h = reduce_args_E_with default_fuel Γ t args h.
+  Proof using Type. reflexivity. Qed.
+
+  (** The machine's output on an [App_l]-only input, through [reduce_args_E_with]. *)
+  Lemma reduce_args_E_with_spec f Γ t args h t' args' :
+    Some (t', args') = reduce_args_E_with f Γ t args h ->
+    reduce_stack_E_with f Γ t (PCUICPosition.appstack args []) h = Some (t', PCUICPosition.appstack args' []).
+  Proof using Type.
+    unfold reduce_args_E_with.
+    destruct (reduce_stack_E_with f Γ t (PCUICPosition.appstack args []) h) as [[t0 π']|] eqn:er;
+      [|discriminate].
+    intros e. injection e as -> ->.
+    pose proof (reduce_stack_with_app_only f Γ t args h _ er) as ho. revert ho.
+    unfold app_only. cbn [fst snd]. intros ho.
+    destruct (PCUICPosition.decompose_stack π') as [l ρ] eqn:ed. cbn [fst snd] in ho |- *.
+    subst ρ. apply PCUICPosition.decompose_stack_eq in ed. now subst π'.
+  Qed.
+
   Lemma reduce_args_E_spec Γ t args h t' args' :
     Some (t', args') = reduce_args_E Γ t args h ->
     reduce_stack_E Γ t (PCUICPosition.appstack args []) h = Some (t', PCUICPosition.appstack args' []).
   Proof using Type.
-    unfold reduce_args_E.
-    destruct (reduce_stack_E Γ t (PCUICPosition.appstack args []) h) as [[t0 π']|] eqn:er;
-      [|discriminate].
-    intros e. injection e as -> ->.
-    pose proof (reduce_stack_app_only Γ t args h _ er) as ho. revert ho.
-    unfold app_only. cbn [fst snd]. intros ho.
-    destruct (PCUICPosition.decompose_stack π') as [l ρ] eqn:ed. cbn [fst snd] in ho |- *.
-    subst ρ. apply PCUICPosition.decompose_stack_eq in ed. now subst π'.
+    exact (reduce_args_E_with_spec default_fuel Γ t args h t' args').
+  Qed.
+
+  Lemma reduce_args_E_with_sound f Σ (wfΣ : abstract_env_ext_rel X Σ) Γ t args h t' args' :
+    Some (t', args') = reduce_args_E_with f Γ t args h ->
+    ∥ Σ ;;; Γ ⊢ mkApps t args ⇝ mkApps t' args' ∥.
+  Proof using Type.
+    intros e.
+    pose proof (reduce_stack_E_with_sound f Σ wfΣ Γ t _ h _ (reduce_args_E_with_spec f Γ t args h t' args' e)) as s.
+    unfold PCUICPosition.zip in s. cbn [fst snd] in s.
+    rewrite !PCUICPosition.zipc_appstack in s. exact s.
   Qed.
 
   Lemma reduce_args_E_sound Σ (wfΣ : abstract_env_ext_rel X Σ) Γ t args h t' args' :
     Some (t', args') = reduce_args_E Γ t args h ->
     ∥ Σ ;;; Γ ⊢ mkApps t args ⇝ mkApps t' args' ∥.
   Proof using Type.
-    intros e.
-    pose proof (reduce_stack_E_sound Σ wfΣ Γ t _ h _ (reduce_args_E_spec Γ t args h t' args' e)) as s.
-    unfold PCUICPosition.zip in s. cbn [fst snd] in s.
-    rewrite !PCUICPosition.zipc_appstack in s. exact s.
+    exact (reduce_args_E_with_sound default_fuel Σ wfΣ Γ t args h t' args').
   Qed.
 
-  Lemma reduce_args_E_whnf Σ (wfΣ : abstract_env_ext_rel X Σ) Γ t args h t' args' :
-    Some (t', args') = reduce_args_E Γ t args h ->
+  Lemma reduce_args_E_with_whnf f Σ (wfΣ : abstract_env_ext_rel X Σ) Γ t args h t' args' :
+    Some (t', args') = reduce_args_E_with f Γ t args h ->
     ∥ whnf flags Σ Γ (mkApps t' args') ∥.
   Proof using Type.
     intros e.
-    pose proof (reduce_stack_E_whnf Γ t _ h Σ wfΣ _ (reduce_args_E_spec Γ t args h t' args' e)) as w.
+    pose proof (reduce_stack_E_with_whnf f Γ t _ h Σ wfΣ _ (reduce_args_E_with_spec f Γ t args h t' args' e)) as w.
     cbn [fst snd] in w.
     rewrite PCUICPosition.stack_context_appstack in w.
     unfold PCUICPosition.zipp in w.
@@ -326,21 +405,36 @@ Section BridgeE.
     rewrite app_nil_r in w. exact w.
   Qed.
 
-  Lemma reduce_args_E_isred Γ t args h t' args' :
+  Lemma reduce_args_E_whnf Σ (wfΣ : abstract_env_ext_rel X Σ) Γ t args h t' args' :
     Some (t', args') = reduce_args_E Γ t args h ->
+    ∥ whnf flags Σ Γ (mkApps t' args') ∥.
+  Proof using Type.
+    exact (reduce_args_E_with_whnf default_fuel Σ wfΣ Γ t args h t' args').
+  Qed.
+
+  Lemma reduce_args_E_with_isred f Γ t args h t' args' :
+    Some (t', args') = reduce_args_E_with f Γ t args h ->
     RedFlags.beta flags ->
     isApp t' = false /\ (isLambda t' -> args' = []).
   Proof using Type.
     intros e hb.
-    pose proof (reduce_stack_E_isred Γ t _ h _ hb (reduce_args_E_spec Γ t args h t' args' e)) as hi.
+    pose proof (reduce_stack_E_with_isred f Γ t _ h _ hb (reduce_args_E_with_spec f Γ t args h t' args' e)) as hi.
     destruct hi as [hna hl]. cbn [fst snd] in hna, hl |- *.
     split; [exact hna|].
     intros hlam. specialize (hl hlam).
     destruct args'; [reflexivity|discriminate hl].
   Qed.
 
-  Lemma reduce_args_E_Req Σ (wfΣ : abstract_env_ext_rel X Σ) Γ t args h t' args' :
+  Lemma reduce_args_E_isred Γ t args h t' args' :
     Some (t', args') = reduce_args_E Γ t args h ->
+    RedFlags.beta flags ->
+    isApp t' = false /\ (isLambda t' -> args' = []).
+  Proof using Type.
+    exact (reduce_args_E_with_isred default_fuel Γ t args h t' args').
+  Qed.
+
+  Lemma reduce_args_E_with_Req f Σ (wfΣ : abstract_env_ext_rel X Σ) Γ t args h t' args' :
+    Some (t', args') = reduce_args_E_with f Γ t args h ->
     (t', args') = (t, args) \/
     cored Σ Γ (mkApps t' args') (mkApps t args) \/
     (mkApps t' args' = mkApps t args /\
@@ -349,7 +443,7 @@ Section BridgeE.
        (PCUICPositionEta.stack_position (PCUICPositionEta.appstack args []))).
   Proof using Type.
     intros e.
-    pose proof (reduce_stack_E_Req Σ wfΣ Γ t _ h _ (reduce_args_E_spec Γ t args h t' args' e)) as hr.
+    pose proof (reduce_stack_E_with_Req f Σ wfΣ Γ t _ h _ (reduce_args_E_with_spec f Γ t args h t' args' e)) as hr.
     destruct hr as [heq | hR].
     - left. injection heq as -> heq.
       apply (f_equal (fun π => fst (PCUICPosition.decompose_stack π))) in heq.
@@ -364,26 +458,52 @@ Section BridgeE.
         * cbn [snd] in hp. apply stack_position_appstack_bridge. exact hp.
   Qed.
 
+  Lemma reduce_args_E_Req Σ (wfΣ : abstract_env_ext_rel X Σ) Γ t args h t' args' :
+    Some (t', args') = reduce_args_E Γ t args h ->
+    (t', args') = (t, args) \/
+    cored Σ Γ (mkApps t' args') (mkApps t args) \/
+    (mkApps t' args' = mkApps t args /\
+     PCUICPositionEta.positionR
+       (PCUICPositionEta.stack_position (PCUICPositionEta.appstack args' []))
+       (PCUICPositionEta.stack_position (PCUICPositionEta.appstack args []))).
+  Proof using Type.
+    exact (reduce_args_E_with_Req default_fuel Σ wfΣ Γ t args h t' args').
+  Qed.
+
+  Lemma reduce_stack_with_vass f Γ n decl h r :
+    nth_error Γ n = Some decl -> decl_body decl = None ->
+    reduce_stack_E_with f Γ (tRel n) [] h = Some r -> r = (tRel n, []).
+  Proof using Type.
+    intros hn hb. unfold reduce_stack_E_with.
+    exact (reduce_stack_with_Rel_assum (wt := welltypedE) (wfP := wf_extE)
+      (EF := reduce_env_facts_E) (TF := @reduce_typed_facts_E cf reduce_factsE) (hX := abstract_env_wfP_E X_type X)
+      flags X_type X Γ f n decl h r hn hb).
+  Qed.
+
   Lemma reduce_stack_vass Γ n decl h r :
     nth_error Γ n = Some decl -> decl_body decl = None ->
     reduce_stack_E Γ (tRel n) [] h = Some r -> r = (tRel n, []).
   Proof using Type.
-    intros hn hb. unfold reduce_stack_E.
-    exact (reduce_stack_Rel_assum (wt := welltypedE) (wfP := wf_extE)
-      (EF := reduce_env_facts_E) (TF := @reduce_typed_facts_E cf reduce_factsE) (hX := abstract_env_wfP_E X_type X)
-      flags X_type X Γ n decl h r hn hb).
+    exact (reduce_stack_with_vass default_fuel Γ n decl h r).
+  Qed.
+
+  Lemma reduce_args_E_with_vass f Γ n decl h r :
+    nth_error Γ n = Some decl -> decl_body decl = None ->
+    Some r = reduce_args_E_with f Γ (tRel n) [] h -> r = (tRel n, []).
+  Proof using Type.
+    intros hn hb. destruct r as [t' args']. intros e.
+    pose proof (reduce_args_E_with_spec f Γ (tRel n) [] h t' args' e) as es.
+    change (PCUICPosition.appstack [] []) with (@nil PCUICPosition.stack_entry) in es.
+    pose proof (reduce_stack_with_vass f Γ n decl h _ hn hb es) as ev.
+    injection ev as -> ev.
+    destruct args'; [reflexivity|discriminate ev].
   Qed.
 
   Lemma reduce_args_E_vass Γ n decl h r :
     nth_error Γ n = Some decl -> decl_body decl = None ->
     Some r = reduce_args_E Γ (tRel n) [] h -> r = (tRel n, []).
   Proof using Type.
-    intros hn hb. destruct r as [t' args']. intros e.
-    pose proof (reduce_args_E_spec Γ (tRel n) [] h t' args' e) as es.
-    change (PCUICPosition.appstack [] []) with (@nil PCUICPosition.stack_entry) in es.
-    pose proof (reduce_stack_vass Γ n decl h _ hn hb es) as ev.
-    injection ev as -> ev.
-    destruct args'; [reflexivity|discriminate ev].
+    exact (reduce_args_E_with_vass default_fuel Γ n decl h r).
   Qed.
 
 End BridgeE.
