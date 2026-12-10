@@ -1760,10 +1760,37 @@ def test_p2_native_upload_failure_stops_next_command(tmp_path, monkeypatch):
     assert (capture / "P2-R5-Conv.record.json").exists()
 
 
-def _p2_work(tmp_path, main_body, *, publish_rc=0, native_rc=0):
-    """build.sh's actual p2_native_rows, optional_timeout_capture and work of a P2 build, with main's body given. The
-    bucket client, the publisher, make, uv, timeout and sha256sum are bash functions; each call is a line of events."""
-    functions = _block(script("build.sh"), "p2_native_rows() {\n", "\nreports_begin\n")
+#: The directory of the harness switch's executables, first on main's PATH.
+HARNESS_BIN = "/opt/opam-root/harness/bin"
+#: A bash command that writes the environment it runs in, one NAME=value line each: the stack limit, PATH, main's
+#: three exports and the marker that _opam's `opam env` exports.
+ENV_RECORD = ('printf "STACK=%s\\nPATH=%s\\nOPAMROOT=%s\\nCOQBIN=%s\\nCOQEXTRAFLAGS=%s\\nMARKER=%s\\n" "$(ulimit -s)" '
+              '"$PATH" "${OPAMROOT-}" "${COQBIN-}" "${COQEXTRAFLAGS-}" "${BET2428_OPAM_MARKER-}"')
+
+
+def _opam(rc: int) -> str:
+    """`opam` as a bash function: `opam env` for the harness switch prints an export of a marker variable, or, with a
+    nonzero ``rc``, prints why on stderr and fails with ``rc``; any other opam command fails."""
+    return ('opam() { [ "$*" = "env --root=/opt/opam-root --switch=harness --set-switch" ] || return 2; '
+            f'[ {rc} = 0 ] || {{ echo "opam: no switch harness" >&2; return {rc}; }}; '
+            "echo 'export BET2428_OPAM_MARKER=harness-switch'; }\n")
+
+
+def _env(path: Path) -> dict:
+    return dict(line.split("=", 1) for line in path.read_text().splitlines())
+
+
+def _functions() -> str:
+    """build.sh from its phase() to the end of work: every function of the build, main and phase included, with the
+    k3 settings between them, but none of the top-level steps that stage the helpers."""
+    return _block(script("build.sh"), "\nphase() {", "\nreports_begin\n")
+
+
+def _p2_work(tmp_path, main_body, *, publish_rc=0, native_rc=0, opam_rc=0):
+    """build.sh's actual functions (_functions: p2_native_rows, optional_timeout_capture, work and every helper they
+    call) and work of a P2 build, with phase and main's body replaced. The bucket client, the publisher, make, uv,
+    timeout and sha256sum are bash functions; each call is a line of events. opam is _opam(opam_rc), and each make
+    call writes the environment it runs in (ENV_RECORD) to env-TARGET."""
     out, src = tmp_path / "out", tmp_path / "src"
     (src / "metarocq/safechecker-plugin/src").mkdir(parents=True)
     (out / "extraction-clean").mkdir(parents=True)
@@ -1771,7 +1798,7 @@ def _p2_work(tmp_path, main_body, *, publish_rc=0, native_rc=0):
     (out / "schedule-probe").mkdir()
     (out / "schedule-probe/raw-sha256.txt").write_text("earlier capture hashes\n")
     program = (
-        "set -uo pipefail\n"
+        f"set -uo pipefail\n{_functions()}\n"
         'phase() { echo "phase $1" >> "$OUT/events"; }\n'
         'python3() { echo "python3 $*" >> "$OUT/events"; [ "$2" = resolve ] && return 1; '
         f'[ "$2" = publish ] && return {publish_rc}; [ "$2" = get ] && printf "{{}}\\n" > "$4"; return 0; }}\n'
@@ -1779,10 +1806,10 @@ def _p2_work(tmp_path, main_body, *, publish_rc=0, native_rc=0):
         'sha256sum() { printf "%064d  %s\\n" 0 "$1"; }\n'
         'make() { echo "make $* PROBE=${BET2428_PROBE-} ALL=${BET2428_PROBE_ALL-} '
         'PREFIX=${BET2428_NATIVE_UPLOAD_PREFIX-} CORE=${BET2428_NATIVE_CORE_REFERENCE-} '
-        'COMMIT=${BET2428_NATIVE_EXPECTED_COMMIT-} PWD=$PWD" >> "$OUT/events"; '
+        f'COMMIT=${{BET2428_NATIVE_EXPECTED_COMMIT-}} PWD=$PWD" >> "$OUT/events"; {ENV_RECORD} > "$OUT/env-$3"; '
         f'[ "$3" = capture-guarded ] && return {native_rc}; return 0; }}\n'
         'uv() { echo "uv $*" >> "$OUT/events"; }\n'
-        f"main() {{\n{main_body}\n}}\n{functions}\n"
+        f"{_opam(opam_rc)}main() {{\n{main_body}\n}}\n"
         f"OUT={shlex.quote(str(out))} SRC={shlex.quote(str(src))} DEST=gs://b/p2 PATCH=none HOSTNAME=pod "
         f"COMMIT={F} WITH_TEST_SUITE=0 P2_CAPTURE=1 BET2428_REPORTS=results/BET-2428/bench/pre-drivers/ "
         f"BET2428_INTENT={INTENT}\nwork\n"
@@ -1790,6 +1817,57 @@ def _p2_work(tmp_path, main_body, *, publish_rc=0, native_rc=0):
     done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30,
                           stdin=subprocess.DEVNULL, env={"PATH": os.environ["PATH"]})
     return done, out, src, (out / "events").read_text().splitlines()
+
+
+def _main_env_step(tmp_path, *, opam_rc=0):
+    """main's actual env step (from `phase env` to its host facts) after build.sh's functions, with opam as
+    _opam(opam_rc): its exit, and the environment it leaves (ENV_RECORD), None when it returns before its end."""
+    step = _block(script("build.sh"), "  phase env\n", '  {\n    echo "rocq --version:"')
+    tmp_path.mkdir()
+    program = (f"set -uo pipefail\n{_functions()}\nphase() {{ :; }}\n{_opam(opam_rc)}"
+               f"env_step() {{\n{step}  {ENV_RECORD} > \"$OUT/env\"\n}}\nOUT={shlex.quote(str(tmp_path))}\nenv_step\n")
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30,
+                          stdin=subprocess.DEVNULL, env={"PATH": os.environ["PATH"]})
+    record = tmp_path / "env"
+    return done.returncode, _env(record) if record.exists() else None
+
+
+def test_p2_post_publication_phases_run_in_mains_harness_environment(tmp_path):
+    """p2_native_rows and optional_timeout_capture run after main's subshell has ended, so main's environment is gone
+    there (D's build intent 7c800f5d244d: P2-R9 overflowed the default 8 MiB stack, and every Timeout row exited 127
+    with `exec: rocq: not found`). Each enters it again before its make: the capture-guarded and capture-timeout make
+    calls see the stack unlimited, the harness switch's opam env, its bin first on PATH and main's OPAMROOT, COQBIN
+    and COQEXTRAFLAGS, the very environment that main's own env step leaves."""
+    expected = {"STACK": "unlimited", "PATH": f"{HARNESS_BIN}:{os.environ['PATH']}", "OPAMROOT": "/opt/opam-root",
+                "COQBIN": f"{HARNESS_BIN}/", "COQEXTRAFLAGS": "-native-compiler no", "MARKER": "harness-switch"}
+    done, out, _, events = _p2_work(tmp_path / "work", 'touch "$OUT/ok"; return 0')
+    assert done.returncode == 0, done.stdout + done.stderr
+    targets = ("capture-guarded", "capture-timeout")
+    assert [e.split()[3] for e in events if e.startswith("make ")] == list(targets)
+    assert {target: _env(out / f"env-{target}") for target in targets} == {target: expected for target in targets}
+    assert _main_env_step(tmp_path / "main") == (0, expected)
+
+
+def test_p2_post_publication_phases_without_the_harness_environment_run_no_make(tmp_path):
+    """When `opam env` cannot enter the harness switch, each post-publication phase records exit 13 (main's code for
+    it) and why in its capture.log, runs no make, makes the same transfers, and the Job still exits 0; main's own env
+    step returns 13 at once."""
+    from schedule_probe import native_capture as nc
+
+    done, out, _, events = _p2_work(tmp_path / "work", 'touch "$OUT/ok"; return 0', opam_rc=5)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not any(e.startswith("make ") for e in events)
+    for folder in ("schedule-probe-native", "schedule-probe-timeout"):
+        assert (out / folder / "capture.exit").read_text() == "13\n"
+        log = (out / folder / "capture.log").read_text()
+        assert "opam: no switch harness\nno harness environment: opam env for switch harness exited 5\n" in log
+    start = events.index("phase native-rows")
+    transfers = [e for e in events[start:] if e.startswith(("python3 /scratch/gcs.py put ",
+                                                            "python3 /scratch/gcs.py get "))]
+    assert len(transfers) == 1 + nc.BUILD_UPLOADS + 1 + 6
+    assert [e for e in events if e.startswith("phase ")][-4:] == [
+        "phase upload", "phase native-rows", "phase optional-timeout-capture", "phase done"]
+    assert _main_env_step(tmp_path / "main", opam_rc=5) == (13, None)
 
 
 @pytest.mark.parametrize("native_rc", [0, 1, 124, 137])

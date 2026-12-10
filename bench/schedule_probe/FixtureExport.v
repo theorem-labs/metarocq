@@ -63,6 +63,13 @@ Extraction Inline
 
 (* ASCII API: native callers read the generated fixtureExport.mli for arities.
    normalizing_flags is Prop, so native_normal and all typing witnesses erase. *)
+(* Export only functions and data, so that loading this module runs no machine,
+   oracle or conversion. OCaml evaluates each closed value at load, outside every
+   conversion the harness prints, and under BET2428_PROBE_ALL the reader
+   (probe_read._aggregate5) refuses a run whose phase-end [outside] aggregate holds
+   work that no printed conversion did. Building the fixture environments' universe
+   graphs at load runs none of the three. Hence eta_cbn_portfolio's budget_K,
+   budget_shared_K, cfu_K and rfu_K, each a search over 64 runs, are not exported. *)
 Definition native_checker_flags := config.default_checker_flags.
 Definition native_normal := eta_cbn_portfolio.schedule_normal.
 Definition native_guard := PCUICWfEnvImplEta.real_guard_impl.
@@ -142,8 +149,6 @@ Definition native_cfu_t := eta_cbn_portfolio.cfu_t.
 Definition native_rfu_t := eta_cbn_portfolio.rfu_t.
 Definition native_cfu_result := eta_cbn_portfolio.cfu_result.
 Definition native_rfu_result := eta_cbn_portfolio.rfu_result.
-Definition native_cfu_K := eta_cbn_portfolio.cfu_K.
-Definition native_rfu_K := eta_cbn_portfolio.rfu_K.
 (* The full-reference expressions use the very same individual typing witnesses
    as cfu_full_default/rfu_full_default; they are not extracted proof statements. *)
 Definition native_cfu_full_result pb :=
@@ -178,12 +183,10 @@ Definition native_conversion_error_name := eta_cbn_portfolio.conversion_error_na
 Definition native_beta_iota := eta_cbn_portfolio.schedule_beta_iota.
 Definition native_O := eta_cbn_portfolio.schedule_O.
 Definition native_budget_answers := eta_cbn_portfolio.budget_answers.
-Definition native_budget_K := eta_cbn_portfolio.budget_K.
 Definition native_budget_shared_context := eta_cbn_portfolio.budget_shared_Γ.
 Definition native_budget_shared_t := eta_cbn_portfolio.budget_shared_t.
 Definition native_budget_shared_u := eta_cbn_portfolio.budget_shared_u.
 Definition native_budget_shared_answers := eta_cbn_portfolio.budget_shared_answers.
-Definition native_budget_shared_K := eta_cbn_portfolio.budget_shared_K.
 
 (* typed_fixture's [hw : wf_extE Σ] is used only under [sq] (erased). Extracting it as an informative argument
    fails in Rocq 9.2 ("The informative inductive type prod has a Prop instance"), for typed_fixture, every
@@ -206,12 +209,12 @@ Separate Extraction
   native_r8_cfu native_r8_rfu native_r8_cfu_N native_r8_rfu_N
   native_r8_arg_result native_r8_result
   native_eta_bounded_result native_r5_result native_r9_X native_r9_t native_r9_u native_r9_result
-  native_cfu_t native_rfu_t native_cfu_result native_rfu_result native_cfu_K native_rfu_K
+  native_cfu_t native_rfu_t native_cfu_result native_rfu_result
   native_cfu_full_result native_rfu_full_result
   native_all_reduction_sites native_reduction_fixture_at native_reduction_site_name
   native_entry_result native_entry_K native_entry_X native_entry_context native_entry_t native_entry_u
   native_entry_full_result native_entry_result_nat native_entry_default_result
   native_cbn_why_name native_conversion_error_name
-  native_beta_iota native_O native_budget_answers native_budget_K
+  native_beta_iota native_O native_budget_answers
   native_budget_shared_context native_budget_shared_t native_budget_shared_u
-  native_budget_shared_answers native_budget_shared_K.
+  native_budget_shared_answers.

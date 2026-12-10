@@ -10,8 +10,8 @@
 # P2_CAPTURE=1 uses all eight targets, C's digest-pinned clean extraction reference and the digest-staged
 # BASE..C changed-path list. It retains exact comparison evidence and format-6 portfolio/GC captures separately
 # from P1's historical recovery; pack, smoke, build records and immutable publication remain the ordinary build's.
-# After that publication its guarded native rows (p2_native_rows), then the optional Timeout rows, run; neither
-# changes the Job's exit.
+# After that publication its guarded native rows (p2_native_rows), then the optional Timeout rows, run, each in main's
+# harness environment (harness_env); neither changes the Job's exit.
 set -uo pipefail
 umask 022
 : "${HOST:?}" "${CHECKER:?}" "${COMMIT:?}" "${IMAGE_DIGEST:?}" "${PATCH:?}" "${INPUTS:?}" "${JOBS:?}" "${IN:?}" "${DEST:?}" "${WITH_TEST_SUITE:?}"
@@ -123,6 +123,22 @@ fi
 phase() { echo "phase $1 $(date -u +%FT%TZ)"; }
 
 cpu_usec() { awk '$1 == "usage_usec" {print $2}' /sys/fs/cgroup/cpu.stat 2>/dev/null; }
+
+# harness_env: the environment main's compile and capture steps run in, entered in the calling shell: no stack limit,
+# the harness switch's opam env, its bin first on PATH, COQBIN, and COQEXTRAFLAGS without the native compiler. main
+# enters it at its env phase; p2_native_rows and optional_timeout_capture run after main's subshell has ended, so each
+# enters it again in the subshell of its make. A refused stack limit is reported, as main always did, and is no
+# failure; when opam cannot give the switch's environment it says why and returns 1.
+harness_env() {
+  local opam_env
+  ulimit -s unlimited || echo "ulimit -s unlimited refused"
+  export OPAMROOT=/opt/opam-root
+  opam_env=$(opam env --root=/opt/opam-root --switch=harness --set-switch) || {
+    echo "no harness environment: opam env for switch harness exited $?"; return 1
+  }
+  eval "$opam_env" || { echo "no harness environment: the output of opam env failed"; return 1; }
+  export COQBIN=/opt/opam-root/harness/bin/ PATH=/opt/opam-root/harness/bin:$PATH COQEXTRAFLAGS='-native-compiler no'
+}
 
 # k3 (Verification document v4; plan.md v25, T6; the architect's target set,
 # dispatch://BET-2428/comment/38c670de-5bfb-492d-ac43-d1fc05db8500): these eight targets must build; erasure,
@@ -339,9 +355,7 @@ main() {
   fi
 
   phase env
-  export OPAMROOT=/opt/opam-root
-  eval "$(opam env --root=/opt/opam-root --switch=harness --set-switch)" || return 13
-  export COQBIN=/opt/opam-root/harness/bin/ PATH=/opt/opam-root/harness/bin:$PATH COQEXTRAFLAGS='-native-compiler no'
+  harness_env || return 13
   {
     echo "rocq --version:"; rocq --version
     echo "rocq c -where: $(rocq c -where)"
@@ -557,6 +571,7 @@ p2_native_rows() {
     > "$capture/readback.log" 2>&1 || : > "$capture/job-created.json"
   (
     cd "$SRC/metarocq" || exit 38
+    harness_env || exit 13
     BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-guarded CAPTURE_DIR=/scratch/out/schedule-probe-native
   ) > "$capture/capture.log" 2>&1
   capture_rc=$?
@@ -586,6 +601,7 @@ optional_timeout_capture() {
     > "$capture/readback.log" 2>&1 || : > "$capture/job-created.json"
   (
     cd "$SRC/metarocq" || exit 38
+    harness_env || exit 13
     BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C bench/schedule_probe capture-timeout TIMEOUT_CAPTURE_DIR=/scratch/out/schedule-probe-timeout
   ) > "$capture/capture.log" 2>&1
   capture_rc=$?

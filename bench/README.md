@@ -252,6 +252,11 @@ prevents subsequent starts. From the first command the time gate refuses on, no 
 uploads its own files: they go up once, in `native-unrun.tar`, which the reader accepts
 under the same raw hashes and inventory.
 The guarded target's exit is recorded and uploaded; it never changes the Job's exit.
+Both post-publication phases run after main's subshell has ended, so each enters main's
+harness environment again before its `make` (build.sh's `harness_env`: no stack limit,
+the opam `harness` switch, `COQBIN`, `PATH` and `COQEXTRAFLAGS`); when opam cannot give
+it, the phase records exit 13 and why in its `capture.exit` and `capture.log` and runs
+no `make`.
 `build.sh` supplies the immutable native prefix, the core reference, the build's commit and
 the manager create readback; bare harness commands bypass the guards and are not the
 capture procedure.

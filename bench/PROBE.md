@@ -318,7 +318,13 @@ unrun with that reason, as does a checkpoint upload failure. `p2_native_rows` se
 `BET2428_NATIVE_READBACK_URI`, downloads the manager create readback into
 `schedule-probe-native/job-created.json`, and records and uploads the target's
 `capture.exit` and `capture.log`; that exit never changes the Job's exit. No native
-command is allowed to use an unknown Job clock.
+command is allowed to use an unknown Job clock. `p2_native_rows` and
+`optional_timeout_capture` run after main's subshell has ended, so each enters main's
+harness environment again (`harness_env`: no stack limit, the opam `harness` switch,
+its `bin` first on `PATH`, `COQBIN` and `COQEXTRAFLAGS=-native-compiler no`) before
+its `make`; when opam cannot give that environment, the phase runs no `make`,
+records exit 13 and the reason in its `capture.exit` and `capture.log`, and uploads
+them as usual.
 
 Before **every** command the runner reads `/sys/fs/cgroup/memory.current`. A missing,
 empty, unreadable, malformed or greater-than-34359738368 value refuses the start;
