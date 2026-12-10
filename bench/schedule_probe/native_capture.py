@@ -55,8 +55,9 @@ FINAL_FILES = ("native-report.json", "native-raw-sha256.txt")
 # build.sh's p2_native_rows uploads capture.log, capture.exit, readback.log and post-sha256.txt once this runner ends.
 BUILD_UPLOADS = 4
 # Named fixed overheads (no transfer): this runner's local record writes, classification, hashing and bundle, and the
-# Python and make exits; and capture-timeout's make start, Python start, source copies and checks and its local row
-# writes before the last C row's start check.
+# Python and make exits; and optional_timeout_capture's `opam env` (build.sh's harness_env, before its make), then
+# capture-timeout's make start, Python start, source copies and checks and its local row writes before the last C
+# row's start check.
 NATIVE_LOCAL_SECONDS = 30
 TIMEOUT_START_SECONDS = 60
 # TIMEOUT_NEED: what optional_timeout_capture needs, from its start, so that timeout_path.capture_timeout's row_window

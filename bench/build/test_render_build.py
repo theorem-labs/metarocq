@@ -1762,10 +1762,25 @@ def test_p2_native_upload_failure_stops_next_command(tmp_path, monkeypatch):
 
 #: The directory of the harness switch's executables, first on main's PATH.
 HARNESS_BIN = "/opt/opam-root/harness/bin"
-#: A bash command that writes the environment it runs in, one NAME=value line each: the stack limit, PATH, main's
-#: three exports and the marker that _opam's `opam env` exports.
-ENV_RECORD = ('printf "STACK=%s\\nPATH=%s\\nOPAMROOT=%s\\nCOQBIN=%s\\nCOQEXTRAFLAGS=%s\\nMARKER=%s\\n" "$(ulimit -s)" '
-              '"$PATH" "${OPAMROOT-}" "${COQBIN-}" "${COQEXTRAFLAGS-}" "${BET2428_OPAM_MARKER-}"')
+#: A bash command that writes the environment a child process of its shell inherits, one NAME=value line each: the
+#: stack limit, PATH, main's three exports and the marker that _opam's `opam env` exports. A new bash prints it, so a
+#: variable the shell set but did not export reads empty.
+ENV_RECORD = "bash -c " + shlex.quote(
+    'printf "STACK=%s\\nPATH=%s\\nOPAMROOT=%s\\nCOQBIN=%s\\nCOQEXTRAFLAGS=%s\\nMARKER=%s\\n" "$(ulimit -s)" '
+    '"$PATH" "${OPAMROOT-}" "${COQBIN-}" "${COQEXTRAFLAGS-}" "${BET2428_OPAM_MARKER-}"')
+#: The first step of each program that runs harness_env: the soft stack at Linux's default 8 MiB, whatever the host's
+#: soft limit, so that a recorded unlimited stack is harness_env's own `ulimit -s unlimited`.
+STACK_START = "ulimit -S -s 8192\n"
+
+
+def _need_unlimited_hard_stack():
+    """Skip the calling test unless the host's hard stack limit (`ulimit -Hs`) is unlimited: only then can
+    harness_env lift STACK_START's soft stack to unlimited."""
+    import resource
+
+    if resource.getrlimit(resource.RLIMIT_STACK)[1] != resource.RLIM_INFINITY:
+        pytest.skip("the host's hard stack limit (ulimit -Hs) is not unlimited, so harness_env cannot reach an "
+                    "unlimited stack")
 
 
 def _opam(rc: int) -> str:
@@ -1790,7 +1805,7 @@ def _p2_work(tmp_path, main_body, *, publish_rc=0, native_rc=0, opam_rc=0):
     """build.sh's actual functions (_functions: p2_native_rows, optional_timeout_capture, work and every helper they
     call) and work of a P2 build, with phase and main's body replaced. The bucket client, the publisher, make, uv,
     timeout and sha256sum are bash functions; each call is a line of events. opam is _opam(opam_rc), and each make
-    call writes the environment it runs in (ENV_RECORD) to env-TARGET."""
+    call writes the environment it runs in (ENV_RECORD) to env-TARGET. The program starts at STACK_START."""
     out, src = tmp_path / "out", tmp_path / "src"
     (src / "metarocq/safechecker-plugin/src").mkdir(parents=True)
     (out / "extraction-clean").mkdir(parents=True)
@@ -1798,7 +1813,7 @@ def _p2_work(tmp_path, main_body, *, publish_rc=0, native_rc=0, opam_rc=0):
     (out / "schedule-probe").mkdir()
     (out / "schedule-probe/raw-sha256.txt").write_text("earlier capture hashes\n")
     program = (
-        f"set -uo pipefail\n{_functions()}\n"
+        f"set -uo pipefail\n{STACK_START}{_functions()}\n"
         'phase() { echo "phase $1" >> "$OUT/events"; }\n'
         'python3() { echo "python3 $*" >> "$OUT/events"; [ "$2" = resolve ] && return 1; '
         f'[ "$2" = publish ] && return {publish_rc}; [ "$2" = get ] && printf "{{}}\\n" > "$4"; return 0; }}\n'
@@ -1821,10 +1836,11 @@ def _p2_work(tmp_path, main_body, *, publish_rc=0, native_rc=0, opam_rc=0):
 
 def _main_env_step(tmp_path, *, opam_rc=0):
     """main's actual env step (from `phase env` to its host facts) after build.sh's functions, with opam as
-    _opam(opam_rc): its exit, and the environment it leaves (ENV_RECORD), None when it returns before its end."""
+    _opam(opam_rc): its exit, and the environment it leaves (ENV_RECORD), None when it returns before its end. The
+    program starts at STACK_START."""
     step = _block(script("build.sh"), "  phase env\n", '  {\n    echo "rocq --version:"')
     tmp_path.mkdir()
-    program = (f"set -uo pipefail\n{_functions()}\nphase() {{ :; }}\n{_opam(opam_rc)}"
+    program = (f"set -uo pipefail\n{STACK_START}{_functions()}\nphase() {{ :; }}\n{_opam(opam_rc)}"
                f"env_step() {{\n{step}  {ENV_RECORD} > \"$OUT/env\"\n}}\nOUT={shlex.quote(str(tmp_path))}\nenv_step\n")
     done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30,
                           stdin=subprocess.DEVNULL, env={"PATH": os.environ["PATH"]})
@@ -1836,8 +1852,9 @@ def test_p2_post_publication_phases_run_in_mains_harness_environment(tmp_path):
     """p2_native_rows and optional_timeout_capture run after main's subshell has ended, so main's environment is gone
     there (D's build intent 7c800f5d244d: P2-R9 overflowed the default 8 MiB stack, and every Timeout row exited 127
     with `exec: rocq: not found`). Each enters it again before its make: the capture-guarded and capture-timeout make
-    calls see the stack unlimited, the harness switch's opam env, its bin first on PATH and main's OPAMROOT, COQBIN
-    and COQEXTRAFLAGS, the very environment that main's own env step leaves."""
+    calls see the stack unlimited (from STACK_START's 8 MiB), the harness switch's opam env, its bin first on PATH and
+    main's exported OPAMROOT, COQBIN and COQEXTRAFLAGS, the very environment that main's own env step leaves."""
+    _need_unlimited_hard_stack()
     expected = {"STACK": "unlimited", "PATH": f"{HARNESS_BIN}:{os.environ['PATH']}", "OPAMROOT": "/opt/opam-root",
                 "COQBIN": f"{HARNESS_BIN}/", "COQEXTRAFLAGS": "-native-compiler no", "MARKER": "harness-switch"}
     done, out, _, events = _p2_work(tmp_path / "work", 'touch "$OUT/ok"; return 0')
@@ -1854,9 +1871,12 @@ def test_p2_guarded_native_command_runs_at_the_grade_stack_inside_the_harness_en
     the grade runner's 16 GiB soft and hard stack (native_capture.STACK_BYTES) and records it. This runs
     native_capture.row_command's prlimit, wrapper and arguments after build.sh's harness_env (opam as _opam(0)),
     without `timeout` and the `--as` cap: a test under the pod's 2 GiB address-space cap cannot raise it, so the
-    recorded as_bytes is the inherited cap. Its ./schedule_probe.exe prints the stack it runs at and its arguments."""
+    recorded as_bytes is the inherited cap. Its ./schedule_probe.exe prints the stack it runs at and its arguments.
+    The program starts at STACK_START."""
     import resource
     from schedule_probe import native_capture as nc
+
+    _need_unlimited_hard_stack()
 
     capture, probe = tmp_path / "capture", tmp_path / "schedule_probe"
     capture.mkdir()
@@ -1867,7 +1887,7 @@ def test_p2_guarded_native_command_runs_at_the_grade_stack_inside_the_harness_en
     command = nc.row_command(capture, {"row": "P2-R9", "pb": "Conv", "sample": "main", "k": None, "off": False})
     assert command[:4] == ["timeout", "--foreground", f"--kill-after={nc.KILL_AFTER}", str(nc.ROW_LIMIT)]
     guarded = [arg for arg in command[4:] if not arg.startswith("--as=")]
-    program = (f"set -uo pipefail\n{_functions()}\n{_opam(0)}OUT={shlex.quote(str(tmp_path))}\n"
+    program = (f"set -uo pipefail\n{STACK_START}{_functions()}\n{_opam(0)}OUT={shlex.quote(str(tmp_path))}\n"
                f'harness_env || exit 9\n{ENV_RECORD} > "$OUT/env-make"\n'
                f"cd {shlex.quote(str(probe))} && exec {shlex.join(guarded)}\n")
     done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, stdin=subprocess.DEVNULL,

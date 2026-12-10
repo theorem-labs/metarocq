@@ -340,9 +340,10 @@ of the last command that starts to the end of `p2_native_rows`: that command's 5
 grace, its six uploads, one bundle upload, the two final uploads and build.sh's four
 uploads, each 30 s, and 30 s of local work. `TIMEOUT_NEED` (1,471 s) is what
 `optional_timeout_capture` needs so that both C Timeout rows pass `row_window` and run:
-its readback download, 60 s for make start and source checks, the three uploads before
-the first row, `timeout_c_24`'s 90 s and its seven receipt uploads, `timeout_c_40`'s
-90 s, the 900 s upload margin and one rounding second. A missing bound or term, or a
+its readback download, 60 s for `harness_env`'s `opam env`, make start and source
+checks, the three uploads before the first row, `timeout_c_24`'s 90 s and its seven
+receipt uploads, `timeout_c_40`'s 90 s, the 900 s upload margin and one rounding
+second. A missing bound or term, or a
 start that does not fit, means unrun.
 The whole native phase must start by second **12,449** after the floored creation
 timestamp (`NATIVE_LATEST_START`, allowing 15 fixed transfers and 30 s local work),

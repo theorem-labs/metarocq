@@ -3114,10 +3114,14 @@ def test_native_guarded_capture_manifest_and_fixture_inputs():
     )
     for name in ("schedule_heta_l", "schedule_heta_r", "r8_ht", "r8_hu", "r9_ht", "r9_hu", "r9_X"):
         assert name in fixtures
+    # The last four are closed values that OCaml would evaluate when the extracted module loads, each a search over
+    # 64 machine runs (budget) or 64 bounded-oracle calls (cfu, rfu) outside every conversion the harness prints, so
+    # no printed conversion would show that work (FixtureExport.v's export comment).
     for removed in ("real_full_oracle_accepts_eta", "real_bounded_oracle_accepts_eta",
                     "R3_bounded_oracle_only", "R8_caught_exhaustion_succeeds",
                     "R9_bounded_ordinary_after_exhaustion", "R9_real_bounded_then_full_machine",
-                    "B09_boundary", "B10_boundary"):
+                    "B09_boundary", "B10_boundary",
+                    "native_budget_K", "native_budget_shared_K", "native_cfu_K", "native_rfu_K"):
         assert removed not in fixtures and removed not in harness
 
 
