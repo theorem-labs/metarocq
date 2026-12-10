@@ -190,6 +190,19 @@ P1's historical baseline or patch. `--p2-capture` cannot be combined with
 `--with-test-suite` remains the separate full k3 request, not a prerequisite for the
 eight targets.
 
+Every `./schedule_probe.exe` command of those portfolio/GC captures (`capture` and
+`capture-gc`: each row and `.off` twin, every startup control, refused ones included,
+identity, sampling and each GC end and cap run) runs at the 16 GiB soft and hard stack the
+grade's measurement runner gives the checker (BET-59's condition 2,
+`native_capture.STACK_BYTES`), and records the effective stack in its `<stem>.limits.txt`,
+which `raw-sha256.txt` hashes. Their Python checks include
+`test_format6_capture_limits`, which applies `probe_read.read_capture_limits` to both
+folders the build just wrote and refuses, by stem, a native command whose stack is not
+recorded so. The compile and link of `schedule_probe.exe`, tiny.v's `rocq compile` and the
+Timeout rows keep `harness_env`'s unlimited stack.
+[PROBE.md](PROBE.md#native-capture-inventory-and-exact-c-versus-d-extraction) gives the
+command and the rule.
+
 Rendering does not submit a Job. The parent uses only the renderer's printed
 `ledger.py create` command after the plan's authorization and budget gates.
 Native captures, compilers and process-control tests run only in H1 Jobs, never the

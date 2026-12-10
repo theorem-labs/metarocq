@@ -22,6 +22,7 @@ import json
 import math
 import re
 import os
+import shutil
 import subprocess
 from collections import Counter
 from pathlib import Path
@@ -3083,36 +3084,55 @@ UNGUARDED = {"P2-R1", "P2-R2", "P2-R3", "P2-R4a", "P2-R4b-direct", "P2-R4b-neste
              "P2-R7-nested", *(f"B{i:02}" for i in (*range(1, 9), *range(11, 15)))}
 
 
+#: A stand-in schedule_probe.exe for the Makefile's actual recipes, never the checker: it appends its row, its problem
+#: and the soft and hard stack it runs at (`ulimit -Ss`, `ulimit -Hs`, in KiB) to $CALLS; it exits 1 as $FAILING_ROW
+#: and 2 for a BET2428_CAPTURE_SHORT_STEPS that the real harness refuses at startup, and prints its answer otherwise.
+PROBE_STAND_IN = (
+    '#!/bin/bash\nprintf "%s %s %s %s\\n" "$1" "$2" "$(ulimit -Ss)" "$(ulimit -Hs)" >> "$CALLS"\n'
+    '[ "$1" = "$FAILING_ROW" ] && exit 1\n'
+    'if [ "${BET2428_CAPTURE_SHORT_STEPS+set}" = set ]; then\n'
+    '  case "${BET2428_CAPTURE-}/$BET2428_CAPTURE_SHORT_STEPS" in 1/0|1/1000000) ;; *) exit 2 ;; esac\n'
+    'fi\nprintf "%s %s answered\\n" "$1" "$2"\n')
+
+
+def _script(path, text):
+    path.write_text(text)
+    path.chmod(0o755)
+
+
+def _make_value(folder, variable):
+    """``variable`` of the Makefile in ``folder``, as make expands it."""
+    return subprocess.run(["make", "-s", "--no-print-directory", "-C", str(folder), "--eval",
+                           f'bet2428-value: ; @printf "%s\\n" $({variable})', "bet2428-value"],
+                          capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, check=True).stdout
+
+
+def _capture_tree(tmp_path):
+    """A copy of bench/schedule_probe/Makefile in a tree that holds a placeholder for each of its CAPTURE_SOURCES, with
+    PROBE_STAND_IN as its schedule_probe.exe, and an empty bin directory for the stand-ins of other commands. Returns
+    (the Makefile's folder, the bin directory)."""
+    folder = tmp_path / "tree/bench/schedule_probe"
+    folder.mkdir(parents=True)
+    (folder / "Makefile").write_bytes((Path(__file__).resolve().parent / "schedule_probe/Makefile").read_bytes())
+    for name in _make_value(folder, "CAPTURE_SOURCES").split():
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            path.write_text("capture source\n")
+    _script(folder / "schedule_probe.exe", PROBE_STAND_IN)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    return folder, bin_dir
+
+
 @pytest.mark.parametrize("failing_row,code", [(None, 0), ("P2-R5", 0), ("B09", 0), ("P2-R1", 2)])
 def test_native_rows_are_left_out_of_capture_and_of_its_exit(tmp_path, failing_row, code):
     """The Makefile's actual `capture` recipe, run by make in a copy of the tree that holds every capture source, with
     the checker, rocq and python3 replaced by scripts: no guarded row and no native runner runs, a guarded row's
     failure cannot reach the exit, and a failing unguarded row fails it."""
-    folder = tmp_path / "tree/bench/schedule_probe"
-    folder.mkdir(parents=True)
-    (folder / "Makefile").write_bytes((Path(__file__).resolve().parent / "schedule_probe/Makefile").read_bytes())
-    listed = subprocess.run(["make", "-s", "--no-print-directory", "-C", str(folder), "--eval",
-                             'bet2428-sources: ; @printf "%s\\n" $(CAPTURE_SOURCES)', "bet2428-sources"],
-                            capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, check=True)
-    for name in listed.stdout.split():
-        path = folder / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            path.write_text("capture source\n")
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    scripts = {
-        folder / "schedule_probe.exe": (
-            '#!/bin/bash\nprintf "%s %s\\n" "$1" "$2" >> "$CALLS"\n[ "$1" = "$FAILING_ROW" ] && exit 1\n'
-            'if [ "${BET2428_CAPTURE_SHORT_STEPS+set}" = set ]; then\n'
-            '  case "${BET2428_CAPTURE-}/$BET2428_CAPTURE_SHORT_STEPS" in 1/0|1/1000000) ;; *) exit 2 ;; esac\n'
-            'fi\nprintf "%s %s answered\\n" "$1" "$2"\n'),
-        bin_dir / "rocq": "#!/bin/bash\nexit 0\n",
-        bin_dir / "python3": '#!/bin/bash\necho "python3 $*" >> "$CALLS"\nexit 1\n',
-    }
-    for path, text in scripts.items():
-        path.write_text(text)
-        path.chmod(0o755)
+    folder, bin_dir = _capture_tree(tmp_path)
+    _script(bin_dir / "rocq", "#!/bin/bash\nexit 0\n")
+    _script(bin_dir / "python3", '#!/bin/bash\necho "python3 $*" >> "$CALLS"\nexit 1\n')
     out, calls = tmp_path / "out", tmp_path / "calls"
     done = subprocess.run(["make", "-C", str(folder), "-o", "schedule_probe.exe", "capture", f"CAPTURE_DIR={out}"],
                           capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
@@ -3124,6 +3144,225 @@ def test_native_rows_are_left_out_of_capture_and_of_its_exit(tmp_path, failing_r
     rows = {line.split()[0] for line in lines}
     assert rows == UNGUARDED | {"identity", "sampling-ok", "sampling-fail"} and not rows & GUARDED
     assert (out / "raw-sha256.txt").is_file()
+
+
+#: The two stack lines of NATIVE_LIMITS, without its core and address-space lines: the effective soft and hard stack
+#: that `capture` and `capture-gc` record for each native command.
+CAPTURE_LIMITS = "".join(NATIVE_LIMITS.splitlines(keepends=True)[2:])
+
+
+def _native_env(tmp_path, bin_dir, **names):
+    """The environment build.sh runs both capture targets in, with ``bin_dir`` first on PATH, $CALLS and $FAILING_ROW
+    for PROBE_STAND_IN, and each of ``names``."""
+    return {"PATH": f"{bin_dir}:{os.environ['PATH']}", "BET2428_PROBE": "1", "BET2428_PROBE_ALL": "1",
+            "CALLS": str(tmp_path / "calls"), "FAILING_ROW": "", **names}
+
+
+def _make_at_harness_stack(folder, env, *args):
+    """make ``args`` in ``folder``, schedule_probe.exe taken as made (-o: nothing compiles), from the stack that
+    build.sh starts both capture targets at: harness_env's `ulimit -s unlimited`."""
+    return subprocess.run(["bash", "-c", 'ulimit -s unlimited && exec make "$@"', "make", "-C", str(folder),
+                           "-o", "schedule_probe.exe", *args], capture_output=True, text=True, timeout=120,
+                          stdin=subprocess.DEVNULL, env=env)
+
+
+def _rerun(lines, folder, capture, env):
+    """Each of ``lines`` of a commands.txt run again by bash in the Makefile's folder, from this process's stack, once
+    every limits file of ``capture`` and every recorded call are removed: the calls they make."""
+    for path in capture.glob("*.limits.txt"):
+        path.unlink()
+    calls = Path(env["CALLS"])
+    calls.unlink()
+    for line in lines:
+        subprocess.run(["bash", "-c", line], cwd=folder, env=env, capture_output=True, timeout=30,
+                       stdin=subprocess.DEVNULL)
+    return calls.read_text().splitlines()
+
+
+def test_capture_runs_every_native_command_at_the_grade_stack(tmp_path):
+    """BET-59's condition 2 for `capture` (plan v70): the Makefile's actual recipe, with PROBE_STAND_IN and a rocq that
+    writes the stack it runs at, from harness_env's unlimited stack. Every native command (each row and its off twin,
+    each startup control, the refused ones included, identity and sampling) runs at native_capture.STACK_BYTES soft
+    and hard, and its effective stack is in its own hash-bound limits file, which read_capture_limits accepts; tiny.v's
+    rocq compile keeps the unlimited stack and has none. Each native line of commands.txt, run again, makes the same
+    call at the same stack and writes the same limits file."""
+    from schedule_probe import native_capture as nc
+    folder, bin_dir = _capture_tree(tmp_path)
+    _script(bin_dir / "rocq", '#!/bin/bash\nprintf "%s %s\\n" "$(ulimit -Ss)" "$(ulimit -Hs)" > "$ROCQ_STACK"\n')
+    out, env = tmp_path / "out", _native_env(tmp_path, bin_dir, ROCQ_STACK=str(tmp_path / "rocq-stack"))
+    done = _make_at_harness_stack(folder, env, "capture", f"CAPTURE_DIR={out}")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (tmp_path / "rocq-stack").read_text() == "unlimited unlimited\n"
+    assert not (out / "tiny.limits.txt").exists()
+    calls = (tmp_path / "calls").read_text().splitlines()
+    kib = str(nc.STACK_BYTES // 1024)
+    assert calls and {tuple(call.split()[2:]) for call in calls} == {(kib, kib)}
+    stems = pr.read_capture_limits(out)
+    assert stems == sorted({path.name.removesuffix(".exit") for path in out.glob("*.exit")} - {"tiny"})
+    assert len(stems) == len(calls)
+    assert {(out / f"{stem}.limits.txt").read_text() for stem in stems} == {CAPTURE_LIMITS}
+    refused = [stem for stem in stems if (out / f"{stem}.exit").read_text() != "0\n"]
+    assert refused and all(stem.startswith("short-steps-") and not (out / f"{stem}.stdout").read_bytes()
+                           for stem in refused)
+    lines = (out / "commands.txt").read_text().splitlines()
+    assert _rerun(lines[1:], folder, out, env) == calls
+    assert pr.read_capture_limits(out) == stems
+
+
+def test_capture_gc_runs_every_native_command_at_the_grade_stack(tmp_path):
+    """BET-59's condition 2 for `capture-gc`: the Makefile's actual recipe from harness_env's unlimited stack, with
+    PROBE_STAND_IN and a stand-in timeout that kills nothing: it requires --foreground, runs the command and gives 124
+    for any limit but GC_LIMIT, as a real cap run ends. Each mode's end and cap run at both problems runs inside its
+    timeout at native_capture.STACK_BYTES soft and hard, with its hash-bound limits file, and the recipe's exit policy
+    (end 0, cap 124) holds; each line of commands.txt, run again, makes the same call at the same stack and writes the
+    same limits file. A cap run's limits file at the unlimited stack is refused by name."""
+    from schedule_probe import native_capture as nc
+    folder, bin_dir = _capture_tree(tmp_path)
+    _script(bin_dir / "timeout", '#!/bin/bash\nprintf "%s\\n" "$1" >> "$TIMEOUTS"\n[ "$1" = --foreground ] || exit 99\n'
+                                 'limit=$3\nshift 3\n"$@"\nrc=$?\n[ "$limit" = "$GC_END" ] || rc=124\nexit $rc\n')
+    out, timeouts = tmp_path / "out", tmp_path / "timeouts"
+    env = _native_env(tmp_path, bin_dir, TIMEOUTS=str(timeouts), GC_END=_make_value(folder, "GC_LIMIT").strip())
+    done = _make_at_harness_stack(folder, env, "capture-gc", f"GC_CAPTURE_DIR={out}")
+    assert done.returncode == 0, done.stdout + done.stderr
+    calls = (tmp_path / "calls").read_text().splitlines()
+    kib = str(nc.STACK_BYTES // 1024)
+    assert calls and {tuple(call.split()[2:]) for call in calls} == {(kib, kib)}
+    assert timeouts.read_text().splitlines() == ["--foreground"] * len(calls)
+    stems = pr.read_capture_limits(out)
+    assert stems == sorted(path.name.removesuffix(".exit") for path in out.glob("*.exit"))
+    assert len(stems) == len(calls)
+    assert {(out / f"{stem}.limits.txt").read_text() for stem in stems} == {CAPTURE_LIMITS}
+    assert {(stem.rsplit(".", 1)[1], (out / f"{stem}.exit").read_text()) for stem in stems} == {
+        ("end", "0\n"), ("cap", "124\n")}
+    lines = (out / "commands.txt").read_text().splitlines()
+    assert _rerun(lines, folder, out, env) == calls
+    assert pr.read_capture_limits(out) == stems
+    cap = next(stem for stem in stems if stem.endswith(".cap"))
+    _listed(out, f"{cap}.limits.txt", b"stack_soft_bytes=unlimited\nstack_hard_bytes=unlimited\n")
+    with pytest.raises(pr.Refused, match=rf"^{re.escape(cap)}: "):
+        pr.read_capture_limits(out)
+
+
+@pytest.fixture(scope="module")
+def capture_folder(tmp_path_factory):
+    """One `capture` folder of the Makefile's actual recipe, made as in
+    test_capture_runs_every_native_command_at_the_grade_stack; each refusal case changes a copy."""
+    tmp_path = tmp_path_factory.mktemp("capture")
+    folder, bin_dir = _capture_tree(tmp_path)
+    _script(bin_dir / "rocq", "#!/bin/bash\nexit 0\n")
+    out = tmp_path / "out"
+    done = _make_at_harness_stack(folder, _native_env(tmp_path, bin_dir), "capture", f"CAPTURE_DIR={out}")
+    assert done.returncode == 0, done.stdout + done.stderr
+    return out
+
+
+def _unlisted(capture, name):
+    """raw-sha256.txt without its entry for ``name``."""
+    raw = capture / "raw-sha256.txt"
+    raw.write_text("".join(f"{line}\n" for line in raw.read_text().splitlines() if not line.endswith("/" + name)))
+
+
+def _listed(capture, name, data=None):
+    """``name``, its bytes made ``data`` when given, listed in raw-sha256.txt at their sha256 in place of any earlier
+    entry, in the folder that the other entries name: only the limits rule can refuse it."""
+    if data is not None:
+        (capture / name).write_bytes(data)
+    _unlisted(capture, name)
+    raw = capture / "raw-sha256.txt"
+    directory = raw.read_text().splitlines()[0].split("  ", 1)[1].rsplit("/", 1)[0]
+    with raw.open("a") as out:
+        out.write(f"{hashlib.sha256((capture / name).read_bytes()).hexdigest()}  {directory}/{name}\n")
+
+
+def _absent(capture, name):
+    """The command that ``name`` belongs to ran without the wrapper: no limits file and no entry for one."""
+    _unlisted(capture, name)
+    (capture / name).unlink()
+
+
+#: Each refusal of read_capture_limits: the stem it names, and the change of that stem's limits file that it refuses.
+LIMITS_REFUSALS = {
+    "absent": ("P2-R1-Conv", _absent),
+    "absent but listed": ("P2-R1-Conv", lambda capture, name: (capture / name).unlink()),
+    "unreadable": ("P2-R1-Conv", lambda capture, name: ((capture / name).unlink(), (capture / name).mkdir())),
+    "empty": ("P2-R1-Conv", lambda capture, name: _listed(capture, name, b"")),
+    "malformed": ("P2-R1-Conv", lambda capture, name: _listed(capture, name, b"stack=16GiB\n")),
+    "not text": ("P2-R1-Conv", lambda capture, name: _listed(capture, name, b"\xff\n")),
+    "no hard stack": ("P2-R1-Conv", lambda capture, name: _listed(
+        capture, name, CAPTURE_LIMITS.splitlines(keepends=True)[0].encode())),
+    "8 MiB soft": ("P2-R1-Conv", lambda capture, name: _listed(capture, name, CAPTURE_LIMITS.replace(
+        "stack_soft_bytes=17179869184", "stack_soft_bytes=8388608").encode())),
+    "unlimited hard": ("P2-R1-Conv", lambda capture, name: _listed(capture, name, CAPTURE_LIMITS.replace(
+        "stack_hard_bytes=17179869184", "stack_hard_bytes=unlimited").encode())),
+    "unlimited": ("P2-R1-Conv", lambda capture, name: _listed(
+        capture, name, b"stack_soft_bytes=unlimited\nstack_hard_bytes=unlimited\n")),
+    "extra line": ("P2-R1-Conv", lambda capture, name: _listed(
+        capture, name, (CAPTURE_LIMITS + "as_bytes=25769803776\n").encode())),
+    "not listed": ("P2-R1-Conv", _unlisted),
+    "changed bytes": ("P2-R1-Conv", lambda capture, name: (capture / name).write_text(CAPTURE_LIMITS.replace(
+        "stack_soft_bytes=17179869184", "stack_soft_bytes=8388608"))),
+    "off twin": ("P2-R1-Conv.off", _absent),
+    "refused startup control": ("short-steps-capture-empty-Conv", _absent),
+    "startup control without the probe": ("short-steps-without-capture-negative-Cumul.off", _absent),
+    "identity": ("identity-Conv", _absent),
+    "sampling": ("sampling-fail-Cumul", _absent),
+    "tiny, listed": ("tiny", lambda capture, name: _listed(capture, name, CAPTURE_LIMITS.encode())),
+    "tiny, not listed": ("tiny", lambda capture, name: (capture / name).write_text(CAPTURE_LIMITS)),
+}
+
+
+@pytest.mark.parametrize("case", ["grade stack", *LIMITS_REFUSALS])
+def test_capture_limits_refuse_by_stem(tmp_path, capture_folder, case):
+    """read_capture_limits over a copy of a `capture` folder of the actual recipe, at most one limits file changed: the
+    grade stack in each native command's hash-bound file reads; a native command (a row, its off twin, a refused
+    startup control, one without the probe, identity or sampling) whose file is absent, unreadable, empty, malformed,
+    at 8 MiB or unlimited, without its hard stack, not in raw-sha256.txt or not of its listed bytes is refused by its
+    stem, and so is a limits file for tiny.v's rocq compile."""
+    capture = tmp_path / "capture"
+    shutil.copytree(capture_folder, capture)
+    if case == "grade stack":
+        stems = pr.read_capture_limits(capture)
+        assert {"P2-R1-Conv", "P2-R1-Conv.off", "short-steps-capture-empty-Conv", "tiny"} & set(stems) == {
+            "P2-R1-Conv", "P2-R1-Conv.off", "short-steps-capture-empty-Conv"}
+        return
+    stem, change = LIMITS_REFUSALS[case]
+    assert (capture / f"{stem}.limits.txt").exists() is (stem != "tiny")
+    change(capture, f"{stem}.limits.txt")
+    with pytest.raises(pr.Refused, match=rf"^{re.escape(stem)}(\.limits\.txt)?: "):
+        pr.read_capture_limits(capture)
+
+
+def test_format5_folders_keep_their_contract_without_limits():
+    """P1's real format-5 folders predate the native stack: their raw inventory still reads under its own frozen rule
+    (_hashes) and lists no limits file, and read_capture_limits, format 6's rule, refuses each by its first native
+    stem."""
+    for gc in (False, True):
+        folder = format5_folder(gc=gc)
+        listed = _hashes(folder)
+        assert not [name for name in listed if name.endswith(".limits.txt")]
+        first = min(name.removesuffix(".exit") for name in listed if name.endswith(".exit") and name != "tiny.exit")
+        with pytest.raises(pr.Refused, match=rf"^{re.escape(first)}: "):
+            pr.read_capture_limits(folder)
+
+
+def format6_folder(*, gc=False):
+    variable = "BET2428_FORMAT6_GC_CAPTURE" if gc else "BET2428_FORMAT6_CAPTURE"
+    value = os.environ.get(variable)
+    if not value or not Path(value).is_dir():
+        target = "capture-gc GC_CAPTURE_DIR=/scratch/out/schedule-probe-gc" if gc else (
+            "capture CAPTURE_DIR=/scratch/out/schedule-probe")
+        pytest.fail(f"Missing real format-6 captures: D's H1 build runs BET2428_PROBE=1 BET2428_PROBE_ALL=1 make -C "
+                    f"bench/schedule_probe {target}, and its P2 python-checks set {variable} to that folder; "
+                    f"elsewhere set {variable} to that build's downloaded folder. Do not synthesize captures.")
+    return Path(value)
+
+
+def test_format6_capture_limits():
+    """H1's P2 python-checks node (build.sh) over the build's own `capture` and `capture-gc` folders: every native
+    command ran at the grade runner's stack, recorded in its hash-bound limits file, and tiny.v's rocq compile has
+    none (read_capture_limits)."""
+    for gc in (False, True):
+        assert pr.read_capture_limits(format6_folder(gc=gc))
 
 
 def test_native_guarded_capture_manifest_and_fixture_inputs():

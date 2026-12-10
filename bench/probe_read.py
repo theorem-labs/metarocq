@@ -1,6 +1,7 @@
 """The reading of a probe run (plan.md v20, 5.4, R1, k1; format 3: plan.md v27): :func:`read_probe` over a run's
 ``output.txt``, its samples and its ``record.json``; :func:`read_native_capture` over the probe lines of a native
-capture, which has no record; :func:`profile_md`, the ``profile.md`` table of T4 from a list of reads.
+capture, which has no record; :func:`read_capture_limits`, the recorded native stack of a format-6 capture folder;
+:func:`profile_md`, the ``profile.md`` table of T4 from a list of reads.
 
 The probe lines are ``bench/PROBE.md``'s: ``BET2428-PROBE `` and one JSON object. A run's first probe line declares
 its probe format: historical 2/3, pre-force census 4, shadow diagnostics 5, or finite-fuel portfolio 6. :func:`_fold` binds that
@@ -43,6 +44,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import NamedTuple
 
 import bet1402
@@ -1580,6 +1582,69 @@ def read_native_capture(output_text: object) -> dict:
     fold = _fold(probe_lines)
     return {"format": fold.format, "declarations": fold.declarations, "phases": fold.phases,
             "open_phases": fold.open_phases, "gc_lines": fold.gc_lines, "lost_lines": fold.lost_lines, **fold.extra}
+
+
+def read_capture_limits(folder: object) -> list[str]:
+    """A format-6 ``capture`` or ``capture-gc`` folder's native stack (PROBE.md, "Native capture inventory"): each
+    ``./schedule_probe.exe`` command, a refused startup control or an off twin as much as a row, ran at the grade
+    runner's stack, soft = hard = ``native_capture.STACK_BYTES``, and its shell recorded that effective stack in
+    ``<stem>.limits.txt`` before it executed the command. The native commands are the stems of the ``.exit`` files that
+    ``raw-sha256.txt`` lists but ``tiny``, tiny.v's rocq compile, which keeps the stack it inherits and has no limits
+    file. Returns those stems, sorted. :class:`Refused`, naming the stem or its file, for a listed file that is absent,
+    unreadable or not of its listed sha256; a native command whose standard output, standard error or limits file
+    ``raw-sha256.txt`` does not list; a limits file other than the two lines ``stack_soft_bytes=<bytes>`` and
+    ``stack_hard_bytes=<bytes>`` at that stack; and a limits file of no native command, tiny's included. No probe line
+    is read: :func:`read_native_capture` and formats 2-5 keep their own contracts."""
+    # native_capture imports this module; its STACK_BYTES, the stack's one Python owner, is read at call time.
+    from schedule_probe import native_capture
+    folder = Path(folder)
+    expected = (f"stack_soft_bytes={native_capture.STACK_BYTES}\n"
+                f"stack_hard_bytes={native_capture.STACK_BYTES}\n").encode()
+    try:
+        lines = (folder / "raw-sha256.txt").read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as error:
+        raise Refused(f"raw-sha256.txt: unreadable ({error})") from None
+    # sha256sum's lines, each naming a file of the folder the capture wrote (H1's /scratch/out/...).
+    raw, directories = {}, set()
+    for number, line in enumerate(lines, 1):
+        match = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
+        if match is None:
+            raise Refused(f"raw-sha256.txt:{number}: not '<sha256>  <path>'")
+        directory, _, name = match[2].rpartition("/")
+        if name in raw:
+            raise Refused(f"raw-sha256.txt:{number}: {name} listed twice")
+        raw[name] = match[1]
+        directories.add(directory)
+    if len(directories) != 1:
+        raise Refused("raw-sha256.txt: not the files of one folder")
+    for name, digest in raw.items():
+        try:
+            with (folder / name).open("rb") as source:
+                actual = hashlib.file_digest(source, "sha256").hexdigest()
+        except OSError as error:
+            raise Refused(f"{name}: listed in raw-sha256.txt, unreadable ({error.strerror})") from None
+        if actual != digest:
+            raise Refused(f"{name}: sha256 {actual}, not raw-sha256.txt's {digest}")
+    native = sorted(name.removesuffix(".exit") for name in raw if name.endswith(".exit") and name != "tiny.exit")
+    if not native:
+        raise Refused("raw-sha256.txt lists no native command")
+    for stem in native:
+        limits = stem + native_capture.LIMITS
+        if limits not in raw:
+            raise Refused(f"{stem}: " + ("its limits file is not in raw-sha256.txt" if (folder / limits).exists()
+                                         else "no limits file: its effective stack is not recorded"))
+        unlisted = [stem + suffix for suffix in (".stdout", ".stderr") if stem + suffix not in raw]
+        if unlisted:
+            raise Refused(f"{stem}: raw-sha256.txt does not list {', '.join(unlisted)}")
+        recorded = (folder / limits).read_bytes()
+        if recorded != expected:
+            raise Refused(f"{stem}: effective stack {recorded!r}, not soft = hard = {native_capture.STACK_BYTES}")
+    files = {name for name in raw if name.endswith(native_capture.LIMITS)}
+    files |= {path.name for path in folder.glob("*" + native_capture.LIMITS)}
+    stray = sorted(files - {stem + native_capture.LIMITS for stem in native})
+    if stray:
+        raise Refused(f"{stray[0].removesuffix(native_capture.LIMITS)}: a limits file, but no native command")
+    return native
 
 
 def classify_portfolio_row(row, pb, stdout, stderr, exit_code, *, sample="main", k=None, unrun_reason=None):

@@ -472,10 +472,12 @@ main() {
 
     phase python-checks
     if [ "${P2_CAPTURE-}" = 1 ]; then
+      # test_format6_capture_limits reads both folders this build just captured, at these paths.
       BET2428_FORMAT6_CAPTURE="$OUT/schedule-probe" \
       BET2428_FORMAT6_GC_CAPTURE="$OUT/schedule-probe-gc" \
       p1_run python-checks uv run --with pytest --no-project pytest -p no:cacheprovider \
         bench/test_probe_read.py::test_portfolio_fuel_entry_rows \
+        bench/test_probe_read.py::test_format6_capture_limits \
         bench/test_p2_measure.py::test_inventory_rows \
         bench/test_p2_measure.py::test_preflight_rows \
         bench/test_p2_measure.py::test_outcome_rows \

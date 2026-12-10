@@ -54,8 +54,9 @@ CAPTURE_SOURCES = schedule_probe.ml FixtureExport.v export_fixtures.sh Makefile 
 CAPTURE_ENV = env -u BET2428_CAPTURE_SHORT_STEPS BET2428_CAPTURE=1
 PRODUCTION_ENV = env -u BET2428_PROBE_ALL -u BET2428_CAPTURE -u BET2428_CAPTURE_SHORT_STEPS BET2428_PROBE=1
 # The sha256 of every raw output of `capture` that exists, written to raw-sha256.txt: after the
-# tiny SafeCheck alone when it fails, and after all portfolio and control rows otherwise.
-CAPTURE_RAW_SHA256 = sha256sum "$(CAPTURE_DIR)"/*.stdout "$(CAPTURE_DIR)"/*.stderr "$(CAPTURE_DIR)"/*.exit \
+# tiny SafeCheck alone when it fails, and after all portfolio and control rows otherwise, with
+# each native command's limits file, the argument (none exists before the rows).
+CAPTURE_RAW_SHA256 = sha256sum "$(CAPTURE_DIR)"/*.stdout "$(CAPTURE_DIR)"/*.stderr "$(CAPTURE_DIR)"/*.exit $(1) \
   "$(CAPTURE_DIR)/tiny.v" "$(CAPTURE_DIR)/commands.txt" "$(CAPTURE_DIR)/source-sha256.txt" \
   > "$(CAPTURE_DIR)/raw-sha256.txt"
 # GC-only capture (bench/PROBE.md, format 6): each mode of GC_RUNS (mode:cap) runs once to
@@ -71,16 +72,30 @@ GC_LIMIT = 120
 TIMEOUT_CAPTURE_DIR ?= /scratch/out/schedule-probe-timeout
 override TIMEOUT_CAPTURE_DIR := $(abspath $(TIMEOUT_CAPTURE_DIR))
 
+# The stack of every ./schedule_probe.exe command of `capture` and `capture-gc`: the grade runner's, soft = hard =
+# 16 GiB (BET-59's condition 2), native_capture.STACK_BYTES, to which probe_read.read_capture_limits holds each
+# recorded limits file. make, the compile and link of schedule_probe.exe and tiny.v's rocq compile keep the stack
+# they inherit (build.sh's harness_env: unlimited), as capture-timeout's rows do.
+NATIVE_STACK_BYTES = 17179869184
+
 # Each recipe keeps its command text and expected-exit policy at the call site.
 # rc is the executed command's status; failed stays sticky across all rows.
+# capture_command STEM DIR runs $cmd in DIR: tiny.v's rocq compile. capture_native STEM runs $cmd, a
+# ./schedule_probe.exe command, under prlimit at NATIVE_STACK_BYTES soft and hard; the shell between them
+# (native_stack) writes its effective soft and hard stack to STEM.limits.txt before it executes $cmd.
+# commands.txt holds each command as it runs, capture_native's wrapper included.
 define CAPTURE_SHELL_HELPERS
+native_stack='printf "stack_soft_bytes=%s\nstack_hard_bytes=%s\n" "$$(prlimit --pid $$$$ --stack --noheadings --raw --output SOFT)" "$$(prlimit --pid $$$$ --stack --noheadings --raw --output HARD)" > "$$1" && shift && exec "$$@"'; \
 capture_command() { \
   printf '%s\n' "$$cmd" >> "$$commands"; \
-  if [ "$$#" = 2 ]; then \
-    cd "$$2" && $$cmd > "$$1.stdout" 2> "$$1.stderr"; \
-  else \
+  cd "$$2" && $$cmd > "$$1.stdout" 2> "$$1.stderr"; \
+  rc=$$?; echo $$rc > "$$1.exit"; \
+}; \
+capture_native() { \
+  printf "prlimit --stack=%s:%s bash -c '%s' native-stack %s %s\n" $(NATIVE_STACK_BYTES) $(NATIVE_STACK_BYTES) \
+    "$$native_stack" "$$1.limits.txt" "$$cmd" >> "$$commands"; \
+  prlimit --stack=$(NATIVE_STACK_BYTES):$(NATIVE_STACK_BYTES) bash -c "$$native_stack" native-stack "$$1.limits.txt" \
     $$cmd > "$$1.stdout" 2> "$$1.stderr"; \
-  fi; \
   rc=$$?; echo $$rc > "$$1.exit"; \
 }; \
 capture_parity() { \
@@ -116,14 +131,14 @@ capture: schedule_probe.exe
 	  $(CAPTURE_SHELL_HELPERS); \
 	  cmd="$(PRODUCTION_ENV) rocq compile -native-compiler no tiny.v"; \
 	  capture_command "$(CAPTURE_DIR)/tiny" "$(CAPTURE_DIR)"; \
-	  test $$rc = 0 || { $(CAPTURE_RAW_SHA256); exit 1; }
+	  test $$rc = 0 || { $(call CAPTURE_RAW_SHA256); exit 1; }
 	@commands="$(CAPTURE_DIR)/commands.txt"; $(CAPTURE_SHELL_HELPERS); \
 	failed=0; for row in $(filter-out $(GUARDED_ROWS),$(ROWS) $(BOUNDED_ENTRY_ROWS)); do for pb in Conv Cumul; do \
 	  stem="$(CAPTURE_DIR)/$$row-$$pb"; \
 	  cmd="$(CAPTURE_ENV) BET2428_CAPTURE_SHORT_STEPS=1000000 ./schedule_probe.exe $$row $$pb"; \
-	  capture_command "$$stem"; test $$rc = 0 || failed=1; \
+	  capture_native "$$stem"; test $$rc = 0 || failed=1; \
 	  cmd="$(CAPTURE_ENV) BET2428_CAPTURE_SHORT_STEPS=1000000 env -u BET2428_PROBE -u BET2428_PROBE_ALL ./schedule_probe.exe $$row $$pb"; \
-	  capture_command "$$stem.off"; test $$rc = 0 || failed=1; \
+	  capture_native "$$stem.off"; test $$rc = 0 || failed=1; \
 	  capture_parity "$$stem"; \
 	done; done; \
 	for mode in capture without-capture; do \
@@ -150,7 +165,7 @@ capture: schedule_probe.exe
 	        stem="$$stem.off"; probe_env="env -u BET2428_PROBE -u BET2428_PROBE_ALL"; \
 	      fi; \
 	      cmd="$$base $$control $$probe_env ./schedule_probe.exe P2-R1 $$pb"; \
-	      capture_command "$$stem"; \
+	      capture_native "$$stem"; \
 	      if [ $$want = 0 ]; then test $$rc = 0 || failed=1; \
 	      else test $$rc != 0 && test ! -s "$$stem.stdout" || failed=1; fi; \
 	    done; done; \
@@ -159,15 +174,15 @@ capture: schedule_probe.exe
 	for pb in Conv Cumul; do \
 	  stem="$(CAPTURE_DIR)/identity-$$pb"; \
 	  cmd="$(CAPTURE_ENV) env -u BET2428_PROBE_ALL ./schedule_probe.exe identity $$pb"; \
-	  capture_command "$$stem"; test $$rc = 0 || failed=1; \
+	  capture_native "$$stem"; test $$rc = 0 || failed=1; \
 	done; \
 	for row in sampling-ok sampling-fail; do for pb in Conv Cumul; do \
 	  controls=""; if [ $$row = sampling-fail ]; then controls="BET2428_CAPTURE_SHORT_STEPS=0"; fi; \
 	  stem="$(CAPTURE_DIR)/$$row-$$pb"; \
 	  cmd="$(CAPTURE_ENV) $$controls ./schedule_probe.exe $$row $$pb"; \
-	  capture_command "$$stem"; test $$rc = 0 || failed=1; \
+	  capture_native "$$stem"; test $$rc = 0 || failed=1; \
 	done; done; \
-	$(CAPTURE_RAW_SHA256); hashes=$$?; \
+	$(call CAPTURE_RAW_SHA256,"$(CAPTURE_DIR)"/*.limits.txt); hashes=$$?; \
 	test $$failed = 0 && test $$hashes = 0
 
 # The single entry for the guarded rows and their parity/mutant reruns, each into a fresh immutable
@@ -188,9 +203,9 @@ capture-gc: schedule_probe.exe
 	    if [ $$run = end ]; then limit=$(GC_LIMIT); want=0; else limit=$$cap; want=124; fi; \
 	    stem="$(GC_CAPTURE_DIR)/$$mode-$$pb.$$run"; \
 	    cmd="$(CAPTURE_ENV) BET2428_CAPTURE_SHORT_STEPS=1000000 timeout --foreground --kill-after=5 $$limit ./schedule_probe.exe $$mode $$pb"; \
-	    capture_command "$$stem"; test $$rc = $$want || failed=1; \
+	    capture_native "$$stem"; test $$rc = $$want || failed=1; \
 	  done; done; done; \
-	sha256sum "$(GC_CAPTURE_DIR)"/*.stdout "$(GC_CAPTURE_DIR)"/*.stderr "$(GC_CAPTURE_DIR)"/*.exit \
+	sha256sum "$(GC_CAPTURE_DIR)"/*.stdout "$(GC_CAPTURE_DIR)"/*.stderr "$(GC_CAPTURE_DIR)"/*.exit "$(GC_CAPTURE_DIR)"/*.limits.txt \
 	  "$(GC_CAPTURE_DIR)/commands.txt" "$(GC_CAPTURE_DIR)/source-sha256.txt" \
 	  > "$(GC_CAPTURE_DIR)/raw-sha256.txt"; hashes=$$?; \
 	test $$failed = 0 && test $$hashes = 0

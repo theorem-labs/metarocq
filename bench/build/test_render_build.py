@@ -1574,7 +1574,7 @@ def test_p2_runs_exact_comparison_named_targets_both_captures_and_format6_checks
     assert not (tmp_path / "schedule-probe-timeout").exists()
     assert calls[7] == (
         "python-checks uv run --with pytest --no-project pytest -p no:cacheprovider "
-        "bench/test_probe_read.py::test_portfolio_fuel_entry_rows "
+        "bench/test_probe_read.py::test_portfolio_fuel_entry_rows bench/test_probe_read.py::test_format6_capture_limits "
         "bench/test_p2_measure.py::test_inventory_rows bench/test_p2_measure.py::test_preflight_rows "
         "bench/test_p2_measure.py::test_outcome_rows bench/test_extraction_compare.py::test_compare_exact_rows")
     assert (tmp_path / "capture-env").read_text().splitlines() == [

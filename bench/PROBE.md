@@ -261,11 +261,42 @@ under its listed cap. Inspect actual live attempts in both oracle stages and aft
 both oracle-to-machine and machine-to-oracle fallback transitions; exit 124 alone
 does not prove the intended stage was open. These deliberate waits are not benchmarks.
 
-Retain every `.stdout`, `.stderr`, `.exit`, `tiny.v`, `commands.txt`,
-`source-sha256.txt` and `raw-sha256.txt` from the same immutable build attempt.
+Every `./schedule_probe.exe` command of `capture` and `capture-gc` runs at the stack the
+grade's measurement runner gives the checker, 16 GiB soft and hard (BET-59's condition 2;
+`native_capture.STACK_BYTES`, the Makefile's `NATIVE_STACK_BYTES`): each row and its `.off`
+twin, every startup control, the refused ones included, identity, sampling, and each GC
+mode's end and cap run. The Makefile's `capture_native` runs the command, unchanged, as
+COMMAND in:
+
+```text
+prlimit --stack=17179869184:17179869184 bash -c 'printf "stack_soft_bytes=%s\nstack_hard_bytes=%s\n" ... > "$1" && shift && exec "$@"' native-stack STEM.limits.txt COMMAND
+```
+
+The shell records the effective soft and hard stack, one `name=value` line each, in
+`<stem>.limits.txt` before it executes COMMAND, and `commands.txt` records the whole
+command. A GC run's `timeout --foreground --kill-after=5 LIMIT` stays inside COMMAND, so its
+limit, its exit 124 and both expected exits are unchanged. A row that overflows this stack
+exits nonzero and fails its target as any failed row does, its output retained. make, the
+compile and link of `schedule_probe.exe`, tiny.v's `rocq compile` (which has no limits file)
+and the `capture-timeout` rows keep the stack they inherit, `harness_env`'s unlimited one.
+
+Retain every `.stdout`, `.stderr`, `.exit`, `.limits.txt`, `tiny.v`, `commands.txt`,
+`source-sha256.txt` and `raw-sha256.txt` from the same immutable build attempt;
+`raw-sha256.txt` hashes each limits file too.
 The source inventory includes both interfaces and implementations of
 `pCUICSafeReduceEtaBridge` and `safeTemplateCheckerEtaConv`, as well as the other
 changed checker modules, patcher, harness, Makefile and observer pair.
+
+Before publication, build.sh's P2 `python-checks` runs
+`bench/test_probe_read.py::test_format6_capture_limits` over the two folders it has just
+written (`BET2428_FORMAT6_CAPTURE`, `BET2428_FORMAT6_GC_CAPTURE`); a refusal fails the
+build (exit 38). The node applies `probe_read.read_capture_limits(folder)`: each file that
+`raw-sha256.txt` lists must be of its listed sha256; each stem of a listed `.exit` file but
+`tiny` is a native command, whose `.stdout`, `.stderr` and `.limits.txt` must be listed and
+whose limits file must be exactly `stack_soft_bytes=17179869184` and
+`stack_hard_bytes=17179869184`; a limits file of no native command, tiny's included, is
+refused too. Each refusal names the stem. It reads no probe line; the historical
+format-2–5 folders have no limits file and keep their own readers.
 
 #### Guarded native oracle rows (plan v66)
 
