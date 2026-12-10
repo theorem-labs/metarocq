@@ -27,7 +27,7 @@ CAP_BYTES = 24 * 2**30
 # `resource.setrlimit(resource.RLIMIT_STACK, (STACK_BYTES, STACK_BYTES))`. Every guarded command runs at it;
 # build.sh's compile steps keep harness_env's unlimited stack.
 STACK_BYTES = 16 * 1024 * 1024 * 1024
-# What row_command's wrapper must have recorded, one name=value line each, for a completed command that is not a cut.
+# What row_command's wrapper must have recorded, one name=value line each, for every completed command, a cut included.
 EFFECTIVE_LIMITS = (f"core_blocks=0\nas_bytes={CAP_BYTES}\n"
                     f"stack_soft_bytes={STACK_BYTES}\nstack_hard_bytes={STACK_BYTES}\n")
 MAX_CURRENT = 32 * 2**30
@@ -149,8 +149,11 @@ def _classify_saved(capture, spec, stem, *, code, state, reason, limits):
     else:
         result = pr.classify_portfolio_row(spec["row"], spec["pb"], stdout, stderr, code,
             sample=spec["sample"], k=spec["k"], unrun_reason=reason if state == "unrun" else None)
-    if state == "completed" and result["classification"] != "cut" and limits != EFFECTIVE_LIMITS:
-        result.update(classification="wrong answer", reason="effective process limits not established")
+    # Stack and memory cuts establish the guarded command's ending only at EFFECTIVE_LIMITS. Time cuts (124/137)
+    # need the same proof: the wrapper records limits before exec, so a timeout during wrapper setup, before the
+    # file exists, establishes no checker run at these limits.
+    if state == "completed" and limits != EFFECTIVE_LIMITS:
+        result.update(classification="wrong answer", cut_kind=None, reason="effective process limits not established")
         result["report_triggers"].append(stem + ": effective process limits not established")
     return result
 

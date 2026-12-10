@@ -1890,7 +1890,7 @@ def test_p2_guarded_native_command_runs_at_the_grade_stack_inside_the_harness_en
     program = (f"set -uo pipefail\n{STACK_START}{_functions()}\n{_opam(0)}OUT={shlex.quote(str(tmp_path))}\n"
                f'harness_env || exit 9\n{ENV_RECORD} > "$OUT/env-make"\n'
                f"cd {shlex.quote(str(probe))} && exec {shlex.join(guarded)}\n")
-    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
                           env={"PATH": os.environ["PATH"]})
     assert done.returncode == 0, done.stdout + done.stderr
     assert _env(tmp_path / "env-make")["STACK"] == "unlimited"

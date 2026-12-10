@@ -361,9 +361,11 @@ hard (BET-59's condition 2; grading-tools `2f64b738c225`,
 `scripts/metarocq_measurement/setup_gate.py` `STACK_LIMIT_KB` and `runner.py` `STACK_BYTES`).
 The shell records effective `core_blocks=0`, `as_bytes=25769803776`,
 `stack_soft_bytes=17179869184` and `stack_hard_bytes=17179869184`, one `name=value` line
-each, in `LIMITS_FILE` before executing the checker; a completed command that is not a cut
-and whose file holds anything else is `wrong answer` (`effective process limits not
-established`). There is no sticky fuel override.
+each, in `LIMITS_FILE` before executing the checker; a completed command whose file is
+absent or holds anything else is `wrong answer` (`effective process limits not
+established`), a cut included: a stack or memory cut stands only at these limits, and a
+time cut has the file too, written before `timeout`'s TERM at 600 s. There is no sticky
+fuel override.
 The record, stdout, stderr, exit, effective-limit file and SHA-256 receipt are uploaded
 as soon as that command ends, before the next start is considered. From the first
 command the time gate refuses on, every command is written unrun (each later one with

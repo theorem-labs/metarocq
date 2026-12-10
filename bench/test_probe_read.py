@@ -2272,8 +2272,31 @@ def test_native_limits_require_the_grade_stack(tmp_path, monkeypatch, limits, es
         assert result["report_triggers"] == ["P2-R5-Conv: effective process limits not established"]
 
 
-def test_native_stack_cut_stands_with_the_grade_limits(tmp_path, monkeypatch):
-    """P2-R9's real Stack overflow at the recorded 16 GiB stack is a stack cut, not a wrong answer."""
+#: NATIVE_LIMITS at the default 8 MiB soft stack, and at the pod's 2 GiB address-space cap.
+NATIVE_LIMITS_8_MIB_STACK = NATIVE_LIMITS.replace("stack_soft_bytes=17179869184", "stack_soft_bytes=8388608")
+NATIVE_LIMITS_2_GIB_AS = NATIVE_LIMITS.replace("as_bytes=25769803776", "as_bytes=2147483648")
+NATIVE_OUT_OF_MEMORY = "Fatal error: exception Out_of_memory\n"
+
+
+@pytest.mark.parametrize("code,stderr,kind,reason,limits,established", [
+    (2, P2_R9_STACK_OVERFLOW, "stack", "stack overflow (exit 2)", NATIVE_LIMITS, True),
+    (2, P2_R9_STACK_OVERFLOW, "stack", "stack overflow (exit 2)", NATIVE_LIMITS_8_MIB_STACK, False),
+    (2, P2_R9_STACK_OVERFLOW, "stack", "stack overflow (exit 2)", None, False),
+    (2, NATIVE_OUT_OF_MEMORY, "memory", "allocation failure (exit 2)", NATIVE_LIMITS, True),
+    (2, NATIVE_OUT_OF_MEMORY, "memory", "allocation failure (exit 2)", NATIVE_LIMITS_2_GIB_AS, False),
+    (124, "", "time", "exit 124", NATIVE_LIMITS, True),
+    (137, "", "time", "exit 137", NATIVE_LIMITS, True),
+    (124, "", "time", "exit 124", None, False),
+    (137, "", "time", "exit 137", NATIVE_LIMITS_8_MIB_STACK, False),
+], ids=["stack cut", "overflow at 8 MiB", "overflow without limits", "memory cut", "memory cut at 2 GiB",
+        "time cut 124", "time cut 137", "124 without limits", "137 at 8 MiB"])
+def test_native_cut_stands_only_at_the_grade_limits(tmp_path, monkeypatch, code, stderr, kind, reason, limits,
+                                                    established):
+    """A cut is the guarded command's ending only at NATIVE_LIMITS. P2-R9's real Stack overflow at the recorded 16 GiB
+    stack is a stack cut, and an allocation failure at the recorded 24 GiB cap a memory cut; at another stack or cap,
+    or with no limits file, each is `wrong answer` (`effective process limits not established`, no cut kind), the
+    classifier's cut trigger followed by the limits one. A time cut (exit 124/137) is held to the same rule: the
+    wrapper writes the file before it executes the checker, so a command that timeout ends at ROW_LIMIT has it."""
     from schedule_probe import native_capture as nc
     capture = tmp_path / "capture"
     capture.mkdir()
@@ -2282,15 +2305,24 @@ def test_native_stack_cut_stands_with_the_grade_limits(tmp_path, monkeypatch):
     monkeypatch.setattr(nc, "upload_file", lambda path, prefix: None)
 
     def execute(root, folder, stem, env, command):
-        (folder / (stem + ".stderr")).write_text(P2_R9_STACK_OVERFLOW)
+        (folder / (stem + ".stderr")).write_text(stderr)
         (folder / (stem + ".stdout")).write_text("")
-        (folder / (stem + ".limits.txt")).write_text(NATIVE_LIMITS)
-        return 2
+        if limits is not None:
+            (folder / (stem + ".limits.txt")).write_text(limits)
+        return code
     monkeypatch.setattr(nc, "execute", execute)
     spec = {"row": "P2-R9", "pb": "Conv", "sample": "main", "k": None, "off": False}
-    result = nc.capture_command(tmp_path, capture, spec, {}, NATIVE_CLOCK, "gs://bucket/native")["classification"]
-    assert (result["classification"], result["cut_kind"], result["reason"]) == ("cut", "stack", "stack overflow (exit 2)")
-    assert result["report_triggers"] == ["P2-R9 Conv main: cut: stack overflow (exit 2)"]
+    record = nc.capture_command(tmp_path, capture, spec, {}, NATIVE_CLOCK, "gs://bucket/native")
+    assert (record["state"], record["exit"], record["effective_limits"]) == ("completed", code, limits)
+    result = record["classification"]
+    cut_trigger = f"P2-R9 Conv main: cut: {reason}"
+    if established:
+        assert (result["classification"], result["cut_kind"], result["reason"]) == ("cut", kind, reason)
+        assert result["report_triggers"] == [cut_trigger]
+    else:
+        assert (result["classification"], result["cut_kind"], result["reason"]) == (
+            "wrong answer", None, "effective process limits not established")
+        assert result["report_triggers"] == [cut_trigger, "P2-R9-Conv: effective process limits not established"]
 
 
 @pytest.mark.parametrize("spare,allowed", [(1, True), (0, True), (-1, False)])
@@ -3123,6 +3155,10 @@ def test_native_guarded_capture_manifest_and_fixture_inputs():
                     "B09_boundary", "B10_boundary",
                     "native_budget_K", "native_budget_shared_K", "native_cfu_K", "native_rfu_K"):
         assert removed not in fixtures and removed not in harness
+    # Renaming the export must not bring back the same load-time searches. Match whole qualified names, not
+    # budget_K_minus_1-style identifiers or the possessive "eta_cbn_portfolio's budget_K" in the export comment.
+    for removed in ("budget_K", "budget_shared_K", "cfu_K", "rfu_K"):
+        assert not re.search(rf"\beta_cbn_portfolio\.{removed}(?![\w'])", fixtures)
 
 
 def _split_depth0(text, separator):
