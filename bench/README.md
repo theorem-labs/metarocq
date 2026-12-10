@@ -200,8 +200,18 @@ which `raw-sha256.txt` hashes. Their Python checks include
 folders the build just wrote and refuses, by stem, a native command whose stack is not
 recorded so. The compile and link of `schedule_probe.exe`, tiny.v's `rocq compile` and the
 Timeout rows keep `harness_env`'s unlimited stack.
-[PROBE.md](PROBE.md#native-capture-inventory-and-exact-c-versus-d-extraction) gives the
-command and the rule.
+A command of those captures that exits nonzero with OCaml's exact line
+`Fatal error: exception Stack overflow` in its stderr is a **stack cut** (option A under
+plan v70), not a failed capture: its stem goes into the folder's `stack-cuts.txt`, which
+`raw-sha256.txt` hashes, and its output, exit and limits file are kept. Any other failure
+fails the capture as before, and parity compares no stdout with a cut command. The reader
+refuses a list that does not name exactly those commands. The same `python-checks` phase
+then writes the core's `stack-cuts.json`, both folders' stack cuts by name, a core
+artifact that `complete.json` lists and `core-sha256.txt` hashes, and prints one
+`stack cut: <folder> <stem>` line per cut into `build.log`. A stack cut is no witness, a
+core with one is no full pass, and each one is a report trigger to the architect before
+any preflight Job. [PROBE.md](PROBE.md#native-capture-inventory-and-exact-c-versus-d-extraction)
+gives the command and the rules.
 
 Rendering does not submit a Job. The parent uses only the renderer's printed
 `ledger.py create` command after the plan's authorization and budget gates.
@@ -256,12 +266,16 @@ so it cannot stop D's build archive from being published, and the Job's deadline
 has to hold up to 60 commands of 600 seconds ahead of the core's own remaining steps and
 archive upload. `capture`'s exit covers only its own rows, controls and raw hashes.
 Before R5, the runner records the published `complete.json`, the attempt it names, its
-commit and that attempt's `core-sha256.txt` values for `metarocq.tar.gz` and
-`schedule-probe/raw-sha256.txt`; it uploads no archive. The reference must pass
+commit, that attempt's `core-sha256.txt` values for `metarocq.tar.gz`,
+`schedule-probe/raw-sha256.txt` and `stack-cuts.json`, and the core's stack-cut record,
+which it reads where main left it (`BET2428_NATIVE_STACK_CUTS`) and holds to that digest;
+it uploads no archive. The reference must pass
 `publication.check_reference` (the rule `publication.resolve` applies) with the build's
 commit, which `p2_native_rows` passes as `BET2428_NATIVE_EXPECTED_COMMIT`, and list
-`core-sha256.txt` and both native artifacts; a missing, unreadable or malformed core
-reference, or one of another commit, leaves every command unrun. After each command, it
+`core-sha256.txt` and the three native artifacts; a missing, unreadable or malformed core
+reference or stack-cut record, or one of another commit, leaves every command unrun. Each
+core stack cut heads `native-report.json`'s report triggers (`stack cut: <folder> <stem>`),
+and the guarded target then exits 1 even if every command is a witness. After each command, it
 uploads the output, record and receipt before considering the next start. Upload failure
 prevents subsequent starts. From the first command the time gate refuses on, no command
 uploads its own files: they go up once, in `native-unrun.tar`, which the reader accepts
@@ -289,8 +303,8 @@ PYTHONPATH=bench python3 -m schedule_probe.native_capture "$CAPTURE_DIR"
 The strict reader checks raw/command receipts and classifies `witness`, `cut`,
 `unrun` and `wrong answer`. Exit 124/137 (time), address-cap allocation failures (memory)
 and OCaml's `Fatal error: exception Stack overflow` at the 16 GiB stack (stack) are
-cuts, never witnesses. `native-report.json` exposes every cut, unrun command and
-unexpected answer for reporting to the architect before preflight. Real bounded
+cuts, never witnesses. `native-report.json` exposes every cut, unrun command,
+unexpected answer and core stack cut for reporting to the architect before preflight. Real bounded
 attempts over 1 second wall in `P2-R5-bounded` or `P2-R9` also require that report;
 1 second is not a changed acceptance rule. The P2 record must attribute the real
 answers and B09/B10's K/boundaries to these native captures.

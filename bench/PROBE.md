@@ -275,14 +275,30 @@ prlimit --stack=17179869184:17179869184 bash -c 'printf "stack_soft_bytes=%s\nst
 The shell records the effective soft and hard stack, one `name=value` line each, in
 `<stem>.limits.txt` before it executes COMMAND, and `commands.txt` records the whole
 command. A GC run's `timeout --foreground --kill-after=5 LIMIT` stays inside COMMAND, so its
-limit, its exit 124 and both expected exits are unchanged. A row that overflows this stack
-exits nonzero and fails its target as any failed row does, its output retained. make, the
-compile and link of `schedule_probe.exe`, tiny.v's `rocq compile` (which has no limits file)
-and the `capture-timeout` rows keep the stack they inherit, `harness_env`'s unlimited one.
+limit, its exit 124 and both expected exits are unchanged. make, the compile and link of
+`schedule_probe.exe`, tiny.v's `rocq compile` (which has no limits file) and the
+`capture-timeout` rows keep the stack they inherit, `harness_env`'s unlimited one.
 
-Retain every `.stdout`, `.stderr`, `.exit`, `.limits.txt`, `tiny.v`, `commands.txt`,
-`source-sha256.txt` and `raw-sha256.txt` from the same immutable build attempt;
-`raw-sha256.txt` hashes each limits file too.
+A native command of `capture` or `capture-gc` that exits nonzero with OCaml's exact line
+`Fatal error: exception Stack overflow` as a whole line of its stderr is a **stack cut**
+(option A under plan v70: a stack overflow in any native row is a cut of kind `stack`):
+`probe_read.STACK_OVERFLOW_LINE`, the line `classify_portfolio_row` matches for a guarded
+row, which the Makefile's `STACK_OVERFLOW_LINE` repeats under a test. A stack cut does
+not fail its target. `capture_native` appends its stem to the folder's `stack-cuts.txt`
+(one stem per line in the order they ran; the target creates it empty), and its
+`.stdout`, `.stderr`, `.exit` and `.limits.txt` are kept and hashed like any other.
+Every other exit meets its call site's policy as before: a row, off twin, identity or
+sampling command that exits 2 without the line, or with another text, fails the target;
+so does a startup control or a GC end or cap run with an unexpected exit and no line.
+The line in a command that exits 0 is no cut. Parity of a row with its `.off` twin
+compares their stdout only when neither is cut, since a stack cut has no witness; the
+twin's stderr must still be empty unless the twin itself is cut. A stack cut is no
+witness anywhere, and each one is a report trigger to the architect before any preflight
+Job, as a cut guarded row is.
+
+Retain every `.stdout`, `.stderr`, `.exit`, `.limits.txt`, `stack-cuts.txt`, `tiny.v`,
+`commands.txt`, `source-sha256.txt` and `raw-sha256.txt` from the same immutable build
+attempt; `raw-sha256.txt` hashes each limits file and the stack-cut list too.
 The source inventory includes both interfaces and implementations of
 `pCUICSafeReduceEtaBridge` and `safeTemplateCheckerEtaConv`, as well as the other
 changed checker modules, patcher, harness, Makefile and observer pair.
@@ -294,9 +310,22 @@ build (exit 38). The node applies `probe_read.read_capture_limits(folder)`: each
 `raw-sha256.txt` lists must be of its listed sha256; each stem of a listed `.exit` file but
 `tiny` is a native command, whose `.stdout`, `.stderr` and `.limits.txt` must be listed and
 whose limits file must be exactly `stack_soft_bytes=17179869184` and
-`stack_hard_bytes=17179869184`; a limits file of no native command, tiny's included, is
-refused too. Each refusal names the stem. It reads no probe line; the historical
-format-2–5 folders have no limits file and keep their own readers.
+`stack_hard_bytes=17179869184`, a stack cut's included; a limits file of no native command,
+tiny's included, is refused too. `stack-cuts.txt` must be listed and name, once each,
+exactly the native commands that exit nonzero with the line: a listed stem whose stderr
+lacks it or that exits 0, a listed stem of no native command, and an unlisted overflow are
+refused. Each refusal names the stem or `stack-cuts.txt`. It reads no probe line; the
+historical format-2–5 folders have no limits file and keep their own readers.
+
+Then the same phase runs `probe_read.write_stack_cuts` over `$OUT`
+(`PYTHONPATH="$PWD/bench" uv run --no-project python`): it reads both folders again with
+`read_capture_limits` and writes the core's record of every stack cut by name,
+`stack-cuts.json` (`{"schedule-probe": [...], "schedule-probe-gc": [...]}`, each list
+sorted, in `probe_read.stack_cut_bytes`'s one form), and prints one report-trigger line
+`stack cut: <folder> <stem>` for each into `build.log`. The phase passes with stack cuts
+and fails with exit 38 for a list the reader refuses. `stack-cuts.json` is a core artifact:
+`complete.json` lists it and `core-sha256.txt` hashes it at `/scratch/out/stack-cuts.json`.
+A core whose `stack-cuts.json` lists any stack cut is no full pass.
 
 #### Guarded native oracle rows (plan v66)
 
@@ -329,23 +358,32 @@ checks, the rest of the core build and the immutable `complete.json` are done, a
 report trigger, not a build failure, so it cannot stop the publication of D's build
 archive; and up to 60 commands of 600 seconds no longer stand between the deadline and
 the core's remaining steps and archive upload. That publication already holds
-`metarocq.tar.gz` and every earlier capture output, hashed in `core-sha256.txt`.
+`metarocq.tar.gz`, every earlier capture output and the core's `stack-cuts.json`, hashed
+in `core-sha256.txt`.
 Before R5, the runner's checkpoint downloads that `complete.json` and the attempt's
 `core-sha256.txt`, keeps them as `core-complete.json` and `core-sha256.txt`, and records
-in `before-native.json` the reference, the attempt it names, its commit and the
-`metarocq.tar.gz` and `schedule-probe/raw-sha256.txt` SHA-256 values; it uploads no archive.
+in `before-native.json` the reference, the attempt it names, its commit, the
+`metarocq.tar.gz`, `schedule-probe/raw-sha256.txt` and `stack-cuts.json` SHA-256 values and,
+as `stack_cuts`, the core's stack-cut record; it uploads no archive. It reads that record
+where main left it (`BET2428_NATIVE_STACK_CUTS`, `$OUT/stack-cuts.json`), with no further
+transfer, and it must have the published `core-sha256.txt` digest and
+`probe_read.read_core_stack_cuts`'s form. Each stack cut of the core is a report trigger
+`stack cut: <folder> <stem>` at the head of `native-report.json`'s triggers, and
+`capture-guarded` then exits 1 even when every guarded command is a witness: such a core is
+no full pass.
 The retained reference must pass `publication.check_reference`, the one rule
 `publication.resolve` also applies (exact keys, format 1, a full commit, the `build.json`
 marker, a safe attempt and a sorted, duplicate-free file list holding `build.json`,
 `metarocq.tar.gz`, `metarocq.tar.gz.sha256` and `build.log`), with the build's commit
 (`BET2428_NATIVE_EXPECTED_COMMIT`, which `p2_native_rows` sets to `COMMIT` and
-`native-context.json` records), and must list `core-sha256.txt` and
-`schedule-probe/raw-sha256.txt`. A missing, unreadable or malformed core reference, a
+`native-context.json` records), and must list `core-sha256.txt`,
+`schedule-probe/raw-sha256.txt` and `stack-cuts.json`. A missing, unreadable or malformed
+core reference or stack-cut record, a record of other bytes than the published one, a
 reference of another commit or a missing expected commit leaves every guarded command
 unrun with that reason, as does a checkpoint upload failure. `p2_native_rows` sets
 `BET2428_NATIVE_UPLOAD_PREFIX` (`<output>/native-captures/<pod>`),
 `BET2428_NATIVE_CORE_REFERENCE` (`<output>/complete.json`),
-`BET2428_NATIVE_EXPECTED_COMMIT` and
+`BET2428_NATIVE_EXPECTED_COMMIT`, `BET2428_NATIVE_STACK_CUTS` and
 `BET2428_NATIVE_READBACK_URI`, downloads the manager create readback into
 `schedule-probe-native/job-created.json`, and records and uploads the target's
 `capture.exit` and `capture.log`; that exit never changes the Job's exit. No native
@@ -429,9 +467,11 @@ command's recorded window must pass the rule), effective limits, command invento
 native K and off parity before recomputing those classifications. Each member of
 `native-unrun.tar` reads as the file of its name, under the same raw digest and command
 inventory; a bundle that is not hash-bound or holds any other member is refused.
-The reader's report includes `core_commit` and `core_attempt` from that verified
-receipt, with `core_error: null`; if the core reference was not established, both
-identity fields are null and `core_error` holds the receipt's error.
+The reader's report includes `core_commit`, `core_attempt` and `core_stack_cuts` from that
+verified receipt, with `core_error: null`, and its `report_triggers` start with one
+`stack cut: <folder> <stem>` per core stack cut; a receipt whose stack-cut list is not the
+published record is refused. If the core reference was not established, the three fields
+are null, no core stack cut is reported and `core_error` holds the receipt's error.
 Exit 124/137 is a time cut; allocation failure at the address cap is a memory cut; OCaml's
 `Fatal error: exception Stack overflow` at the 16 GiB stack is a stack cut (`cut_kind`
 `stack`, reason `stack overflow (exit N)`). None is a witness, even if earlier output

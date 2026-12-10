@@ -1,7 +1,8 @@
 """The reading of a probe run (plan.md v20, 5.4, R1, k1; format 3: plan.md v27): :func:`read_probe` over a run's
 ``output.txt``, its samples and its ``record.json``; :func:`read_native_capture` over the probe lines of a native
-capture, which has no record; :func:`read_capture_limits`, the recorded native stack of a format-6 capture folder;
-:func:`profile_md`, the ``profile.md`` table of T4 from a list of reads.
+capture, which has no record; :func:`read_capture_limits`, the recorded native stack and stack cuts of a format-6
+capture folder, and :func:`write_stack_cuts`, the core's record of both folders' stack cuts; :func:`profile_md`, the
+``profile.md`` table of T4 from a list of reads.
 
 The probe lines are ``bench/PROBE.md``'s: ``BET2428-PROBE `` and one JSON object. A run's first probe line declares
 its probe format: historical 2/3, pre-force census 4, shadow diagnostics 5, or finite-fuel portfolio 6. :func:`_fold` binds that
@@ -1584,17 +1585,42 @@ def read_native_capture(output_text: object) -> dict:
             "open_phases": fold.open_phases, "gc_lines": fold.gc_lines, "lost_lines": fold.lost_lines, **fold.extra}
 
 
-def read_capture_limits(folder: object) -> list[str]:
-    """A format-6 ``capture`` or ``capture-gc`` folder's native stack (PROBE.md, "Native capture inventory"): each
-    ``./schedule_probe.exe`` command, a refused startup control or an off twin as much as a row, ran at the grade
-    runner's stack, soft = hard = ``native_capture.STACK_BYTES``, and its shell recorded that effective stack in
-    ``<stem>.limits.txt`` before it executed the command. The native commands are the stems of the ``.exit`` files that
-    ``raw-sha256.txt`` lists but ``tiny``, tiny.v's rocq compile, which keeps the stack it inherits and has no limits
-    file. Returns those stems, sorted. :class:`Refused`, naming the stem or its file, for a listed file that is absent,
-    unreadable or not of its listed sha256; a native command whose standard output, standard error or limits file
-    ``raw-sha256.txt`` does not list; a limits file other than the two lines ``stack_soft_bytes=<bytes>`` and
-    ``stack_hard_bytes=<bytes>`` at that stack; and a limits file of no native command, tiny's included. No probe line
-    is read: :func:`read_native_capture` and formats 2-5 keep their own contracts."""
+#: OCaml's line for an uncaught Stack_overflow (P2-R9's real native capture), the one text of a stack cut: what
+#: classify_portfolio_row matches for a guarded command, and the Makefile's STACK_OVERFLOW_LINE, which
+#: test_probe_read holds equal, for each native command of `capture` and `capture-gc` (option A under plan v70).
+STACK_OVERFLOW_LINE = "Fatal error: exception Stack overflow"
+_STACK_OVERFLOW = re.compile(f"^{re.escape(STACK_OVERFLOW_LINE)}$", re.MULTILINE)
+#: A format-6 capture folder's list of its stack cuts, one stem per line in the order they ran, and the core's record
+#: of both folders' lists, which build.sh's P2 python-checks writes (write_stack_cuts).
+STACK_CUTS, CORE_STACK_CUTS = "stack-cuts.txt", "stack-cuts.json"
+#: The two format-6 capture folders of D's core, by their names under build.sh's $OUT.
+CAPTURE_FOLDERS = ("schedule-probe", "schedule-probe-gc")
+_STEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def stack_overflow(stderr: str) -> bool:
+    """Whether a native command's standard error ``stderr`` holds STACK_OVERFLOW_LINE as one whole line."""
+    return _STACK_OVERFLOW.search(stderr) is not None
+
+
+class CaptureLimits(NamedTuple):
+    """:func:`read_capture_limits`'s reading of a folder: its native commands and its stack cuts, by stem, sorted."""
+    native: list[str]
+    stack_cuts: list[str]
+
+
+def read_capture_limits(folder: object) -> CaptureLimits:
+    """A format-6 ``capture`` or ``capture-gc`` folder's native stack and stack cuts (PROBE.md, "Native capture
+    inventory"): each ``./schedule_probe.exe`` command, a refused startup control or an off twin as much as a row, ran
+    at the grade runner's stack, soft = hard = ``native_capture.STACK_BYTES``, and its shell recorded that effective
+    stack in ``<stem>.limits.txt`` before it executed the command. The native commands are the stems of the ``.exit``
+    files that ``raw-sha256.txt`` lists but ``tiny``, tiny.v's rocq compile, which keeps the stack it inherits and has
+    no limits file. Their stack cuts are STACK_CUTS's stems (:func:`_stack_cuts`). Returns both, sorted.
+    :class:`Refused`, naming the stem or its file, for a listed file that is absent, unreadable or not of its listed
+    sha256; a native command whose standard output, standard error or limits file ``raw-sha256.txt`` does not list; a
+    limits file other than the two lines ``stack_soft_bytes=<bytes>`` and ``stack_hard_bytes=<bytes>`` at that stack;
+    a limits file of no native command, tiny's included; and a stack-cut list that :func:`_stack_cuts` refuses. No
+    probe line is read: :func:`read_native_capture` and formats 2-5 keep their own contracts."""
     # native_capture imports this module; its STACK_BYTES, the stack's one Python owner, is read at call time.
     from schedule_probe import native_capture
     folder = Path(folder)
@@ -1644,7 +1670,96 @@ def read_capture_limits(folder: object) -> list[str]:
     stray = sorted(files - {stem + native_capture.LIMITS for stem in native})
     if stray:
         raise Refused(f"{stray[0].removesuffix(native_capture.LIMITS)}: a limits file, but no native command")
-    return native
+    return CaptureLimits(native, _stack_cuts(folder, raw, native))
+
+
+def _stack_cuts(folder: Path, raw: Mapping[str, str], native: list[str]) -> list[str]:
+    """The stack cuts of a capture folder whose ``raw`` files :func:`read_capture_limits` has checked, its ``native``
+    commands each with its limits file at the grade stack: STACK_CUTS, hash-bound in ``raw``, lists in one stem per
+    line, once each, exactly the native commands that exit nonzero with STACK_OVERFLOW_LINE as a whole line of their
+    standard error (:func:`stack_overflow`). Returns them, sorted. :class:`Refused`, naming STACK_CUTS or the stem,
+    for a list that is absent, not in ``raw``, not UTF-8, without its last newline or with a line that is no stem; a
+    stem listed twice, or listed but no native command, or one that exits 0 or lacks the line; an exit file that is
+    not one exit status; and a native command that exits nonzero with the line but is not listed."""
+    if STACK_CUTS not in raw:
+        raise Refused(f"{STACK_CUTS}: " + ("not in raw-sha256.txt" if (folder / STACK_CUTS).exists()
+                                           else "absent: the capture recorded no stack-cut list"))
+    try:
+        text = (folder / STACK_CUTS).read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused(f"{STACK_CUTS}: not UTF-8") from None
+    if text and not text.endswith("\n"):
+        raise Refused(f"{STACK_CUTS}: not one stem per line")
+    listed = []
+    for number, stem in enumerate(text[:-1].split("\n") if text else [], 1):
+        if _STEM.fullmatch(stem) is None:
+            raise Refused(f"{STACK_CUTS}:{number}: {stem!r} is not a stem")
+        if stem in listed:
+            raise Refused(f"{stem}: listed twice in {STACK_CUTS}")
+        if stem not in native:
+            raise Refused(f"{stem}: listed in {STACK_CUTS}, but not a native command")
+        listed.append(stem)
+    for stem in native:
+        status = (folder / (stem + ".exit")).read_bytes()
+        if re.fullmatch(rb"(0|[1-9][0-9]*)\n", status) is None:
+            raise Refused(f"{stem}: exit file {status!r} is not one exit status")
+        code = int(status)
+        # The line is ASCII: undecodable bytes elsewhere in the stream change no line boundary.
+        overflow = stack_overflow((folder / (stem + ".stderr")).read_bytes().decode("utf-8", "replace"))
+        if stem in listed and not (code and overflow):
+            raise Refused(f"{stem}: listed in {STACK_CUTS}, but " + (
+                "it exits 0" if overflow else f"its standard error lacks {STACK_OVERFLOW_LINE!r}"))
+        if code and overflow and stem not in listed:
+            raise Refused(f"{stem}: a stack overflow (exit {code}) that {STACK_CUTS} does not list")
+    return sorted(listed)
+
+
+def read_stack_cuts(out: object) -> dict[str, list[str]]:
+    """The stack cuts of both format-6 capture folders of D's core under ``out`` (build.sh's $OUT), by folder name:
+    each :func:`read_capture_limits`'s, which refuses a folder whose hashes, limits or list it cannot accept."""
+    out = Path(out)
+    return {name: read_capture_limits(out / name).stack_cuts for name in CAPTURE_FOLDERS}
+
+
+def stack_cut_bytes(record: object) -> bytes:
+    """``record``'s one form in the core's CORE_STACK_CUTS: sorted-key, two-space-indented JSON and a newline."""
+    return (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
+
+
+def stack_cut_triggers(record: Mapping[str, Sequence[str]]) -> list[str]:
+    """One ``stack cut: <folder> <stem>`` report trigger for each stack cut of a core's ``record``, folder by
+    folder: a stack cut is no witness, and it comes to the architect before any preflight Job."""
+    return [f"stack cut: {name} {stem}" for name in CAPTURE_FOLDERS for stem in record[name]]
+
+
+def read_core_stack_cuts(data: bytes) -> dict[str, list[str]]:
+    """The record in a core's CORE_STACK_CUTS, ``data``: for each of CAPTURE_FOLDERS, its sorted, duplicate-free stack
+    cuts by stem, in :func:`stack_cut_bytes`'s form. :class:`Refused`, naming CORE_STACK_CUTS, for any other bytes."""
+    try:
+        record = json.loads(data.decode("utf-8"))
+    except ValueError as error:
+        raise Refused(f"{CORE_STACK_CUTS}: not JSON ({error})") from None
+    if not isinstance(record, dict) or sorted(record) != sorted(CAPTURE_FOLDERS):
+        raise Refused(f"{CORE_STACK_CUTS}: not one stem list for each of {', '.join(CAPTURE_FOLDERS)}")
+    for name, stems in record.items():
+        if not (isinstance(stems, list) and all(isinstance(stem, str) and _STEM.fullmatch(stem) for stem in stems)
+                and stems == sorted(set(stems))):
+            raise Refused(f"{CORE_STACK_CUTS}: {name}'s stack cuts are not a sorted list of distinct stems")
+    if data != stack_cut_bytes(record):
+        raise Refused(f"{CORE_STACK_CUTS}: not in its one form")
+    return record
+
+
+def write_stack_cuts(out: object) -> dict[str, list[str]]:
+    """build.sh's P2 python-checks, after both captures: ``out``/CORE_STACK_CUTS, the core's record of every stack cut
+    of both folders by name (:func:`read_stack_cuts`), and one :func:`stack_cut_triggers` line each on standard output,
+    which build.sh's p1_run puts in build.log. A refused folder writes nothing. Returns the record."""
+    out = Path(out)
+    record = read_stack_cuts(out)
+    (out / CORE_STACK_CUTS).write_bytes(stack_cut_bytes(record))
+    for trigger in stack_cut_triggers(record):
+        print(trigger)
+    return record
 
 
 def classify_portfolio_row(row, pb, stdout, stderr, exit_code, *, sample="main", k=None, unrun_reason=None):
@@ -1665,7 +1780,7 @@ def classify_portfolio_row(row, pb, stdout, stderr, exit_code, *, sample="main",
              ("out_of_memory", "out of memory", "cannot allocate memory", "address space limit",
               "std::bad_alloc", "failed to allocate")):
         result.update(classification="cut", cut_kind="memory", reason=f"allocation failure (exit {exit_code})")
-    elif re.search(r"^Fatal error: exception Stack overflow$", stderr, re.MULTILINE):
+    elif stack_overflow(stderr):
         # OCaml's uncaught Stack_overflow at the guarded command's 16 GiB stack (native_capture.STACK_BYTES).
         result.update(classification="cut", cut_kind="stack", reason=f"stack overflow (exit {exit_code})")
     else:

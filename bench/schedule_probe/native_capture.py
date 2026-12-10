@@ -35,9 +35,11 @@ SAMPLES = ("search", "K-1", "K", "K+1", "default", "full")
 CORE_COMPLETE = "core-complete.json"
 CORE_HASHES = "core-sha256.txt"
 # Each core artifact the native rows stand on, at the pod path whose `sha256sum PATH` line build.sh's publication
-# writes to core-sha256.txt (OUT is /scratch/out).
+# writes to core-sha256.txt (OUT is /scratch/out). The core's stack-cut record (probe_read.write_stack_cuts) is one:
+# the checkpoint reads it where build.sh left it, BET2428_NATIVE_STACK_CUTS, and holds it to that line.
 CORE_ARTIFACTS = {"metarocq.tar.gz": "/scratch/metarocq.tar.gz",
-                  "schedule-probe/raw-sha256.txt": "/scratch/out/schedule-probe/raw-sha256.txt"}
+                  "schedule-probe/raw-sha256.txt": "/scratch/out/schedule-probe/raw-sha256.txt",
+                  pr.CORE_STACK_CUTS: "/scratch/out/" + pr.CORE_STACK_CUTS}
 # timeout sends KILL KILL_AFTER seconds after its TERM: a guarded command (TERM at ROW_LIMIT) and each GCS transfer
 # (TERM at 25 s) end at most KILL_AFTER later. Every get and put of this runner, of build.sh's p2_native_rows and
 # optional_timeout_capture, and of timeout_path's row receipts runs under UPLOAD_TIMEOUT, so each ends within
@@ -196,7 +198,7 @@ def _core_base(reference):
 
 def _core_reference(capture, reference, commit):
     """The retained copy of complete.json, in publication.check_reference's one form for D's build.json marker and
-    the build's own commit, listing core-sha256.txt and both native artifacts."""
+    the build's own commit, listing core-sha256.txt and every CORE_ARTIFACTS entry."""
     _core_base(reference)
     tp._require(commit is not None, "missing expected build commit")
     ref = tp._read_json(capture / CORE_COMPLETE)
@@ -223,22 +225,48 @@ def core_hashes(text):
     return {name: values[path] for name, path in CORE_ARTIFACTS.items()}
 
 
-def core_receipt(capture, reference, commit):
-    """checkpoint's and read_capture's one reading of the retained complete.json and core-sha256.txt copies."""
+def core_receipt(capture, reference, commit, stack_cuts):
+    """checkpoint's and read_capture's one reading of the retained complete.json and core-sha256.txt copies and of
+    the core's stack-cut record, ``stack_cuts`` as bytes, which must have core-sha256.txt's digest and
+    probe_read.read_core_stack_cuts's form: a stack cut of the core is no witness, and the receipt lists each."""
     ref = _core_reference(capture, reference, commit)
+    sha256 = core_hashes((capture / CORE_HASHES).read_text())
+    tp._require(hashlib.sha256(stack_cuts).hexdigest() == sha256[pr.CORE_STACK_CUTS],
+                f"{pr.CORE_STACK_CUTS} differs from {CORE_HASHES}")
+    try:
+        record = pr.read_core_stack_cuts(stack_cuts)
+    except pr.Refused as error:
+        raise tp.Refused(str(error)) from None
     return {"core_reference": reference, "attempt": ref["attempt"], "commit": ref["commit"], "error": None,
-            "sha256": core_hashes((capture / CORE_HASHES).read_text())}
+            "sha256": sha256, "stack_cuts": record}
 
 
-def checkpoint(capture, reference, commit, prefix):
-    """Before R5 can start, record D's published core attempt, which already holds the build archive and every
-    earlier capture with their hashes. An unread core reference is the receipt's error, and no command starts."""
+def core_stack_cut_triggers(core):
+    """The report triggers of a before-native.json receipt ``core``: one ``stack cut: <folder> <stem>`` for each stack
+    cut of an established core; none when the core is not established, which leaves every command unrun."""
+    return pr.stack_cut_triggers(core["stack_cuts"]) if core.get("error") is None else []
+
+
+def _stack_cut_file(path):
+    """The bytes of the core's stack-cut record that build.sh left at ``path`` (BET2428_NATIVE_STACK_CUTS)."""
+    tp._require(isinstance(path, str) and bool(path), "missing core stack-cut record")
+    try:
+        return Path(path).read_bytes()
+    except OSError as error:
+        raise tp.Refused(f"core stack-cut record unreadable ({error.strerror})") from None
+
+
+def checkpoint(capture, reference, commit, prefix, stack_cuts):
+    """Before R5 can start, record D's published core attempt, which already holds the build archive, every earlier
+    capture with their hashes and the core's stack-cut record. That record is read in place, at ``stack_cuts`` (no
+    transfer), and must be the published one by core-sha256.txt's digest. An unread core reference or record is the
+    receipt's error, and no command starts."""
     try:
         base = _core_base(reference)
         download(reference, capture / CORE_COMPLETE)
         attempt = _core_reference(capture, reference, commit)["attempt"]
         download(f"{base}attempts/{attempt}/{CORE_HASHES}", capture / CORE_HASHES)
-        receipt = core_receipt(capture, reference, commit)
+        receipt = core_receipt(capture, reference, commit, _stack_cut_file(stack_cuts))
     except (OSError, ValueError) as error:
         receipt = {"core_reference": reference, "error": "core reference not established: " + str(error)}
     tp._write_json(capture / "before-native.json", receipt)
@@ -330,13 +358,16 @@ def capture_guarded(root, capture, environ):
     tp._write_json(capture / "native-context.json", context)
     blocked = None
     try:
-        blocked = checkpoint(capture, reference, commit, prefix)["error"]
+        blocked = checkpoint(capture, reference, commit, prefix, environ.get("BET2428_NATIVE_STACK_CUTS"))["error"]
         for name in ("native-context.json", "job-created.json"):
             upload_file(capture / name, prefix)
     except (OSError, tp.Refused) as error:
         blocked = blocked or "native checkpoint not uploaded: " + str(error)
         if not (capture / "before-native.json").is_file():
             tp._write_json(capture / "before-native.json", {"core_reference": reference, "error": blocked})
+    # The core's stack cuts as the reader finds them, in the receipt: report triggers before any command's own, and no
+    # full pass of the core.
+    core_triggers = core_stack_cut_triggers(tp._read_json(capture / "before-native.json"))
     # The reason a command is unrun, first that applies: the core reference or an earlier upload failure (blocked),
     # the first time refusal (deferred), a missing native K, then capture_command's own window and memory reasons.
     records, deferred, bundled = [], None, set()
@@ -363,7 +394,7 @@ def capture_guarded(root, capture, environ):
                     if sample == "search" and not off and record["classification"]["classification"] == "witness":
                         k = record["classification"]["k"]
     tp._write_json(capture / "native-report.json", {"commands": records, "report_triggers": [
-        reason for r in records for reason in r["classification"]["report_triggers"]]})
+        *core_triggers, *(reason for r in records for reason in r["classification"]["report_triggers"])]})
     uploads = list(FINAL_FILES)
     if bundled:
         with tarfile.open(capture / UNRUN_BUNDLE, "w") as bundle:
@@ -376,7 +407,8 @@ def capture_guarded(root, capture, environ):
     tp._write_hashes(capture, {n for n in names if (capture / n).is_file()}, "native-raw-sha256.txt")
     for name in uploads:
         upload_file(capture / name, prefix)
-    return int(any(r.get("upload_error") or r["classification"]["classification"] != "witness" for r in records))
+    return int(bool(core_triggers) or any(r.get("upload_error") or r["classification"]["classification"] != "witness"
+                                          for r in records))
 
 
 def read_capture(capture):
@@ -449,7 +481,9 @@ def _read_folder(capture):
                 "native core reference differs from capture context")
     if core.get("error") is None:
         tp._require({CORE_COMPLETE, CORE_HASHES} <= set(raw), "missing hash-bound core reference")
-        tp._require(tp._same(core, core_receipt(capture, context["core_reference"], context.get("expected_commit"))),
+        # The receipt's stack-cut list in its one form must have the published record's digest.
+        tp._require(tp._same(core, core_receipt(capture, context["core_reference"], context.get("expected_commit"),
+                                                pr.stack_cut_bytes(core.get("stack_cuts")))),
                     "core reference receipt differs from retained core reference")
     else:
         tp._require(set(core) == {"core_reference", "error"} and isinstance(core["error"], str) and bool(core["error"]),
@@ -512,7 +546,8 @@ def _read_folder(capture):
     reports = [r for _, r in reports]
     tp._require(reports, "missing native command records")
     return {"core_commit": core.get("commit"), "core_attempt": core.get("attempt"), "core_error": core["error"],
-            "commands": reports, "report_triggers": [t for r in reports for t in r["report_triggers"]]}
+            "core_stack_cuts": core.get("stack_cuts"), "commands": reports,
+            "report_triggers": [*core_stack_cut_triggers(core), *(t for r in reports for t in r["report_triggers"])]}
 
 
 def main():

@@ -2479,10 +2479,11 @@ NATIVE_CORE = f"gs://theorem-build-io/{NATIVE_BUILD}/complete.json"
 NATIVE_HASHES = f"gs://theorem-build-io/{NATIVE_BUILD}/attempts/core1/core-sha256.txt"
 
 
-def native_core(tmp_path, bucket, store, monkeypatch):
+def native_core(tmp_path, bucket, store, monkeypatch, stack_cuts=None):
     """D's core attempt as build.sh's work publishes it: ``publication.publish`` over the artifacts, whose
-    core-sha256.txt holds ``sha256sum PATH`` of each at its pod path. The runner's downloads read that bucket.
-    Returns the receipt the checkpoint must record and the list of URIs downloaded."""
+    core-sha256.txt holds ``sha256sum PATH`` of each at its pod path, among them the stack-cut record ``stack_cuts``
+    (none by default), which the checkpoint reads where build.sh left it (native_core_stack_cuts). The runner's
+    downloads read that bucket. Returns the receipt the checkpoint must record and the list of URIs downloaded."""
     import publication
     import test_publication as tpub
     from schedule_probe import native_capture as nc
@@ -2490,6 +2491,10 @@ def native_core(tmp_path, bucket, store, monkeypatch):
     raw = tmp_path / "core" / "raw-sha256.txt"
     raw.write_text("earlier capture hashes\n")
     artifacts["schedule-probe/raw-sha256.txt"] = raw
+    record = NO_STACK_CUTS if stack_cuts is None else stack_cuts
+    cuts = native_core_stack_cuts(tmp_path)
+    cuts.write_bytes(pr.stack_cut_bytes(record))
+    artifacts["stack-cuts.json"] = cuts
     pod = {name: "/scratch/out/" + name for name in artifacts} | {"metarocq.tar.gz": "/scratch/metarocq.tar.gz"}
     hashes = tmp_path / "core" / "core-sha256.txt"
     hashes.write_text("".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {pod[name]}\n"
@@ -2506,13 +2511,22 @@ def native_core(tmp_path, bucket, store, monkeypatch):
     monkeypatch.setattr(nc, "download", download)
     receipt = {"core_reference": NATIVE_CORE, "attempt": "core1", "commit": tpub.COMMIT, "error": None,
                "sha256": {"metarocq.tar.gz": hashlib.sha256(artifacts["metarocq.tar.gz"].read_bytes()).hexdigest(),
-                          "schedule-probe/raw-sha256.txt": hashlib.sha256(raw.read_bytes()).hexdigest()}}
+                          "schedule-probe/raw-sha256.txt": hashlib.sha256(raw.read_bytes()).hexdigest(),
+                          "stack-cuts.json": hashlib.sha256(cuts.read_bytes()).hexdigest()},
+               "stack_cuts": record}
     return receipt, downloads
 
 
-def native_runner(tmp_path, monkeypatch, bucket, store):
+def native_core_stack_cuts(tmp_path):
+    """Where native_core's build left its stack-cuts.json, the path p2_native_rows gives as BET2428_NATIVE_STACK_CUTS
+    ($OUT/stack-cuts.json in the Job)."""
+    return tmp_path / "core" / "stack-cuts.json"
+
+
+def native_runner(tmp_path, monkeypatch, bucket, store, stack_cuts=None):
     """capture_guarded's H1 inputs: a create readback whose clock leaves time, memory under the start bound, D's
-    published core attempt, its commit and an upload log; returns (module, capture, environment, events, receipt)."""
+    published core attempt (native_core, with ``stack_cuts``), its commit and an upload log; returns (module, capture,
+    environment, events, receipt)."""
     import test_publication as tpub
     from schedule_probe import native_capture as nc
     capture = tmp_path / "capture"
@@ -2525,12 +2539,13 @@ def native_runner(tmp_path, monkeypatch, bucket, store):
     monkeypatch.setattr(nc, "memory_gate", lambda: {
         "source": "/sys/fs/cgroup/memory.current", "memory_current_bytes": 0, "read_error": None,
         "cap_bytes": nc.CAP_BYTES, "max_current_bytes": nc.MAX_CURRENT, "allowed": True, "reason": None})
-    receipt, _ = native_core(tmp_path, bucket, store, monkeypatch)
+    receipt, _ = native_core(tmp_path, bucket, store, monkeypatch, stack_cuts)
     events = []
     monkeypatch.setattr(nc, "upload_file", lambda path, prefix: events.append(("upload", path.name)))
     env = {"HOST": "H1", "P2_CAPTURE": "1", "BET2428_PROBE": "1", "BET2428_PROBE_ALL": "1",
            "BET2428_NATIVE_CORE_REFERENCE": NATIVE_CORE, "BET2428_NATIVE_EXPECTED_COMMIT": tpub.COMMIT,
-           "BET2428_NATIVE_UPLOAD_PREFIX": f"gs://theorem-build-io/{NATIVE_BUILD}/native-captures/pod"}
+           "BET2428_NATIVE_UPLOAD_PREFIX": f"gs://theorem-build-io/{NATIVE_BUILD}/native-captures/pod",
+           "BET2428_NATIVE_STACK_CUTS": str(native_core_stack_cuts(tmp_path))}
     return nc, capture, env, events, receipt
 
 
@@ -2571,11 +2586,53 @@ def test_native_checkpoint_records_the_published_core_attempt_and_uploads_no_arc
     receipt, downloads = native_core(tmp_path, bucket, store, monkeypatch)
     events = []
     monkeypatch.setattr(nc, "upload_file", lambda path, prefix: events.append((path.name, prefix)))
-    assert nc.checkpoint(capture, NATIVE_CORE, tpub.COMMIT, "gs://b/native") == receipt
+    assert nc.checkpoint(capture, NATIVE_CORE, tpub.COMMIT, "gs://b/native", str(native_core_stack_cuts(tmp_path))) == (
+        receipt)
     assert json.loads((capture / "before-native.json").read_text()) == receipt
     assert downloads == [NATIVE_CORE, NATIVE_HASHES]
     assert events == [(name, "gs://b/native") for name in ("core-complete.json", "core-sha256.txt", "before-native.json")]
     assert nc.GUARDED_ROWS[:4] == ("P2-R5", "P2-R5-bounded", "P2-R8", "P2-R9")
+
+
+def test_native_checkpoint_carries_the_core_stack_cuts(tmp_path, monkeypatch, bucket, store):
+    """Option A's rules (3) and (4) for the guarded rows: a core whose stack-cuts.json lists a stack cut is no full
+    pass, and a stack cut is no witness. The checkpoint reads the record that build.sh leaves at
+    BET2428_NATIVE_STACK_CUTS, with no further transfer, holds it to the published core-sha256.txt's digest and
+    records it in before-native.json; native-report.json and the reader give one `stack cut: <folder> <stem>` report
+    trigger each, before the commands' own, and capture_guarded exits 1 though every command is a witness. A receipt
+    whose list is not the published record is refused."""
+    cuts = {"schedule-probe": ["P2-R2-Conv"], "schedule-probe-gc": ["gc-full-Cumul.cap", "gc-full-Cumul.end"]}
+    nc, capture, env, events, receipt = native_runner(tmp_path, monkeypatch, bucket, store, cuts)
+    monkeypatch.setattr(nc, "execute", lambda root, folder, stem, env, command:
+                        write_native_witness(folder, stem, env, command))
+    assert nc.capture_guarded(tmp_path, capture, env) == 1
+    triggers = ["stack cut: schedule-probe P2-R2-Conv", "stack cut: schedule-probe-gc gc-full-Cumul.cap",
+                "stack cut: schedule-probe-gc gc-full-Cumul.end"]
+    before = json.loads((capture / "before-native.json").read_text())
+    assert before == receipt and before["stack_cuts"] == cuts
+    report = json.loads((capture / "native-report.json").read_text())
+    assert report["report_triggers"] == triggers
+    assert {r["classification"]["classification"] for r in report["commands"]} == {"witness"}
+    read = nc.read_capture(capture)
+    assert (read["core_stack_cuts"], read["report_triggers"]) == (cuts, triggers)
+    assert {r["classification"] for r in read["commands"]} == {"witness"}
+    names = set(nc.tp._manifest(capture / "native-raw-sha256.txt"))
+    (capture / "before-native.json").write_text(json.dumps({**before, "stack_cuts": NO_STACK_CUTS}))
+    nc.tp._write_hashes(capture, names, "native-raw-sha256.txt")
+    with pytest.raises(nc.tp.Refused, match=r"^stack-cuts\.json differs from core-sha256\.txt$"):
+        nc.read_capture(capture)
+
+
+def test_native_reader_reports_no_stack_cut_of_a_core_without_one(tmp_path, monkeypatch, bucket, store):
+    """A core whose stack-cuts.json lists none adds no trigger: a capture of witnesses exits 0, and the reader gives
+    the empty record."""
+    nc, capture, env, events, receipt = native_runner(tmp_path, monkeypatch, bucket, store)
+    monkeypatch.setattr(nc, "execute", lambda root, folder, stem, env, command:
+                        write_native_witness(folder, stem, env, command))
+    assert nc.capture_guarded(tmp_path, capture, env) == 0
+    read = nc.read_capture(capture)
+    assert (read["core_stack_cuts"], read["report_triggers"]) == (NO_STACK_CUTS, [])
+
 
 
 def _complete_change(field, value):
@@ -2619,6 +2676,16 @@ def _hashes_change(edit):
 
 
 ARCHIVE_LINE = re.compile(r"^[0-9a-f]{64}  /scratch/metarocq\.tar\.gz\n", re.M)
+STACK_CUT_LINE = re.compile(r"^[0-9a-f]{64}  /scratch/out/stack-cuts\.json\n", re.M)
+
+
+def _stack_cut_file(change):
+    """A fault that changes the stack-cuts.json build.sh left at BET2428_NATIVE_STACK_CUTS."""
+    def fault(store, env):
+        change(Path(env["BET2428_NATIVE_STACK_CUTS"]))
+    return fault
+
+
 NATIVE_CORE_FAULTS = {
     "unset": (lambda store, env: env.pop("BET2428_NATIVE_CORE_REFERENCE"), "missing or invalid core reference"),
     "not complete.json": (lambda store, env: env.update(BET2428_NATIVE_CORE_REFERENCE=NATIVE_CORE.replace(
@@ -2645,9 +2712,19 @@ NATIVE_CORE_FAULTS = {
     "archive line absent": (_hashes_change(lambda text: ARCHIVE_LINE.sub("", text)),
                             "core-sha256.txt lacks metarocq.tar.gz"),
     "duplicate archive line": (_hashes_change(lambda text: text + ARCHIVE_LINE.search(text).group()),
-                               "core-sha256.txt:6: duplicate path /scratch/metarocq.tar.gz"),
+                               "core-sha256.txt:7: duplicate path /scratch/metarocq.tar.gz"),
     "malformed line": (_hashes_change(lambda text: "not a SHA-256 line\n" + text),
                        "core-sha256.txt:1: malformed SHA-256 entry"),
+    "stack-cut record unset": (lambda store, env: env.pop("BET2428_NATIVE_STACK_CUTS"),
+                               "missing core stack-cut record"),
+    "stack-cut record absent": (_stack_cut_file(Path.unlink),
+                                "core stack-cut record unreadable (No such file or directory)"),
+    "stack-cut record of other bytes": (_stack_cut_file(lambda path: path.write_bytes(pr.stack_cut_bytes(
+        {**NO_STACK_CUTS, "schedule-probe": ["P2-R2-Conv"]}))), "stack-cuts.json differs from core-sha256.txt"),
+    "stack-cut record not listed": (_complete_change("files", lambda files: [
+        f for f in files if f != "stack-cuts.json"]), f"{NATIVE_CORE}: attempt core1 lists no stack-cuts.json"),
+    "stack-cut line absent": (_hashes_change(lambda text: STACK_CUT_LINE.sub("", text)),
+                              "core-sha256.txt lacks stack-cuts.json"),
 }
 
 
@@ -3085,14 +3162,29 @@ UNGUARDED = {"P2-R1", "P2-R2", "P2-R3", "P2-R4a", "P2-R4b-direct", "P2-R4b-neste
 
 
 #: A stand-in schedule_probe.exe for the Makefile's actual recipes, never the checker: it appends its row, its problem
-#: and the soft and hard stack it runs at (`ulimit -Ss`, `ulimit -Hs`, in KiB) to $CALLS; it exits 1 as $FAILING_ROW
-#: and 2 for a BET2428_CAPTURE_SHORT_STEPS that the real harness refuses at startup, and prints its answer otherwise.
+#: and the soft and hard stack it runs at (`ulimit -Ss`, `ulimit -Hs`, in KiB) to $CALLS. For each ROW/PB/OBS[/EXIT]
+#: word of $OVERFLOW that names its row, its problem and its observation (`on` under BET2428_PROBE=1, `off` without
+#: it), it writes $OVERFLOW_LINE to its stderr, then exits EXIT (2 when absent), or goes on when EXIT is 0. It exits
+#: $FAILING_EXIT (1 when unset) as $FAILING_ROW and 2 for a BET2428_CAPTURE_SHORT_STEPS that the real harness refuses
+#: at startup, and prints its answer otherwise.
 PROBE_STAND_IN = (
     '#!/bin/bash\nprintf "%s %s %s %s\\n" "$1" "$2" "$(ulimit -Ss)" "$(ulimit -Hs)" >> "$CALLS"\n'
-    '[ "$1" = "$FAILING_ROW" ] && exit 1\n'
+    'observation=off; [ "${BET2428_PROBE-}" = 1 ] && observation=on\n'
+    'for word in ${OVERFLOW-}; do\n'
+    '  IFS=/ read -r row pb obs code <<< "$word"\n'
+    '  if [ "$row/$pb/$obs" = "$1/$2/$observation" ]; then\n'
+    '    printf "%s\\n" "$OVERFLOW_LINE" >&2; [ "${code:-2}" = 0 ] || exit "${code:-2}"\n'
+    '  fi\ndone\n'
+    '[ "$1" = "$FAILING_ROW" ] && exit "${FAILING_EXIT-1}"\n'
     'if [ "${BET2428_CAPTURE_SHORT_STEPS+set}" = set ]; then\n'
     '  case "${BET2428_CAPTURE-}/$BET2428_CAPTURE_SHORT_STEPS" in 1/0|1/1000000) ;; *) exit 2 ;; esac\n'
     'fi\nprintf "%s %s answered\\n" "$1" "$2"\n')
+
+#: A stand-in timeout for `capture-gc` that kills nothing: it appends its first argument to $TIMEOUTS, requires
+#: --foreground and runs the command; a command that exits 0 gives 124 for any limit but $GC_END, as a real cap run
+#: ends, and one that fails ended before its limit, so its exit is timeout's.
+TIMEOUT_STAND_IN = ('#!/bin/bash\nprintf "%s\\n" "$1" >> "$TIMEOUTS"\n[ "$1" = --foreground ] || exit 99\n'
+                    'limit=$3\nshift 3\n"$@"\nrc=$?\n[ "$limit" = "$GC_END" ] || [ $rc != 0 ] || rc=124\nexit $rc\n')
 
 
 def _script(path, text):
@@ -3101,9 +3193,9 @@ def _script(path, text):
 
 
 def _make_value(folder, variable):
-    """``variable`` of the Makefile in ``folder``, as make expands it."""
+    """``variable`` of the Makefile in ``folder``, as make expands it, on one line."""
     return subprocess.run(["make", "-s", "--no-print-directory", "-C", str(folder), "--eval",
-                           f'bet2428-value: ; @printf "%s\\n" $({variable})', "bet2428-value"],
+                           f'bet2428-value: ; @printf "%s\\n" "$({variable})"', "bet2428-value"],
                           capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, check=True).stdout
 
 
@@ -3197,29 +3289,29 @@ def test_capture_runs_every_native_command_at_the_grade_stack(tmp_path):
     calls = (tmp_path / "calls").read_text().splitlines()
     kib = str(nc.STACK_BYTES // 1024)
     assert calls and {tuple(call.split()[2:]) for call in calls} == {(kib, kib)}
-    stems = pr.read_capture_limits(out)
+    limits = pr.read_capture_limits(out)
+    stems = limits.native
     assert stems == sorted({path.name.removesuffix(".exit") for path in out.glob("*.exit")} - {"tiny"})
     assert len(stems) == len(calls)
+    assert limits.stack_cuts == [] and (out / "stack-cuts.txt").read_bytes() == b""
     assert {(out / f"{stem}.limits.txt").read_text() for stem in stems} == {CAPTURE_LIMITS}
     refused = [stem for stem in stems if (out / f"{stem}.exit").read_text() != "0\n"]
     assert refused and all(stem.startswith("short-steps-") and not (out / f"{stem}.stdout").read_bytes()
                            for stem in refused)
     lines = (out / "commands.txt").read_text().splitlines()
     assert _rerun(lines[1:], folder, out, env) == calls
-    assert pr.read_capture_limits(out) == stems
+    assert pr.read_capture_limits(out) == limits
 
 
 def test_capture_gc_runs_every_native_command_at_the_grade_stack(tmp_path):
     """BET-59's condition 2 for `capture-gc`: the Makefile's actual recipe from harness_env's unlimited stack, with
-    PROBE_STAND_IN and a stand-in timeout that kills nothing: it requires --foreground, runs the command and gives 124
-    for any limit but GC_LIMIT, as a real cap run ends. Each mode's end and cap run at both problems runs inside its
-    timeout at native_capture.STACK_BYTES soft and hard, with its hash-bound limits file, and the recipe's exit policy
-    (end 0, cap 124) holds; each line of commands.txt, run again, makes the same call at the same stack and writes the
-    same limits file. A cap run's limits file at the unlimited stack is refused by name."""
+    PROBE_STAND_IN and TIMEOUT_STAND_IN, a timeout that kills nothing. Each mode's end and cap run at both problems
+    runs inside its timeout at native_capture.STACK_BYTES soft and hard, with its hash-bound limits file, and the
+    recipe's exit policy (end 0, cap 124) holds; each line of commands.txt, run again, makes the same call at the same
+    stack and writes the same limits file. A cap run's limits file at the unlimited stack is refused by name."""
     from schedule_probe import native_capture as nc
     folder, bin_dir = _capture_tree(tmp_path)
-    _script(bin_dir / "timeout", '#!/bin/bash\nprintf "%s\\n" "$1" >> "$TIMEOUTS"\n[ "$1" = --foreground ] || exit 99\n'
-                                 'limit=$3\nshift 3\n"$@"\nrc=$?\n[ "$limit" = "$GC_END" ] || rc=124\nexit $rc\n')
+    _script(bin_dir / "timeout", TIMEOUT_STAND_IN)
     out, timeouts = tmp_path / "out", tmp_path / "timeouts"
     env = _native_env(tmp_path, bin_dir, TIMEOUTS=str(timeouts), GC_END=_make_value(folder, "GC_LIMIT").strip())
     done = _make_at_harness_stack(folder, env, "capture-gc", f"GC_CAPTURE_DIR={out}")
@@ -3228,15 +3320,17 @@ def test_capture_gc_runs_every_native_command_at_the_grade_stack(tmp_path):
     kib = str(nc.STACK_BYTES // 1024)
     assert calls and {tuple(call.split()[2:]) for call in calls} == {(kib, kib)}
     assert timeouts.read_text().splitlines() == ["--foreground"] * len(calls)
-    stems = pr.read_capture_limits(out)
+    limits = pr.read_capture_limits(out)
+    stems = limits.native
     assert stems == sorted(path.name.removesuffix(".exit") for path in out.glob("*.exit"))
     assert len(stems) == len(calls)
+    assert limits.stack_cuts == [] and (out / "stack-cuts.txt").read_bytes() == b""
     assert {(out / f"{stem}.limits.txt").read_text() for stem in stems} == {CAPTURE_LIMITS}
     assert {(stem.rsplit(".", 1)[1], (out / f"{stem}.exit").read_text()) for stem in stems} == {
         ("end", "0\n"), ("cap", "124\n")}
     lines = (out / "commands.txt").read_text().splitlines()
     assert _rerun(lines, folder, out, env) == calls
-    assert pr.read_capture_limits(out) == stems
+    assert pr.read_capture_limits(out) == limits
     cap = next(stem for stem in stems if stem.endswith(".cap"))
     _listed(out, f"{cap}.limits.txt", b"stack_soft_bytes=unlimited\nstack_hard_bytes=unlimited\n")
     with pytest.raises(pr.Refused, match=rf"^{re.escape(cap)}: "):
@@ -3321,7 +3415,7 @@ def test_capture_limits_refuse_by_stem(tmp_path, capture_folder, case):
     capture = tmp_path / "capture"
     shutil.copytree(capture_folder, capture)
     if case == "grade stack":
-        stems = pr.read_capture_limits(capture)
+        stems = pr.read_capture_limits(capture).native
         assert {"P2-R1-Conv", "P2-R1-Conv.off", "short-steps-capture-empty-Conv", "tiny"} & set(stems) == {
             "P2-R1-Conv", "P2-R1-Conv.off", "short-steps-capture-empty-Conv"}
         return
@@ -3330,6 +3424,242 @@ def test_capture_limits_refuse_by_stem(tmp_path, capture_folder, case):
     change(capture, f"{stem}.limits.txt")
     with pytest.raises(pr.Refused, match=rf"^{re.escape(stem)}(\.limits\.txt)?: "):
         pr.read_capture_limits(capture)
+
+
+def _capture_run(tmp_path, target, out, **names):
+    """make ``target``, `capture` or `capture-gc`, of the Makefile's actual recipe into ``out``, from harness_env's
+    stack, in a _capture_tree under ``tmp_path`` with PROBE_STAND_IN, a rocq that succeeds and TIMEOUT_STAND_IN, and
+    with $OVERFLOW_LINE probe_read.STACK_OVERFLOW_LINE and ``names`` (OVERFLOW, OVERFLOW_LINE, FAILING_ROW,
+    FAILING_EXIT) in its environment. Returns make's result."""
+    folder, bin_dir = _capture_tree(tmp_path)
+    _script(bin_dir / "rocq", "#!/bin/bash\nexit 0\n")
+    _script(bin_dir / "timeout", TIMEOUT_STAND_IN)
+    names = {"OVERFLOW_LINE": pr.STACK_OVERFLOW_LINE, **names}
+    env = _native_env(tmp_path, bin_dir, TIMEOUTS=str(tmp_path / "timeouts"),
+                      GC_END=_make_value(folder, "GC_LIMIT").strip(), **names)
+    directory = "GC_CAPTURE_DIR" if target == "capture-gc" else "CAPTURE_DIR"
+    return _make_at_harness_stack(folder, env, target, f"{directory}={out}")
+
+
+def _raw_names(capture):
+    """The names of the files that ``capture``'s raw-sha256.txt lists."""
+    return {line.split("  ", 1)[1].rsplit("/", 1)[1] for line in (capture / "raw-sha256.txt").read_text().splitlines()}
+
+
+def test_stack_overflow_line_has_one_owner(tmp_path):
+    """probe_read.STACK_OVERFLOW_LINE is OCaml's line for an uncaught Stack_overflow, the one text of a stack cut:
+    classify_portfolio_row's for a guarded command and the Makefile's STACK_OVERFLOW_LINE, which `capture` and
+    `capture-gc` match. stack_overflow finds it only as a whole line of standard error: P2-R9's real overflow holds it,
+    and so does a stream that ends with it; another exception's name, a longer line or a line with a trailing space
+    does not."""
+    folder, _ = _capture_tree(tmp_path)
+    assert _make_value(folder, "STACK_OVERFLOW_LINE") == pr.STACK_OVERFLOW_LINE + "\n"
+    assert pr.STACK_OVERFLOW_LINE == "Fatal error: exception Stack overflow"
+    assert pr.stack_overflow(P2_R9_STACK_OVERFLOW)
+    assert pr.stack_overflow("BET2428-PROBE {}\n" + pr.STACK_OVERFLOW_LINE)
+    for text in ("Fatal error: exception Stack_overflow\n", "E: " + pr.STACK_OVERFLOW_LINE + "\n",
+                 pr.STACK_OVERFLOW_LINE + " \n", pr.STACK_OVERFLOW_LINE + ".\n", ""):
+        assert not pr.stack_overflow(text)
+    result = pr.classify_portfolio_row("P2-R9", "Conv", "", "Fatal error: exception Stack_overflow\n", 2)
+    assert result["cut_kind"] is None
+
+
+#: SETTINGS of `capture`'s startup controls, in the recipe's order.
+SHORT_STEPS_SETTINGS = ("unset", "empty", "zero", "positive", "negative", "minus-zero", "fractional", "nan",
+                        "infinite", "malformed", "overflow")
+#: Each stack cut of `capture` and `capture-gc` (option A under plan v70): the target, PROBE_STAND_IN's $OVERFLOW,
+#: and the stems that stack-cuts.txt lists, in the order the recipe ran them.
+STACK_CUTS = {
+    "row": ("capture", "P2-R2/Conv/on", ["P2-R2-Conv"]),
+    "off twin": ("capture", "P2-R2/Conv/off", ["P2-R2-Conv.off"]),
+    "row and off twin": ("capture", "P2-R2/Conv/on P2-R2/Conv/off", ["P2-R2-Conv", "P2-R2-Conv.off"]),
+    "bounded-entry rows": ("capture", "B14/Conv/off B01/Cumul/on", ["B01-Cumul", "B14-Conv.off"]),
+    "startup controls": ("capture", "P2-R1/Cumul/off", ["P2-R1-Cumul.off", *(
+        f"short-steps-{mode}-{setting}-Cumul.off" for mode in ("capture", "without-capture")
+        for setting in SHORT_STEPS_SETTINGS)]),
+    "identity and sampling": ("capture", "identity/Conv/on sampling-fail/Cumul/on",
+                              ["identity-Conv", "sampling-fail-Cumul"]),
+    "GC end and cap run": ("capture-gc", "gc-full/Cumul/on", ["gc-full-Cumul.end", "gc-full-Cumul.cap"]),
+}
+
+
+@pytest.mark.parametrize("case", STACK_CUTS)
+def test_capture_stack_overflow_is_a_listed_stack_cut(tmp_path, case):
+    """Option A's rules (1) and (2) (plan v70: "A stack overflow in any native row is a cut of kind stack"): a native
+    command of `capture` or `capture-gc` that exits 2 with OCaml's exact line in its stderr does not fail the recipe,
+    whatever its kind: a row, its off twin or both, a bounded-entry row, every startup control, the refused ones
+    included, identity, sampling, a GC end and cap run. Its stem is in stack-cuts.txt, in the order it ran; its
+    stdout, stderr, exit and limits file at the grade stack are kept and hashed in raw-sha256.txt, as the list is, and
+    read_capture_limits returns the list. Parity: a pair with a cut compares no stdout, since a cut has no witness (a
+    cut row's empty stdout is not its twin's answer), and only a twin that is not cut must have an empty stderr."""
+    target, overflow, cuts = STACK_CUTS[case]
+    out = tmp_path / "out"
+    done = _capture_run(tmp_path, target, out, OVERFLOW=overflow)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (out / "stack-cuts.txt").read_text().splitlines() == cuts
+    limits = pr.read_capture_limits(out)
+    assert limits.stack_cuts == sorted(cuts) and set(cuts) <= set(limits.native)
+    raw = _raw_names(out)
+    assert "stack-cuts.txt" in raw
+    for stem in cuts:
+        assert (out / f"{stem}.exit").read_text() == "2\n"
+        assert (out / f"{stem}.stderr").read_text() == pr.STACK_OVERFLOW_LINE + "\n"
+        assert (out / f"{stem}.stdout").read_text() == ""
+        assert (out / f"{stem}.limits.txt").read_text() == CAPTURE_LIMITS
+        assert {stem + suffix for suffix in (".stdout", ".stderr", ".exit", ".limits.txt")} <= raw
+        twin = stem.removesuffix(".off") if stem.endswith(".off") else stem + ".off"
+        if not stem.startswith("short-steps-") and (out / f"{twin}.exit").is_file() and twin not in cuts:
+            assert (out / f"{twin}.exit").read_text() == "0\n" and (out / f"{twin}.stdout").read_text()
+
+
+#: Each failure that is no stack cut: the target, PROBE_STAND_IN's environment, make's exit, and what stack-cuts.txt
+#: lists.
+NOT_STACK_CUTS = {
+    "exit 2 without the line": ("capture", {"FAILING_ROW": "P2-R2", "FAILING_EXIT": "2"}, 2, []),
+    "another exception's name": ("capture", {"OVERFLOW": "P2-R2/Conv/on",
+                                             "OVERFLOW_LINE": "Fatal error: exception Stack_overflow"}, 2, []),
+    "the line inside a longer line": ("capture", {"OVERFLOW": "P2-R2/Conv/on",
+                                                  "OVERFLOW_LINE": "E: Fatal error: exception Stack overflow"}, 2, []),
+    "the line in a row that exits 0": ("capture", {"OVERFLOW": "P2-R2/Conv/on/0"}, 0, []),
+    "the line in an off twin that exits 0": ("capture", {"OVERFLOW": "P2-R2/Conv/off/0"}, 2, []),
+    "the off twin of a cut row with stderr": ("capture", {"OVERFLOW": "P2-R2/Conv/on P2-R2/Conv/off/0"}, 2,
+                                              ["P2-R2-Conv"]),
+    "GC exit 2 without the line": ("capture-gc", {"FAILING_ROW": "gc-full", "FAILING_EXIT": "2"}, 2, []),
+    "GC another text": ("capture-gc", {"OVERFLOW": "gc-full/Conv/on",
+                                       "OVERFLOW_LINE": "Fatal error: exception Stack overflow."}, 2, []),
+}
+
+
+@pytest.mark.parametrize("case", NOT_STACK_CUTS)
+def test_capture_failure_without_the_overflow_line_fails_as_before(tmp_path, case):
+    """Option A's rule (1): only a native command that exits nonzero with OCaml's exact line as a whole line of its
+    stderr is a stack cut. Exit 2 without it, with another exception's name, with the line inside a longer line, or a
+    GC run's other text fails the recipe as before; the line in a row that exits 0 is no cut, and the row passes as
+    before; in an off twin that exits 0 it fails parity's empty stderr as before, a cut row's twin included. No such
+    command is listed, and read_capture_limits reads each folder, the failed ones included."""
+    target, names, code, cuts = NOT_STACK_CUTS[case]
+    out = tmp_path / "out"
+    done = _capture_run(tmp_path, target, out, **names)
+    assert done.returncode == code, done.stdout + done.stderr
+    assert (out / "stack-cuts.txt").read_text().splitlines() == cuts
+    assert pr.read_capture_limits(out).stack_cuts == cuts
+
+
+@pytest.fixture(scope="module")
+def stack_cut_folder(tmp_path_factory):
+    """One `capture` folder of the actual recipe with one stack cut, P2-R2-Conv, and P2-R2-Cumul, whose stderr holds
+    the line although it exits 0 (no cut); each refusal case changes a copy."""
+    tmp_path = tmp_path_factory.mktemp("stack-cut")
+    out = tmp_path / "out"
+    done = _capture_run(tmp_path, "capture", out, OVERFLOW="P2-R2/Conv/on P2-R2/Cumul/on/0")
+    assert done.returncode == 0, done.stdout + done.stderr
+    return out
+
+
+#: Each refusal of read_capture_limits's stack-cut rule: the stem or file it names, and the change it refuses.
+STACK_CUT_REFUSALS = {
+    "a cut without its limits file": ("P2-R2-Conv", lambda capture: _absent(capture, "P2-R2-Conv.limits.txt")),
+    "a cut at 8 MiB": ("P2-R2-Conv", lambda capture: _listed(capture, "P2-R2-Conv.limits.txt", CAPTURE_LIMITS.replace(
+        "stack_soft_bytes=17179869184", "stack_soft_bytes=8388608").encode())),
+    "an unlisted overflow": ("P2-R2-Conv", lambda capture: _listed(capture, "stack-cuts.txt", b"")),
+    "a listed stem without the line": ("P2-R3-Conv", lambda capture: _listed(
+        capture, "stack-cuts.txt", b"P2-R2-Conv\nP2-R3-Conv\n")),
+    "a listed stem that exits 0": ("P2-R2-Cumul", lambda capture: _listed(
+        capture, "stack-cuts.txt", b"P2-R2-Conv\nP2-R2-Cumul\n")),
+    "a cut whose line is gone": ("P2-R2-Conv", lambda capture: _listed(capture, "P2-R2-Conv.stderr", b"")),
+    "a stem listed twice": ("P2-R2-Conv", lambda capture: _listed(
+        capture, "stack-cuts.txt", b"P2-R2-Conv\nP2-R2-Conv\n")),
+    "tiny listed": ("tiny", lambda capture: _listed(capture, "stack-cuts.txt", b"P2-R2-Conv\ntiny\n")),
+    "a guarded row listed": ("P2-R5-Conv", lambda capture: _listed(
+        capture, "stack-cuts.txt", b"P2-R2-Conv\nP2-R5-Conv\n")),
+    "the list not in raw-sha256.txt": ("stack-cuts.txt", lambda capture: _unlisted(capture, "stack-cuts.txt")),
+    "the list absent": ("stack-cuts.txt", lambda capture: _absent(capture, "stack-cuts.txt")),
+    "the list of other bytes": ("stack-cuts.txt", lambda capture: (capture / "stack-cuts.txt").write_text("")),
+    "the list without its last newline": ("stack-cuts.txt", lambda capture: _listed(
+        capture, "stack-cuts.txt", b"P2-R2-Conv")),
+    "an empty line": ("stack-cuts.txt", lambda capture: _listed(capture, "stack-cuts.txt", b"P2-R2-Conv\n\n")),
+}
+
+
+@pytest.mark.parametrize("case", ["consistent", *STACK_CUT_REFUSALS])
+def test_capture_stack_cuts_refuse_by_stem(tmp_path, stack_cut_folder, case):
+    """Option A's rule (2) in read_capture_limits over a copy of a `capture` folder with one stack cut: every stem of
+    stack-cuts.txt is a native command that exits nonzero with the line in its stderr, every such command is listed,
+    once, and a cut still needs its hash-bound limits file at the grade stack; the list itself is one stem per line,
+    hash-bound in raw-sha256.txt. Each refusal names the stem, or stack-cuts.txt."""
+    capture = tmp_path / "capture"
+    shutil.copytree(stack_cut_folder, capture)
+    if case == "consistent":
+        limits = pr.read_capture_limits(capture)
+        assert limits.stack_cuts == ["P2-R2-Conv"] and "P2-R2-Cumul" in limits.native
+        assert pr.STACK_OVERFLOW_LINE in (capture / "P2-R2-Cumul.stderr").read_text()
+        return
+    name, change = STACK_CUT_REFUSALS[case]
+    change(capture)
+    with pytest.raises(pr.Refused, match=rf"^{re.escape(name)}(\.limits\.txt|:\d+)?: "):
+        pr.read_capture_limits(capture)
+
+
+#: The core stack-cut record of no cut.
+NO_STACK_CUTS = {"schedule-probe": [], "schedule-probe-gc": []}
+
+
+def test_core_stack_cut_record_lists_both_folders_cuts(tmp_path, capsys):
+    """Option A's rules (3) and (4): write_stack_cuts, which build.sh's P2 python-checks runs over $OUT after both
+    captures, reads each folder with read_capture_limits and writes the core's stack-cuts.json, every stack cut of
+    both folders by name, in stack_cut_bytes's one form; it prints one `stack cut: <folder> <stem>` report trigger
+    each (stack_cut_triggers), and read_core_stack_cuts reads those bytes back. A folder the reader refuses leaves no
+    record."""
+    out = tmp_path / "out"
+    done = _capture_run(tmp_path / "capture", "capture", out / "schedule-probe", OVERFLOW="P2-R2/Conv/on B01/Cumul/off")
+    assert done.returncode == 0, done.stdout + done.stderr
+    done = _capture_run(tmp_path / "capture-gc", "capture-gc", out / "schedule-probe-gc", OVERFLOW="gc-full/Cumul/on")
+    assert done.returncode == 0, done.stdout + done.stderr
+    expected = {"schedule-probe": ["B01-Cumul.off", "P2-R2-Conv"],
+                "schedule-probe-gc": ["gc-full-Cumul.cap", "gc-full-Cumul.end"]}
+    assert pr.write_stack_cuts(out) == expected
+    data = (out / "stack-cuts.json").read_bytes()
+    assert data == pr.stack_cut_bytes(expected) == (json.dumps(expected, indent=2, sort_keys=True) + "\n").encode()
+    assert pr.read_core_stack_cuts(data) == expected
+    triggers = ["stack cut: schedule-probe B01-Cumul.off", "stack cut: schedule-probe P2-R2-Conv",
+                "stack cut: schedule-probe-gc gc-full-Cumul.cap", "stack cut: schedule-probe-gc gc-full-Cumul.end"]
+    assert capsys.readouterr().out.splitlines() == triggers == pr.stack_cut_triggers(expected)
+    assert pr.stack_cut_triggers(NO_STACK_CUTS) == []
+    (out / "stack-cuts.json").unlink()
+    _listed(out / "schedule-probe-gc", "stack-cuts.txt", b"gc-full-Cumul.end\n")
+    with pytest.raises(pr.Refused, match=r"^gc-full-Cumul\.cap: "):
+        pr.write_stack_cuts(out)
+    assert not (out / "stack-cuts.json").exists()
+
+
+#: Each stack-cuts.json that read_core_stack_cuts refuses, made at call time.
+STACK_CUT_RECORD_FAULTS = {
+    "empty": lambda: b"",
+    "no folder": lambda: b"{}\n",
+    "not JSON": lambda: b"not json\n",
+    "not UTF-8": lambda: b"\xff\n",
+    "another layout": lambda: (json.dumps(NO_STACK_CUTS) + "\n").encode(),
+    "one folder": lambda: pr.stack_cut_bytes({"schedule-probe": []}),
+    "a third folder": lambda: pr.stack_cut_bytes({**NO_STACK_CUTS, "schedule-probe-timeout": []}),
+    "unsorted": lambda: pr.stack_cut_bytes({**NO_STACK_CUTS, "schedule-probe": ["P2-R2-Conv", "B01-Cumul"]}),
+    "duplicate": lambda: pr.stack_cut_bytes({**NO_STACK_CUTS, "schedule-probe": ["P2-R2-Conv", "P2-R2-Conv"]}),
+    "not a string": lambda: pr.stack_cut_bytes({**NO_STACK_CUTS, "schedule-probe": [1]}),
+    "an empty stem": lambda: pr.stack_cut_bytes({**NO_STACK_CUTS, "schedule-probe": [""]}),
+    "a path": lambda: pr.stack_cut_bytes({**NO_STACK_CUTS, "schedule-probe": ["../P2-R2-Conv"]}),
+    "not a list": lambda: pr.stack_cut_bytes({**NO_STACK_CUTS, "schedule-probe": "P2-R2-Conv"}),
+    "not an object": lambda: pr.stack_cut_bytes([]),
+}
+
+
+@pytest.mark.parametrize("case", ["no cut", *STACK_CUT_RECORD_FAULTS])
+def test_core_stack_cut_record_has_one_form(case):
+    """read_core_stack_cuts reads only stack_cut_bytes's form of both folders' sorted, duplicate-free stem lists, and
+    refuses any other stack-cuts.json by that name."""
+    if case == "no cut":
+        assert pr.read_core_stack_cuts(pr.stack_cut_bytes(NO_STACK_CUTS)) == NO_STACK_CUTS
+        return
+    with pytest.raises(pr.Refused, match=r"^stack-cuts\.json: "):
+        pr.read_core_stack_cuts(STACK_CUT_RECORD_FAULTS[case]())
 
 
 def test_format5_folders_keep_their_contract_without_limits():
@@ -3359,10 +3689,10 @@ def format6_folder(*, gc=False):
 
 def test_format6_capture_limits():
     """H1's P2 python-checks node (build.sh) over the build's own `capture` and `capture-gc` folders: every native
-    command ran at the grade runner's stack, recorded in its hash-bound limits file, and tiny.v's rocq compile has
-    none (read_capture_limits)."""
+    command ran at the grade runner's stack, recorded in its hash-bound limits file, tiny.v's rocq compile has none,
+    and the stack-cut list names exactly the commands that overflowed (read_capture_limits)."""
     for gc in (False, True):
-        assert pr.read_capture_limits(format6_folder(gc=gc))
+        assert pr.read_capture_limits(format6_folder(gc=gc)).native
 
 
 def test_native_guarded_capture_manifest_and_fixture_inputs():

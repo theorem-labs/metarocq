@@ -1544,7 +1544,8 @@ def test_p2_runs_exact_comparison_named_targets_both_captures_and_format6_checks
         'make() { echo "PROBE=$BET2428_PROBE ALL=$BET2428_PROBE_ALL make $*" >> "$OUT/calls"; }\n'
         'p1_run() { echo "$*" >> "$OUT/calls"; P1_RC=0; '
         'if [ "$1" = python-checks ]; then printf "%s\\n%s\\n" "$BET2428_FORMAT6_CAPTURE" '
-        '"$BET2428_FORMAT6_GC_CAPTURE" > "$OUT/capture-env"; fi; }\n'
+        '"$BET2428_FORMAT6_GC_CAPTURE" > "$OUT/capture-env"; fi; '
+        'if [ "$1" = stack-cuts ]; then printf "%s\\n" "$PYTHONPATH" > "$OUT/stack-cuts-env"; fi; }\n'
         f"step() {{\n{steps}\n}}\nstep\n"
     )
     done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30,
@@ -1579,8 +1580,60 @@ def test_p2_runs_exact_comparison_named_targets_both_captures_and_format6_checks
         "bench/test_p2_measure.py::test_outcome_rows bench/test_extraction_compare.py::test_compare_exact_rows")
     assert (tmp_path / "capture-env").read_text().splitlines() == [
         f"{tmp_path}/schedule-probe", f"{tmp_path}/schedule-probe-gc"]
-    # No guarded native row runs before core publication: these eight are main's commands up to the core checks.
-    assert len(calls) == 8
+    # After those checks, the core's stack-cut record of both folders, with this tree's bench on PYTHONPATH.
+    assert calls[8] == ("stack-cuts uv run --no-project python -c import sys, probe_read; "
+                        f"probe_read.write_stack_cuts(sys.argv[1]) {tmp_path}")
+    assert (tmp_path / "stack-cuts-env").read_text() == f"{os.getcwd()}/bench\n"
+    # No guarded native row runs before core publication: these nine are main's commands up to the core checks.
+    assert len(calls) == 9
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_p2_python_checks_record_and_report_each_stack_cut(tmp_path, refused):
+    """Option A's rules (3) and (4) in build.sh: once the format-6 Python checks pass, the P2 python-checks phase runs
+    probe_read.write_stack_cuts over $OUT through p1_run, with this tree's bench on PYTHONPATH and uv here a script
+    that runs this Python. Over the Makefile's actual `capture` and `capture-gc` folders, each with a stack cut, it
+    writes the core's stack-cuts.json, both folders' cuts by name, prints one `stack cut: <folder> <stem>` report
+    trigger each into build.log (main's output) and passes. A list the reader refuses fails the phase with 38 and
+    leaves no record."""
+    import probe_read as pr
+    import test_probe_read as tpr
+
+    out = tmp_path / "out"
+    (out / "p1-checks").mkdir(parents=True)
+    done = tpr._capture_run(tmp_path / "capture", "capture", out / "schedule-probe", OVERFLOW="P2-R2/Conv/on")
+    assert done.returncode == 0, done.stdout + done.stderr
+    done = tpr._capture_run(tmp_path / "capture-gc", "capture-gc", out / "schedule-probe-gc",
+                            OVERFLOW="gc-full/Cumul/on")
+    assert done.returncode == 0, done.stdout + done.stderr
+    if refused:
+        tpr._listed(out / "schedule-probe", "stack-cuts.txt", b"")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    tpr._script(bin_dir / "uv", '#!/bin/bash\n[ "$1 $2 $3" = "run --with pytest" ] && exit 0\n'
+                                '[ "$1 $2 $3" = "run --no-project python" ] || exit 97\n'
+                                f'shift 3\nexec {shlex.quote(sys.executable)} "$@"\n')
+    branch = _block(script("build.sh"), "    phase python-checks\n", "    else\n    BET2428_BASE_ARCHIVE")
+    program = (f"set -uo pipefail\n{_functions()}\nphase() {{ echo \"phase $1\"; }}\n"
+               f"OUT={shlex.quote(str(out))} P2_CAPTURE=1\n"
+               f'step() {{\n{branch}    fi\n    [ "$P1_RC" = 0 ] || return 38\n}}\nstep\n')
+    done = subprocess.run(["bash", "-c", program], cwd=BENCH.parent, capture_output=True, text=True, timeout=60,
+                          stdin=subprocess.DEVNULL,
+                          env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "PYTHONDONTWRITEBYTECODE": "1"})
+    triggers = [line for line in done.stdout.splitlines() if line.startswith("stack cut: ")]
+    commands = (out / "p1-checks/commands.tsv").read_text().splitlines()
+    assert [line.split("\t")[:2] for line in commands] == [
+        ["python-checks", "0"], ["stack-cuts", "1" if refused else "0"]]
+    if refused:
+        assert done.returncode == 38, done.stdout + done.stderr
+        assert "P2-R2-Conv: a stack overflow" in (out / "p1-checks/stack-cuts.log").read_text()
+        assert triggers == [] and not (out / "stack-cuts.json").exists()
+        return
+    assert done.returncode == 0, done.stdout + done.stderr
+    expected = {"schedule-probe": ["P2-R2-Conv"], "schedule-probe-gc": ["gc-full-Cumul.cap", "gc-full-Cumul.end"]}
+    assert (out / "stack-cuts.json").read_bytes() == pr.stack_cut_bytes(expected)
+    assert triggers == ["stack cut: schedule-probe P2-R2-Conv", "stack cut: schedule-probe-gc gc-full-Cumul.cap",
+                        "stack cut: schedule-probe-gc gc-full-Cumul.end"]
 
 
 @pytest.mark.parametrize("main_rc", [0, 38])
@@ -1589,7 +1642,8 @@ def test_p2_publishes_full_capture_artifacts_or_retains_failure(tmp_path, main_r
     out, src = tmp_path / "out", tmp_path / "src"
     (src / "metarocq/safechecker-plugin/src").mkdir(parents=True)
     out.mkdir()
-    artifacts = ["schedule-probe/P2-R5-Conv.stderr", "schedule-probe-gc/gc-Conv.stderr",
+    artifacts = ["schedule-probe/P2-R5-Conv.stderr", "schedule-probe/stack-cuts.txt",
+                 "schedule-probe-gc/gc-Conv.stderr", "schedule-probe-gc/stack-cuts.txt", "stack-cuts.json",
                  "p1-checks/required-quotation.exit", "extraction-clean/pCUICSafeReduceEtaBridge.ml",
                  "extraction-clean/inventory.json", "extraction-comparison.json", "extraction-inputs.txt",
                  "changed-files.txt", "gt-checkpoint/restore.exit"]
@@ -1812,6 +1866,7 @@ def _p2_work(tmp_path, main_body, *, publish_rc=0, native_rc=0, opam_rc=0):
     (out / "extraction-clean/inventory.json").write_text("retained evidence\n")
     (out / "schedule-probe").mkdir()
     (out / "schedule-probe/raw-sha256.txt").write_text("earlier capture hashes\n")
+    (out / "stack-cuts.json").write_text("the core's stack-cut record\n")
     program = (
         f"set -uo pipefail\n{STACK_START}{_functions()}\n"
         'phase() { echo "phase $1" >> "$OUT/events"; }\n'
@@ -1821,7 +1876,8 @@ def _p2_work(tmp_path, main_body, *, publish_rc=0, native_rc=0, opam_rc=0):
         'sha256sum() { printf "%064d  %s\\n" 0 "$1"; }\n'
         'make() { echo "make $* PROBE=${BET2428_PROBE-} ALL=${BET2428_PROBE_ALL-} '
         'PREFIX=${BET2428_NATIVE_UPLOAD_PREFIX-} CORE=${BET2428_NATIVE_CORE_REFERENCE-} '
-        f'COMMIT=${{BET2428_NATIVE_EXPECTED_COMMIT-}} PWD=$PWD" >> "$OUT/events"; {ENV_RECORD} > "$OUT/env-$3"; '
+        f'COMMIT=${{BET2428_NATIVE_EXPECTED_COMMIT-}} STACK_CUTS=${{BET2428_NATIVE_STACK_CUTS-}} PWD=$PWD" '
+        f'>> "$OUT/events"; {ENV_RECORD} > "$OUT/env-$3"; '
         f'[ "$3" = capture-guarded ] && return {native_rc}; return 0; }}\n'
         'uv() { echo "uv $*" >> "$OUT/events"; }\n'
         f"{_opam(opam_rc)}main() {{\n{main_body}\n}}\n"
@@ -1927,9 +1983,10 @@ def test_p2_post_publication_phases_without_the_harness_environment_run_no_make(
 @pytest.mark.parametrize("native_rc", [0, 1, 124, 137])
 def test_p2_guarded_rows_follow_core_publication_and_keep_its_exit(tmp_path, native_rc):
     """The guarded runner starts only after the core attempt is published: from the source tree, under observation,
-    with the native prefix, that attempt's complete.json and the build's commit, once the create readback is in its
-    own capture folder. Its exit (0 a witness, 1 a non-witness, 124 or 137 a cut) is recorded and uploaded at once,
-    the Timeout rows still follow, and the Job exits 0."""
+    with the native prefix, that attempt's complete.json, the build's commit and the core's stack-cut record that main
+    left in $OUT, once the create readback is in its own capture folder. Its exit (0 a witness, 1 a non-witness or a
+    core with a stack cut, 124 or 137 a cut) is recorded and uploaded at once, the Timeout rows still follow, and the
+    Job exits 0."""
     done, out, src, events = _p2_work(tmp_path, 'touch "$OUT/ok"; return 0', native_rc=native_rc)
     assert done.returncode == 0, done.stdout + done.stderr
     native = out / "schedule-probe-native"
@@ -1939,7 +1996,7 @@ def test_p2_guarded_rows_follow_core_publication_and_keep_its_exit(tmp_path, nat
                             f"created/{INTENT}.json {native}/job-created.json")
     guarded = events.index("make -C bench/schedule_probe capture-guarded CAPTURE_DIR=/scratch/out/schedule-probe-native "
                            "PROBE=1 ALL=1 PREFIX=gs://b/p2/native-captures/pod CORE=gs://b/p2/complete.json "
-                           f"COMMIT={F} PWD={src}/metarocq")
+                           f"COMMIT={F} STACK_CUTS={out}/stack-cuts.json PWD={src}/metarocq")
     timeout_rows = next(i for i, e in enumerate(events) if e.startswith("make -C bench/schedule_probe capture-timeout "))
     assert publish < readback < guarded < timeout_rows
     assert [i for i, e in enumerate(events) if e.startswith("make ")] == [guarded, timeout_rows]
@@ -2005,12 +2062,13 @@ def test_p2_order_is_capture_gc_checks_publication_guarded_rows_then_timeout(tmp
 
 
 def test_p2_published_core_hashes_are_what_the_native_checkpoint_reads(tmp_path):
-    """The core-sha256.txt that work publishes names the build archive and the earlier capture's raw hashes at the
-    pod paths that native_capture's checkpoint reads; OUT is /scratch/out in the Job."""
+    """The core-sha256.txt that work publishes names the build archive, the earlier capture's raw hashes and the
+    core's stack-cut record at the pod paths that native_capture's checkpoint reads; OUT is /scratch/out in the Job."""
     from schedule_probe import native_capture as nc
 
     assert re.search(r"^OUT=/scratch/out SRC=/scratch/src$", script("build.sh"), re.M)
     done, out, _, _ = _p2_work(tmp_path, 'touch "$OUT/ok"; return 0')
     assert done.returncode == 0, done.stdout + done.stderr
     text = (out / "core-sha256.txt").read_text().replace(str(out), "/scratch/out")
-    assert nc.core_hashes(text) == {"metarocq.tar.gz": "0" * 64, "schedule-probe/raw-sha256.txt": "0" * 64}
+    assert nc.core_hashes(text) == {"metarocq.tar.gz": "0" * 64, "schedule-probe/raw-sha256.txt": "0" * 64,
+                                    "stack-cuts.json": "0" * 64}

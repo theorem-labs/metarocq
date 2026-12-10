@@ -482,6 +482,12 @@ main() {
         bench/test_p2_measure.py::test_preflight_rows \
         bench/test_p2_measure.py::test_outcome_rows \
         bench/test_extraction_compare.py::test_compare_exact_rows
+      [ "$P1_RC" = 0 ] || return 38
+      # The core's stack-cut record, $OUT/stack-cuts.json (probe_read.write_stack_cuts; a core artifact through
+      # p1_artifacts): every stack cut of both folders by name, each also a `stack cut: <folder> <stem>` report-trigger
+      # line here in build.log. A stack cut does not fail the build; a list the reader refuses does.
+      PYTHONPATH="$PWD/bench" p1_run stack-cuts uv run --no-project python -c \
+        'import sys, probe_read; probe_read.write_stack_cuts(sys.argv[1])' "$OUT"
     else
     BET2428_BASE_ARCHIVE="/scratch/in/$BASE_ARCHIVE_NAME" \
     BET2428_BASE_PATCH="/scratch/in/$BASE_PATCH_NAME" \
@@ -568,6 +574,7 @@ p2_native_rows() {
   export BET2428_NATIVE_UPLOAD_PREFIX="$prefix"
   export BET2428_NATIVE_CORE_REFERENCE="$DEST/complete.json"
   export BET2428_NATIVE_EXPECTED_COMMIT="$COMMIT"
+  export BET2428_NATIVE_STACK_CUTS="$OUT/stack-cuts.json"
   export BET2428_NATIVE_READBACK_URI="gs://theorem-build-io/${BET2428_REPORTS}created/${BET2428_INTENT}.json"
   timeout --foreground --kill-after=5 25 python3 /scratch/gcs.py get "$BET2428_NATIVE_READBACK_URI" "$capture/job-created.json" \
     > "$capture/readback.log" 2>&1 || : > "$capture/job-created.json"
@@ -659,7 +666,7 @@ work() {
   put() { python3 /scratch/gcs.py put "$1" "$2"; }
   p1_artifacts() {
     local f
-    for f in "$OUT"/schedule-probe/* "$OUT"/schedule-probe-gc/* "$OUT"/p1-checks/* \
+    for f in "$OUT"/schedule-probe/* "$OUT"/schedule-probe-gc/* "$OUT"/stack-cuts.json "$OUT"/p1-checks/* \
       "$OUT"/baseline-clean/* "$OUT"/extraction-clean/* "$OUT"/extraction-clean.tar.gz \
       "$OUT"/extraction-inputs.txt "$OUT"/baseline-recovery.* "$OUT"/extraction-comparison.* \
       "$OUT"/changed-files.txt \
