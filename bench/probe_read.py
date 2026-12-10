@@ -1600,6 +1600,9 @@ def classify_portfolio_row(row, pb, stdout, stderr, exit_code, *, sample="main",
              ("out_of_memory", "out of memory", "cannot allocate memory", "address space limit",
               "std::bad_alloc", "failed to allocate")):
         result.update(classification="cut", cut_kind="memory", reason=f"allocation failure (exit {exit_code})")
+    elif re.search(r"^Fatal error: exception Stack overflow$", stderr, re.MULTILINE):
+        # OCaml's uncaught Stack_overflow at the guarded command's 16 GiB stack (native_capture.STACK_BYTES).
+        result.update(classification="cut", cut_kind="stack", reason=f"stack overflow (exit {exit_code})")
     else:
         try:
             if row not in ("P2-R5", "P2-R5-bounded", "P2-R8", "P2-R9", "B09", "B10") or pb not in ("Conv", "Cumul"):

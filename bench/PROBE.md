@@ -324,7 +324,8 @@ harness environment again (`harness_env`: no stack limit, the opam `harness` swi
 its `bin` first on `PATH`, `COQBIN` and `COQEXTRAFLAGS=-native-compiler no`) before
 its `make`; when opam cannot give that environment, the phase runs no `make`,
 records exit 13 and the reason in its `capture.exit` and `capture.log`, and uploads
-them as usual.
+them as usual. The `make` and its compile steps keep that unlimited stack; each guarded
+command then runs at its own 16 GiB stack (below).
 
 Before **every** command the runner reads `/sys/fs/cgroup/memory.current`. A missing,
 empty, unreadable, malformed or greater-than-34359738368 value refuses the start;
@@ -351,11 +352,17 @@ command starts.
 The executable command is:
 
 ```text
-timeout --foreground --kill-after=5 600 prlimit --as=25769803776 bash -c 'ulimit -c 0 && ... && exec "$@"' native-capture LIMITS_FILE ./schedule_probe.exe ROW PB SAMPLE [K]
+timeout --foreground --kill-after=5 600 prlimit --as=25769803776 --stack=17179869184:17179869184 bash -c 'ulimit -c 0 && ... && exec "$@"' native-capture LIMITS_FILE ./schedule_probe.exe ROW PB SAMPLE [K]
 ```
 
-The shell records effective `core_blocks=0` and `as_bytes=25769803776` in
-`LIMITS_FILE` before executing the checker. There is no sticky fuel override.
+The stack is the one the grade's measurement runner gives the checker, 16 GiB soft and
+hard (BET-59's condition 2; grading-tools `2f64b738c225`,
+`scripts/metarocq_measurement/setup_gate.py` `STACK_LIMIT_KB` and `runner.py` `STACK_BYTES`).
+The shell records effective `core_blocks=0`, `as_bytes=25769803776`,
+`stack_soft_bytes=17179869184` and `stack_hard_bytes=17179869184`, one `name=value` line
+each, in `LIMITS_FILE` before executing the checker; a completed command that is not a cut
+and whose file holds anything else is `wrong answer` (`effective process limits not
+established`). There is no sticky fuel override.
 The record, stdout, stderr, exit, effective-limit file and SHA-256 receipt are uploaded
 as soon as that command ends, before the next start is considered. From the first
 command the time gate refuses on, every command is written unrun (each later one with
@@ -391,8 +398,9 @@ inventory; a bundle that is not hash-bound or holds any other member is refused.
 The reader's report includes `core_commit` and `core_attempt` from that verified
 receipt, with `core_error: null`; if the core reference was not established, both
 identity fields are null and `core_error` holds the receipt's error.
-Exit 124/137 is a time cut; allocation failure at the address cap is a memory cut.
-Neither is a witness, even if earlier output
+Exit 124/137 is a time cut; allocation failure at the address cap is a memory cut; OCaml's
+`Fatal error: exception Stack overflow` at the 16 GiB stack is a stack cut (`cut_kind`
+`stack`, reason `stack overflow (exit N)`). None is a witness, even if earlier output
 looks successful. Any cut, unrun command, missing positive K or unexpected answer
 is a report trigger **before preflight**. More than 1 second of recorded real
 bounded wall time in `P2-R5-bounded` or `P2-R9` is also a report trigger, not a changed

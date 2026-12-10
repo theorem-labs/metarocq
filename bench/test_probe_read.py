@@ -2126,6 +2126,27 @@ def test_native_cut_never_counts_as_witness(code, text, kind):
     assert result["report_triggers"]
 
 
+#: P2-R9 Conv's real standard error after its probe lines, lines 5-7 of
+#: ``native-captures/bet2428-bench-build-03ac9cfe0cf1-vs45s-9ll46/P2-R9-Conv.stderr`` (D build intent 7c800f5d244d, run
+#: at the default 8 MiB stack; exit 2, read then as ``wrong answer: unexpected exit 2``).
+P2_R9_STACK_OVERFLOW = (
+    "Fatal error: exception Stack overflow\n"
+    "Raised by primitive operation at PCUICCallByNeedEta.cbn_bh_find in file \"src/pCUICCallByNeedEta.ml\" (inlined), "
+    "line 799, characters 2-30\n"
+    "Called from PCUICCallByNeedEta.cbn_bh_get in file \"src/pCUICCallByNeedEta.ml\", line 858, characters 8-23\n")
+
+
+@pytest.mark.parametrize("code,kind,reason", [
+    (2, "stack", "stack overflow (exit 2)"), (124, "time", "exit 124"), (137, "time", "exit 137"),
+])
+def test_native_stack_overflow_is_a_stack_cut(code, kind, reason):
+    """OCaml's uncaught `Stack overflow` is a stack cut, a report trigger like the memory cut, never a witness or a
+    wrong answer; exit 124/137 stays a time cut."""
+    result = pr.classify_portfolio_row("P2-R9", "Conv", "", P2_R9_STACK_OVERFLOW, code)
+    assert (result["classification"], result["cut_kind"], result["reason"]) == ("cut", kind, reason)
+    assert result["report_triggers"] == [f"P2-R9 Conv main: cut: {reason}"]
+
+
 def test_native_unrun_and_unexpected_answer_report():
     result = pr.classify_portfolio_row("P2-R9", "Conv", "", "", 125, unrun_reason="clock unreadable")
     assert result["classification"] == "unrun"
@@ -2187,6 +2208,89 @@ def test_native_memory_start_guard(tmp_path, monkeypatch, value, allowed):
 NATIVE_MEMORY_ALLOWED = {"source": "/sys/fs/cgroup/memory.current", "memory_current_bytes": 0, "read_error": None,
                          "cap_bytes": 25769803776, "max_current_bytes": 34359738368, "allowed": True, "reason": None}
 NATIVE_CLOCK = {"error": None, "creation_epoch_floor": 0, "deadline_epoch_lower_bound": 14400}
+#: row_command's effective limits as its wrapper records them: no core, the 24 GiB address-space cap, then the grade
+#: runner's 16 GiB soft and hard stack.
+NATIVE_LIMITS = ("core_blocks=0\nas_bytes=25769803776\n"
+                 "stack_soft_bytes=17179869184\nstack_hard_bytes=17179869184\n")
+
+
+def test_native_command_runs_at_the_grade_stack(tmp_path):
+    """BET-59's condition 2 (dispatch://BET-2428/comment/70407e2f-bc24-47d6-9af6-26a09ebd5087): every guarded command
+    runs at the stack the grade's measurement runner gives the checker, soft = hard = 16 GiB (grading-tools 2f64b738c225,
+    setup_gate.STACK_LIMIT_KB, runner.STACK_BYTES), set by prlimit beside the address-space cap; the wrapper records
+    the effective soft and hard stack, read from its own process as it reads the address-space cap."""
+    from schedule_probe import native_capture as nc
+    assert nc.STACK_BYTES == 16 * 2**30 == 17179869184
+    command = nc.row_command(tmp_path, {"row": "B09", "pb": "Conv", "sample": "K", "k": 14, "off": True})
+    assert command[:9] == ["timeout", "--foreground", "--kill-after=5", "600", "prlimit", "--as=25769803776",
+                           "--stack=17179869184:17179869184", "bash", "-c"]
+    assert command[10:] == ["native-capture", str(tmp_path / "B09-Conv-K.off.limits.txt"), "./schedule_probe.exe",
+                            "B09", "Conv", "K", "14"]
+    assert command[9] == (
+        "ulimit -c 0 && printf 'core_blocks=%s\\nas_bytes=%s\\nstack_soft_bytes=%s\\nstack_hard_bytes=%s\\n' "
+        '"$(ulimit -c)" "$(prlimit --pid $$ --as --noheadings --raw --output SOFT)" '
+        '"$(prlimit --pid $$ --stack --noheadings --raw --output SOFT)" '
+        '"$(prlimit --pid $$ --stack --noheadings --raw --output HARD)" > "$1" && shift && exec "$@"')
+
+
+@pytest.mark.parametrize("limits,established", [
+    (NATIVE_LIMITS, True),
+    (None, False),
+    ("core_blocks=0\nas_bytes=25769803776\n", False),
+    ("core_blocks=0\nas_bytes=25769803776\nstack_soft_bytes=17179869184\n", False),
+    ("core_blocks=0\nas_bytes=25769803776\nstack_soft_bytes=8388608\nstack_hard_bytes=17179869184\n", False),
+    ("core_blocks=0\nas_bytes=25769803776\nstack_soft_bytes=17179869184\nstack_hard_bytes=unlimited\n", False),
+    ("core_blocks=0\nas_bytes=25769803776\nstack_soft_bytes=17179869185\nstack_hard_bytes=17179869185\n", False),
+], ids=["grade stack", "absent", "no stack lines", "no hard stack", "8 MiB soft", "unlimited hard", "another value"])
+def test_native_limits_require_the_grade_stack(tmp_path, monkeypatch, limits, established):
+    """A completed command's limits file must be exactly NATIVE_LIMITS: one without the stack lines (the form before
+    BET-59's condition 2), or with another soft or hard stack, gives `effective process limits not established`."""
+    from schedule_probe import native_capture as nc
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    monkeypatch.setattr(nc, "memory_gate", lambda: dict(NATIVE_MEMORY_ALLOWED))
+    monkeypatch.setattr(nc.time, "time_ns", lambda: 1_000_000_000_000)
+    monkeypatch.setattr(nc, "upload_file", lambda path, prefix: None)
+
+    def execute(root, folder, stem, env, command):
+        stderr, stdout = native_row_stream()
+        (folder / (stem + ".stderr")).write_text(stderr)
+        (folder / (stem + ".stdout")).write_text(stdout)
+        if limits is not None:
+            (folder / (stem + ".limits.txt")).write_text(limits)
+        return 0
+    monkeypatch.setattr(nc, "execute", execute)
+    spec = {"row": "P2-R5", "pb": "Conv", "sample": "main", "k": None, "off": False}
+    record = nc.capture_command(tmp_path, capture, spec, {}, NATIVE_CLOCK, "gs://bucket/native")
+    assert (record["state"], record["effective_limits"]) == ("completed", limits)
+    result = record["classification"]
+    if established:
+        assert (result["classification"], result["report_triggers"]) == ("witness", [])
+    else:
+        assert (result["classification"], result["reason"]) == (
+            "wrong answer", "effective process limits not established")
+        assert result["report_triggers"] == ["P2-R5-Conv: effective process limits not established"]
+
+
+def test_native_stack_cut_stands_with_the_grade_limits(tmp_path, monkeypatch):
+    """P2-R9's real Stack overflow at the recorded 16 GiB stack is a stack cut, not a wrong answer."""
+    from schedule_probe import native_capture as nc
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    monkeypatch.setattr(nc, "memory_gate", lambda: dict(NATIVE_MEMORY_ALLOWED))
+    monkeypatch.setattr(nc.time, "time_ns", lambda: 1_000_000_000_000)
+    monkeypatch.setattr(nc, "upload_file", lambda path, prefix: None)
+
+    def execute(root, folder, stem, env, command):
+        (folder / (stem + ".stderr")).write_text(P2_R9_STACK_OVERFLOW)
+        (folder / (stem + ".stdout")).write_text("")
+        (folder / (stem + ".limits.txt")).write_text(NATIVE_LIMITS)
+        return 2
+    monkeypatch.setattr(nc, "execute", execute)
+    spec = {"row": "P2-R9", "pb": "Conv", "sample": "main", "k": None, "off": False}
+    result = nc.capture_command(tmp_path, capture, spec, {}, NATIVE_CLOCK, "gs://bucket/native")["classification"]
+    assert (result["classification"], result["cut_kind"], result["reason"]) == ("cut", "stack", "stack overflow (exit 2)")
+    assert result["report_triggers"] == ["P2-R9 Conv main: cut: stack overflow (exit 2)"]
 
 
 @pytest.mark.parametrize("spare,allowed", [(1, True), (0, True), (-1, False)])
@@ -2207,7 +2311,7 @@ def test_native_time_left_refuses_before_launch(tmp_path, monkeypatch, spare, al
         stderr, stdout = native_row_stream()
         (folder / (stem + ".stderr")).write_text(stderr)
         (folder / (stem + ".stdout")).write_text(stdout)
-        (folder / (stem + ".limits.txt")).write_text("core_blocks=0\nas_bytes=25769803776\n")
+        (folder / (stem + ".limits.txt")).write_text(NATIVE_LIMITS)
         return 0
     monkeypatch.setattr(nc, "execute", execute)
     # time_ns gives the start check's now = 1000.
@@ -2312,7 +2416,7 @@ def test_native_command_guards_and_immediate_upload(tmp_path, monkeypatch, refus
         stderr, stdout = native_row_stream()
         (folder / (stem + ".stderr")).write_text(stderr)
         (folder / (stem + ".stdout")).write_text(stdout)
-        (folder / (stem + ".limits.txt")).write_text("core_blocks=0\nas_bytes=25769803776\n")
+        (folder / (stem + ".limits.txt")).write_text(NATIVE_LIMITS)
         return 0
     monkeypatch.setattr(nc, "execute", execute)
     clock = {"error": "missing readback"} if refusal == "clock" else {
@@ -2330,8 +2434,9 @@ def test_native_command_guards_and_immediate_upload(tmp_path, monkeypatch, refus
         assert ("upload", "P2-R5-Conv.record.json") in events
         assert ("upload", "P2-R5-Conv.stderr") in events
     command = result["command"]
-    assert command[:5] == ["timeout", "--foreground", "--kill-after=5", "600", "prlimit"]
-    assert "--as=25769803776" in command and "ulimit -c 0" in command[8]
+    assert command[:7] == ["timeout", "--foreground", "--kill-after=5", "600", "prlimit", "--as=25769803776",
+                           "--stack=17179869184:17179869184"]
+    assert "ulimit -c 0" in command[9]
     if refusal:
         assert result["exit"] == 125 and result["classification"]["classification"] == "unrun"
 
@@ -2398,7 +2503,7 @@ def native_runner(tmp_path, monkeypatch, bucket, store):
 
 def write_native_witness(folder, stem, env, command, *, seconds=0.125):
     """A guarded command's synthetic witness output (a protocol contract, not real-oracle evidence)."""
-    row, pb, sample = command[12:15]
+    row, pb, sample = command[13:16]
     if row.startswith("P2"):
         stderr, stdout = native_row_stream(row, caught=row == "P2-R8", seconds=seconds)
         stderr, stdout = stderr.replace("Conv", pb), stdout.replace("Conv", pb)
@@ -2420,7 +2525,7 @@ def write_native_witness(folder, stem, env, command, *, seconds=0.125):
         stderr = w.text()
     (folder / (stem + ".stdout")).write_text(stdout)
     (folder / (stem + ".stderr")).write_text(stderr if env.get("BET2428_PROBE") == "1" else "")
-    (folder / (stem + ".limits.txt")).write_text("core_blocks=0\nas_bytes=25769803776\n")
+    (folder / (stem + ".limits.txt")).write_text(NATIVE_LIMITS)
     return 0
 
 
@@ -3133,6 +3238,26 @@ def test_native_runner_roundtrip_and_missing_receipt_refusal(tmp_path, monkeypat
         nc.read_capture(capture)
 
 
+def test_native_reader_requires_the_grade_stack_in_every_limits_file(tmp_path, monkeypatch, bucket, store):
+    """A hash-bound capture whose commands recorded the limits of the form before BET-59's condition 2 (no stack
+    lines) reads every completed command as `effective process limits not established`: the reader recomputes each
+    classification with the same rule. No B09/B10 search is a witness, so their boundary samples are unrun."""
+    nc, capture, env, _, _ = native_runner(tmp_path, monkeypatch, bucket, store)
+
+    def execute(root, folder, stem, env, command):
+        code = write_native_witness(folder, stem, env, command)
+        (folder / (stem + ".limits.txt")).write_text("core_blocks=0\nas_bytes=25769803776\n")
+        return code
+    monkeypatch.setattr(nc, "execute", execute)
+    assert nc.capture_guarded(tmp_path, capture, env) == 1
+    report = nc.read_capture(capture)
+    assert len(report["commands"]) == 60
+    assert {(r["classification"], r["reason"]) for r in report["commands"]} == {
+        ("wrong answer", "effective process limits not established"), ("unrun", "native search did not establish K")}
+    assert "P2-R9-Conv: effective process limits not established" in report["report_triggers"]
+
+
+
 @pytest.mark.parametrize("clock,terms,reason", [
     (NATIVE_CLOCK, {}, None),
     ({"error": "unreadable"}, {}, "unrun: unreadable"),
@@ -3164,12 +3289,12 @@ def test_native_search_off_keeps_no_k_and_off_does_not_duplicate_1s_trigger(tmp_
 
     def execute(root, folder, stem, env, command):
         seen_commands[stem] = list(command)
-        seconds = 1.5 if command[12:14] == ["P2-R5-bounded", "Conv"] else 0.1
+        seconds = 1.5 if command[13:15] == ["P2-R5-bounded", "Conv"] else 0.1
         return write_native_witness(folder, stem, env, command, seconds=seconds)
     monkeypatch.setattr(nc, "execute", execute)
     assert nc.capture_guarded(tmp_path, capture, env) == 0
-    assert seen_commands["B09-Conv-search"][11:] == ["./schedule_probe.exe", "B09", "Conv", "search"]
-    assert seen_commands["B09-Conv-search.off"][11:] == ["./schedule_probe.exe", "B09", "Conv", "search"]
+    assert seen_commands["B09-Conv-search"][12:] == ["./schedule_probe.exe", "B09", "Conv", "search"]
+    assert seen_commands["B09-Conv-search.off"][12:] == ["./schedule_probe.exe", "B09", "Conv", "search"]
     report = nc.read_capture(capture)
     wall_triggers = [t for t in report["report_triggers"] if "exceeded 1 s wall" in t]
     assert wall_triggers == ["P2-R5-bounded Conv: real bounded attempt exceeded 1 s wall"]

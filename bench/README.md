@@ -218,8 +218,10 @@ native captures, not from Rocq evaluation. `capture-guarded` retains:
   an absent/nonpositive K is a failed witness, not a supplied default.
 
 Every command, its `.off` twin and mutant rerun uses the same guarded runner:
-600 seconds under `timeout --foreground --kill-after=5`, core dumps disabled, and a
-24 GiB address-space cap. Before each start, `memory.current` must be readable,
+600 seconds under `timeout --foreground --kill-after=5`, core dumps disabled, a
+24 GiB address-space cap and the 16 GiB soft and hard stack the grade's measurement
+runner gives the checker (BET-59's condition 2; grading-tools `setup_gate.STACK_LIMIT_KB`),
+each recorded in the command's `.limits.txt`. Before each start, `memory.current` must be readable,
 a nonnegative decimal integer and at most 32 GiB. A command starts only when the current
 time plus `ROW_LIMIT` (600 s), `NATIVE_TAIL` (425 s) and `TIMEOUT_NEED` (1,471 s) is at
 most the manager Job's creationTimestamp plus activeDeadlineSeconds; `native-context.json`
@@ -256,7 +258,8 @@ Both post-publication phases run after main's subshell has ended, so each enters
 harness environment again before its `make` (build.sh's `harness_env`: no stack limit,
 the opam `harness` switch, `COQBIN`, `PATH` and `COQEXTRAFLAGS`); when opam cannot give
 it, the phase records exit 13 and why in its `capture.exit` and `capture.log` and runs
-no `make`.
+no `make`. The `make` and its compile steps keep that unlimited stack; each guarded command
+then sets its own 16 GiB stack.
 `build.sh` supplies the immutable native prefix, the core reference, the build's commit and
 the manager create readback; bare harness commands bypass the guards and are not the
 capture procedure.
@@ -271,7 +274,8 @@ PYTHONPATH=bench python3 -m schedule_probe.native_capture "$CAPTURE_DIR"
 ```
 
 The strict reader checks raw/command receipts and classifies `witness`, `cut`,
-`unrun` and `wrong answer`. Exit 124/137 and address-cap allocation failures are
+`unrun` and `wrong answer`. Exit 124/137 (time), address-cap allocation failures (memory)
+and OCaml's `Fatal error: exception Stack overflow` at the 16 GiB stack (stack) are
 cuts, never witnesses. `native-report.json` exposes every cut, unrun command and
 unexpected answer for reporting to the architect before preflight. Real bounded
 attempts over 1 second wall in `P2-R5-bounded` or `P2-R9` also require that report;

@@ -1848,6 +1848,40 @@ def test_p2_post_publication_phases_run_in_mains_harness_environment(tmp_path):
     assert _main_env_step(tmp_path / "main") == (0, expected)
 
 
+def test_p2_guarded_native_command_runs_at_the_grade_stack_inside_the_harness_environment(tmp_path):
+    """BET-59's condition 2 (dispatch://BET-2428/comment/70407e2f-bc24-47d6-9af6-26a09ebd5087): the make and compile
+    steps keep harness_env's unlimited stack, and each guarded native command entered from that environment runs at
+    the grade runner's 16 GiB soft and hard stack (native_capture.STACK_BYTES) and records it. This runs
+    native_capture.row_command's prlimit, wrapper and arguments after build.sh's harness_env (opam as _opam(0)),
+    without `timeout` and the `--as` cap: a test under the pod's 2 GiB address-space cap cannot raise it, so the
+    recorded as_bytes is the inherited cap. Its ./schedule_probe.exe prints the stack it runs at and its arguments."""
+    import resource
+    from schedule_probe import native_capture as nc
+
+    capture, probe = tmp_path / "capture", tmp_path / "schedule_probe"
+    capture.mkdir()
+    probe.mkdir()
+    exe = probe / "schedule_probe.exe"
+    exe.write_text('#!/usr/bin/env bash\nprintf "soft=%s hard=%s args=%s\\n" "$(ulimit -Ss)" "$(ulimit -Hs)" "$*"\n')
+    exe.chmod(0o755)
+    command = nc.row_command(capture, {"row": "P2-R9", "pb": "Conv", "sample": "main", "k": None, "off": False})
+    assert command[:4] == ["timeout", "--foreground", f"--kill-after={nc.KILL_AFTER}", str(nc.ROW_LIMIT)]
+    guarded = [arg for arg in command[4:] if not arg.startswith("--as=")]
+    program = (f"set -uo pipefail\n{_functions()}\n{_opam(0)}OUT={shlex.quote(str(tmp_path))}\n"
+               f'harness_env || exit 9\n{ENV_RECORD} > "$OUT/env-make"\n'
+               f"cd {shlex.quote(str(probe))} && exec {shlex.join(guarded)}\n")
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                          env={"PATH": os.environ["PATH"]})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _env(tmp_path / "env-make")["STACK"] == "unlimited"
+    assert done.stdout == "soft=16777216 hard=16777216 args=P2-R9 Conv main\n"
+    soft_as = resource.getrlimit(resource.RLIMIT_AS)[0]
+    inherited = "unlimited" if soft_as == resource.RLIM_INFINITY else str(soft_as)
+    assert (capture / "P2-R9-Conv.limits.txt").read_text() == (
+        f"core_blocks=0\nas_bytes={inherited}\nstack_soft_bytes=17179869184\nstack_hard_bytes=17179869184\n")
+
+
+
 def test_p2_post_publication_phases_without_the_harness_environment_run_no_make(tmp_path):
     """When `opam env` cannot enter the harness switch, each post-publication phase records exit 13 (main's code for
     it) and why in its capture.log, runs no make, makes the same transfers, and the Job still exits 0; main's own env

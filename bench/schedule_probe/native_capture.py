@@ -20,6 +20,16 @@ import timeout_path as tp
 GUARDED_ROWS = ("P2-R5", "P2-R5-bounded", "P2-R8", "P2-R9", "B09", "B10")
 ROW_LIMIT = 600
 CAP_BYTES = 24 * 2**30
+# The stack the grade's measurement runner gives the checker, soft = hard = 16 GiB (BET-59's condition 2,
+# dispatch://BET-2428/comment/70407e2f-bc24-47d6-9af6-26a09ebd5087): grading-tools
+# 2f64b738c225a5de23eb9dcc71f1da3bd6ec326e, scripts/metarocq_measurement/setup_gate.py:42
+# `STACK_LIMIT_KB = 16 * 1024 * 1024` and runner.py:763,1128 `STACK_BYTES = setup_gate.STACK_LIMIT_KB * 1024`,
+# `resource.setrlimit(resource.RLIMIT_STACK, (STACK_BYTES, STACK_BYTES))`. Every guarded command runs at it;
+# build.sh's compile steps keep harness_env's unlimited stack.
+STACK_BYTES = 16 * 1024 * 1024 * 1024
+# What row_command's wrapper must have recorded, one name=value line each, for a completed command that is not a cut.
+EFFECTIVE_LIMITS = (f"core_blocks=0\nas_bytes={CAP_BYTES}\n"
+                    f"stack_soft_bytes={STACK_BYTES}\nstack_hard_bytes={STACK_BYTES}\n")
 MAX_CURRENT = 32 * 2**30
 SAMPLES = ("search", "K-1", "K", "K+1", "default", "full")
 CORE_COMPLETE = "core-complete.json"
@@ -138,7 +148,7 @@ def _classify_saved(capture, spec, stem, *, code, state, reason, limits):
     else:
         result = pr.classify_portfolio_row(spec["row"], spec["pb"], stdout, stderr, code,
             sample=spec["sample"], k=spec["k"], unrun_reason=reason if state == "unrun" else None)
-    if state == "completed" and result["classification"] != "cut" and limits != f"core_blocks=0\nas_bytes={CAP_BYTES}\n":
+    if state == "completed" and result["classification"] != "cut" and limits != EFFECTIVE_LIMITS:
         result.update(classification="wrong answer", reason="effective process limits not established")
         result["report_triggers"].append(stem + ": effective process limits not established")
     return result
@@ -151,14 +161,16 @@ def stem_for(spec):
 
 def row_command(capture, spec):
     limits = str(capture / (stem_for(spec) + LIMITS))
-    # The shell and checker inherit the same cap. Record the effective limits, not just the request.
-    wrapper = ('ulimit -c 0 && printf \'core_blocks=%s\\nas_bytes=%s\\n\' "$(ulimit -c)" '
-               '"$(prlimit --pid $$ --as --noheadings --raw --output SOFT)" > "$1" && shift && exec "$@"')
+    # The shell and checker inherit the same cap and stack. Record the effective limits, not just the request.
+    wrapper = ('ulimit -c 0 && printf \'core_blocks=%s\\nas_bytes=%s\\nstack_soft_bytes=%s\\nstack_hard_bytes=%s\\n\' '
+               '"$(ulimit -c)" "$(prlimit --pid $$ --as --noheadings --raw --output SOFT)" '
+               '"$(prlimit --pid $$ --stack --noheadings --raw --output SOFT)" '
+               '"$(prlimit --pid $$ --stack --noheadings --raw --output HARD)" > "$1" && shift && exec "$@"')
     args = ["./schedule_probe.exe", spec["row"], spec["pb"], spec["sample"]]
     if spec["k"] is not None:
         args.append(str(spec["k"]))
     return ["timeout", "--foreground", f"--kill-after={KILL_AFTER}", str(ROW_LIMIT), "prlimit", f"--as={CAP_BYTES}",
-            "bash", "-c", wrapper, "native-capture", limits, *args]
+            f"--stack={STACK_BYTES}:{STACK_BYTES}", "bash", "-c", wrapper, "native-capture", limits, *args]
 
 
 def upload_file(path, prefix):
@@ -443,10 +455,11 @@ def _read_folder(capture):
         record = tp._read_json(capture / name)
         spec, stem = record["spec"], name.removesuffix(".record.json")
         tp._require(stem == stem_for(spec), "native command identity mismatch")
-        # The absolute limits path is from H1; all other command arguments are exact.
+        # The absolute limits path, the argument after "native-capture", is from H1; all other arguments are exact.
         expected = row_command(capture, spec)
         actual = list(record["command"])
-        actual[10] = expected[10]
+        slot = expected.index("native-capture") + 1
+        actual[slot] = expected[slot]
         tp._require(actual == expected, "native command differs from guarded command")
         receipt = tp._manifest(capture / (stem + RECEIPT))
         files = {stem + suffix for suffix in COMMAND_FILES} | ({stem + LIMITS} & set(raw))
